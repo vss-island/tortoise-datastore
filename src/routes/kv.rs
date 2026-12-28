@@ -1,9 +1,14 @@
 use actix_web::{
-    delete, get, put,
+    delete,
+    dev::Payload,
+    error::ErrorBadRequest,
+    get, put,
     web::{self, Bytes},
-    HttpResponse, Responder,
+    FromRequest, HttpRequest, HttpResponse, Responder,
 };
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
+use std::future::{ready, Ready};
 use std::ops::Bound;
 use tracing::error;
 
@@ -34,9 +39,26 @@ struct ScanResponse {
     next: Option<String>,
 }
 
+/// The key in the request path. `web::Path` replaces bytes that aren't UTF-8, which would make
+/// different keys the same, so this decodes the original path and rejects them.
+pub struct Key(String);
+
+impl FromRequest for Key {
+    type Error = actix_web::Error;
+    type Future = Ready<Result<Self, Self::Error>>;
+
+    fn from_request(request: &HttpRequest, _: &mut Payload) -> Self::Future {
+        let key = percent_decode_str(request.uri().path())
+            .decode_utf8()
+            .ok()
+            .and_then(|path| path.strip_prefix("/kv/").map(|key| Key(key.to_string())));
+        ready(key.ok_or_else(|| ErrorBadRequest("The key must be UTF-8 text")))
+    }
+}
+
 #[get("/kv/{key:.+}")]
-pub async fn get_key(key: web::Path<String>, engine: web::Data<LsmEngine>) -> impl Responder {
-    match engine.get(key.into_inner()).await {
+pub async fn get_key(key: Key, engine: web::Data<LsmEngine>) -> impl Responder {
+    match engine.get(key.0).await {
         Ok(record) => match record.and_then(|record| record.value) {
             Some(value) => HttpResponse::Ok()
                 .content_type("text/plain; charset=utf-8")
@@ -48,24 +70,20 @@ pub async fn get_key(key: web::Path<String>, engine: web::Data<LsmEngine>) -> im
 }
 
 #[put("/kv/{key:.+}")]
-pub async fn put_key(
-    key: web::Path<String>,
-    body: Bytes,
-    engine: web::Data<LsmEngine>,
-) -> impl Responder {
+pub async fn put_key(key: Key, body: Bytes, engine: web::Data<LsmEngine>) -> impl Responder {
     let value = match String::from_utf8(body.to_vec()) {
         Ok(value) => value,
         Err(_) => return HttpResponse::BadRequest().body("The value must be UTF-8 text"),
     };
-    match engine.put(key.into_inner(), value).await {
+    match engine.put(key.0, value).await {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(e) => internal_error(e),
     }
 }
 
 #[delete("/kv/{key:.+}")]
-pub async fn delete_key(key: web::Path<String>, engine: web::Data<LsmEngine>) -> impl Responder {
-    match engine.delete(key.into_inner()).await {
+pub async fn delete_key(key: Key, engine: web::Data<LsmEngine>) -> impl Responder {
+    match engine.delete(key.0).await {
         Ok(true) => HttpResponse::NoContent().finish(),
         Ok(false) => HttpResponse::NotFound().body("Key not found"),
         Err(e) => internal_error(e),

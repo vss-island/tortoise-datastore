@@ -2,3 +2,5 @@
 wal.log
 .idea
 /sst
+/data
+*.pem

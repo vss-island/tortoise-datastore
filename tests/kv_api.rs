@@ -91,12 +91,17 @@ async fn put_get_overwrite_and_delete() {
 async fn keys_can_hold_slashes_and_encoded_characters() {
     let (_dir, engine) = new_store();
     let app = app!(engine);
-    for uri in ["/kv/a/b", "/kv/50%25%20off%3F", "/kv/caf%C3%A9"] {
+    for uri in [
+        "/kv/a/b",
+        "/kv/a%2Bb+c",
+        "/kv/50%25%20off%3F",
+        "/kv/caf%C3%A9",
+    ] {
         send!(app, put, uri, uri);
         assert_eq!(read_body(send!(app, get, uri)).await, uri);
     }
     let (keys, _) = scan!(app, "/kv");
-    assert_eq!(keys, ["50% off?", "a/b", "café"]);
+    assert_eq!(keys, ["50% off?", "a+b+c", "a/b", "café"]);
 }
 
 #[actix_web::test]
@@ -138,4 +143,34 @@ async fn scans_by_range_prefix_and_page() {
         let response = send!(app, get, &format!("/kv?limit={}", limit));
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
+}
+
+#[actix_web::test]
+async fn rejects_keys_that_are_not_text() {
+    let (_dir, engine) = new_store();
+    let app = app!(engine);
+    // What invalid bytes turn into if they are replaced instead of rejected.
+    let replaced = "/kv/a%EF%BF%BD";
+    send!(app, put, replaced, "kept");
+    for uri in ["/kv/a%FF", "/kv/a%FE", "/kv/a%C3"] {
+        for response in [
+            send!(app, put, uri, "v"),
+            send!(app, get, uri),
+            send!(app, delete, uri),
+        ] {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{}", uri);
+        }
+    }
+    assert_eq!(read_body(send!(app, get, replaced)).await, "kept");
+}
+
+#[actix_web::test]
+async fn limits_the_size_of_a_value() {
+    let (_dir, engine) = new_store();
+    let app = app!(engine);
+    let largest = 256 * 1024;
+    let response = send!(app, put, "/kv/a", "v".repeat(largest));
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = send!(app, put, "/kv/b", "v".repeat(largest + 1));
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
