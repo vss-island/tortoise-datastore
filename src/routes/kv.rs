@@ -11,9 +11,12 @@ use std::ops::Bound;
 
 use super::error_response;
 use crate::auth::{Access, AccessError, Caller};
+use crate::PageLimit;
 
 const DEFAULT_SCAN_LIMIT: usize = 100;
 const MAX_SCAN_LIMIT: usize = 1000;
+/// Else a page of the largest values would take 256 MB of memory.
+const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 fn main_branch() -> String {
     "main".to_string()
@@ -142,16 +145,11 @@ pub async fn scan_keys(
     }
 
     let end = end.map_or(Bound::Unbounded, Bound::Excluded);
-    // One extra record tells us whether there is another page, and where it starts.
     Ok(
-        match branch.scan(Bound::Included(start), end, limit + 1).await {
-            Ok(mut records) => {
-                let next = if records.len() > limit {
-                    records.pop().map(|record| record.key)
-                } else {
-                    None
-                };
-                let items = records
+        match branch.scan_page(Bound::Included(start), end, limit).await {
+            Ok(page) => {
+                let items = page
+                    .items
                     .into_iter()
                     .filter_map(|record| {
                         Some(ScanItem {
@@ -160,20 +158,26 @@ pub async fn scan_keys(
                         })
                     })
                     .collect();
-                HttpResponse::Ok().json(ScanResponse { items, next })
+                HttpResponse::Ok().json(ScanResponse {
+                    items,
+                    next: page.next,
+                })
             }
             Err(e) => error_response(e),
         },
     )
 }
 
-pub fn page_size(limit: Option<usize>) -> Result<usize, HttpResponse> {
+pub fn page_size(limit: Option<usize>) -> Result<PageLimit, HttpResponse> {
     let limit = limit.unwrap_or(DEFAULT_SCAN_LIMIT);
     if limit == 0 || limit > MAX_SCAN_LIMIT {
         return Err(HttpResponse::BadRequest()
             .body(format!("limit must be between 1 and {}", MAX_SCAN_LIMIT)));
     }
-    Ok(limit)
+    Ok(PageLimit {
+        items: limit,
+        bytes: MAX_PAGE_BYTES,
+    })
 }
 
 /// The smallest string greater than every string that starts with `prefix`, if there is one.

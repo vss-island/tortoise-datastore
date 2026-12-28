@@ -286,3 +286,36 @@ async fn limits_the_size_of_a_value() {
     let response = send!(app, put, "/kv/b", "v".repeat(largest + 1));
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[actix_web::test]
+async fn pages_of_large_values_end_early_and_lose_nothing() {
+    let (_dir, engine) = new_store();
+    let app = app!(engine);
+    let expected: Vec<String> = (10..50).map(|i| format!("k{i}")).collect();
+    let put_all = |branch: &'static str, letter: &'static str| {
+        let (app, expected) = (&app, &expected);
+        async move {
+            for key in expected {
+                let uri = format!("/branches/{branch}/kv/{key}");
+                let response = send!(app, put, &uri, letter.repeat(256 * 1024));
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            }
+        }
+    };
+    put_all("main", "a").await;
+    send!(app, put, "/branches/b");
+    put_all("b", "b").await;
+
+    // 4 MiB is 16 of these values, less the size of the keys. A change has two values.
+    for (uri, page_len) in [("/kv", 15), ("/branches/b/changes", 7)] {
+        let mut found = Vec::new();
+        let mut start = Some(String::new());
+        while let Some(from) = start {
+            let (keys, next) = scan!(app, &format!("{uri}?limit=1000&start={from}"));
+            assert!(keys.len() == page_len || next.is_none());
+            found.extend(keys);
+            start = next;
+        }
+        assert_eq!(found, expected);
+    }
+}

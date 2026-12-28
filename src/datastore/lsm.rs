@@ -15,6 +15,7 @@ use super::backup::{self, Checked};
 use super::branches::{BranchData, BranchInfo, Branches, Change, State, MAIN_NAME};
 use super::folder::Folder;
 use super::metrics::EngineMetrics;
+use super::page::{first_page, Page, PageLimit};
 use super::table::Table;
 use super::tables::{
     clear_unused_files, has_guard, merge_files, open_unbranched, remove_temporary_files,
@@ -389,11 +390,21 @@ impl Branch {
     ) -> Result<Vec<Record>> {
         let data = self.data()?;
         tokio::task::spawn_blocking(move || {
-            data.state
-                .scan(start, end)
-                .filter(|record| !matches!(record, Ok(record) if record.is_deleted()))
-                .take(limit)
-                .collect()
+            live_records(&data.state, start, end).take(limit).collect()
+        })
+        .await?
+    }
+
+    /// Like `scan`, but also limits the size, and says where to go on.
+    pub async fn scan_page(
+        &self,
+        start: Bound<String>,
+        end: Bound<String>,
+        limit: PageLimit,
+    ) -> Result<Page<Record>> {
+        let data = self.data()?;
+        tokio::task::spawn_blocking(move || {
+            first_page(live_records(&data.state, start, end), limit)
         })
         .await?
     }
@@ -443,8 +454,24 @@ impl Branch {
     /// Up to `limit` keys that this branch changed since it was made or last merged.
     pub async fn changes(&self, start: Bound<String>, limit: usize) -> Result<Vec<Change>> {
         let data = self.data()?;
-        tokio::task::spawn_blocking(move || data.state.changes_since(&data.base, start, limit))
-            .await?
+        tokio::task::spawn_blocking(move || {
+            let changes = data.state.changes_since(&data.base, start)?;
+            changes.take(limit).collect()
+        })
+        .await?
+    }
+
+    /// Like `changes`, but also limits the size, and says where to go on.
+    pub async fn changes_page(
+        &self,
+        start: Bound<String>,
+        limit: PageLimit,
+    ) -> Result<Page<Change>> {
+        let data = self.data()?;
+        tokio::task::spawn_blocking(move || {
+            first_page(data.state.changes_since(&data.base, start)?, limit)
+        })
+        .await?
     }
 
     /// Makes this branch's changes in the branch it was made from, all at once. Changes made
@@ -469,6 +496,16 @@ impl Branch {
             .send(|answer| Command::Drop { name, answer })
             .await
     }
+}
+
+fn live_records(
+    state: &State,
+    start: Bound<String>,
+    end: Bound<String>,
+) -> impl Iterator<Item = Result<Record>> + '_ {
+    state
+        .scan(start, end)
+        .filter(|record| !matches!(record, Ok(record) if record.is_deleted()))
 }
 
 /// Sends an answer, given the reason if the log could not be written.
@@ -984,10 +1021,9 @@ fn merge(batch: &mut Batch, name: &str, on_conflict: OnConflict) -> Outcome<Merg
 
     let mut records = Vec::new();
     let mut conflicts = Vec::new();
-    let changes = branch
-        .state
-        .changes_since(&branch.base, Bound::Unbounded, usize::MAX)?;
+    let changes = branch.state.changes_since(&branch.base, Bound::Unbounded)?;
     for change in changes {
+        let change = change?;
         let current = parent.state.value(&change.key)?;
         if current == change.after {
             continue;
