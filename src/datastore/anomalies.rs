@@ -553,6 +553,87 @@ async fn soak_anomalies() {
     }
 }
 
+/// A store with a few branches and data files, and what it holds.
+async fn finished_store(dir: &Path) -> (LsmEngine, Model) {
+    let (steps, models) = script(7, 60, first_model());
+    let mut engine = LsmEngine::open_with(dir, TINY).unwrap();
+    for step in &steps {
+        if let Step::Reopen = step {
+            drop(engine);
+            engine = LsmEngine::open_with(dir, TINY).unwrap();
+        } else {
+            step.run(&engine).await.unwrap();
+        }
+    }
+    engine.settle().await;
+    assert!(data_files(dir) > 1);
+    (engine, models[steps.len()].clone())
+}
+
+#[tokio::test]
+async fn a_backup_is_whole_or_not_there_whatever_fails() {
+    let store = tempdir().unwrap();
+    let (engine, model) = finished_store(store.path()).await;
+    let mut failed = 0;
+    for failures in [Failures::Once, Failures::FromThenOn, Failures::Full] {
+        for operation in 0.. {
+            let backups = tempdir().unwrap();
+            let disk = Disk::watch(backups.path());
+            disk.fail_after(operation, failures);
+            let to = backups.path().join("b");
+            let made = engine.backup(&to).await;
+            let context = format!("{failures:?} at {operation}: {}", disk.first_failure());
+            let is_done = disk.repair() == 0;
+            drop(disk);
+            if made.is_ok() {
+                check_left(&to, &[&model], &context).await;
+            } else {
+                failed += 1;
+                // Unless removing it fails too.
+                assert!(
+                    !to.exists() || failures == Failures::FromThenOn,
+                    "{context}"
+                );
+                if failures == Failures::Full {
+                    let left = fs::read_dir(backups.path()).unwrap().count();
+                    assert_eq!(left, 0, "{context}: takes up space");
+                }
+            }
+            if is_done {
+                break;
+            }
+        }
+    }
+    assert!(failed > 50, "only {failed} failures");
+    // The store itself doesn't notice.
+    assert_eq!(read_all(&engine).await.unwrap(), model);
+}
+
+#[tokio::test]
+async fn a_backup_is_whole_or_not_there_after_a_power_loss() {
+    let store = tempdir().unwrap();
+    let (engine, model) = finished_store(store.path()).await;
+    let backups = tempdir().unwrap();
+    let disk = Disk::watch(backups.path());
+    engine.backup(backups.path().join("b")).await.unwrap();
+    let mut rng = StdRng::seed_from_u64(1);
+    let mut whole = 0;
+    for events in 0..=disk.events() {
+        for damage in 0..5 {
+            let left = tempdir().unwrap();
+            disk.lose_power(events, (damage > 0).then_some(&mut rng), left.path());
+            let copy = left.path().join("b");
+            let context = format!("power loss {damage} after {events}");
+            if copy.exists() {
+                check_left(&copy, &[&model], &context).await;
+                whole += 1;
+            }
+            assert!(events < disk.events() || copy.exists(), "{context}: lost");
+        }
+    }
+    assert!(whole >= 5);
+}
+
 /// The same script has to end the same, whichever ways there are to save time, and without any.
 /// SQLite does this by switching off its query optimizations.
 #[tokio::test]

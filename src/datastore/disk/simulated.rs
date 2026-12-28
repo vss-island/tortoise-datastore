@@ -71,6 +71,11 @@ enum Event {
         file: FileNumber,
         from: Option<PathBuf>,
     },
+    /// A folder and all that is in it has another name now.
+    MoveDir {
+        from: PathBuf,
+        to: PathBuf,
+    },
     Remove(PathBuf),
     SyncDir(PathBuf),
 }
@@ -276,9 +281,26 @@ fn parent(path: &Path) -> &Path {
 /// The folder that has to be synced to make this change of a name safe. Renames stay in one.
 fn folder_of(event: &Event) -> &Path {
     match event {
-        Event::CreateDir(path) | Event::Remove(path) | Event::Name { path, .. } => parent(path),
+        Event::CreateDir(path)
+        | Event::Remove(path)
+        | Event::MoveDir { to: path, .. }
+        | Event::Name { path, .. } => parent(path),
         _ => unreachable!("only changes of names are kept here"),
     }
+}
+
+fn moved(path: &Path, from: &Path, to: &Path) -> PathBuf {
+    match path.strip_prefix(from) {
+        Ok(rest) if rest.as_os_str().is_empty() => to.to_path_buf(),
+        Ok(rest) => to.join(rest),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// Everything in `names` that is in a folder has to move along with it.
+fn move_all<T>(names: &mut BTreeMap<PathBuf, T>, from: &Path, to: &Path) {
+    let old = std::mem::take(names);
+    names.extend(old.into_iter().map(|(name, t)| (moved(&name, from, to), t)));
 }
 
 fn write_at(content: &mut Vec<u8>, at: usize, bytes: &[u8]) {
@@ -346,7 +368,9 @@ impl Left {
                 }
                 self.pending.push(event);
             }
-            Event::CreateDir(_) | Event::Remove(_) => self.pending.push(event),
+            Event::CreateDir(_) | Event::Remove(_) | Event::MoveDir { .. } => {
+                self.pending.push(event)
+            }
         }
     }
 
@@ -355,6 +379,12 @@ impl Left {
             Event::CreateDir(path) => self.dirs.push(path),
             Event::Remove(path) => {
                 self.names.remove(&path);
+            }
+            Event::MoveDir { from, to } => {
+                move_all(&mut self.names, &from, &to);
+                for dir in &mut self.dirs {
+                    *dir = moved(dir, &from, &to);
+                }
             }
             Event::Name { path, file, from } => {
                 if let Some(from) = from {
@@ -385,12 +415,18 @@ impl Left {
         }
         let mut left: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
         self.dirs.sort();
+        // What is in a folder that isn't there is gone too.
+        let is_in = |left: &[(PathBuf, _)], path: &Path| {
+            let folder = parent(path);
+            folder == root || left.iter().any(|(dir, _)| dir == folder)
+        };
         for dir in self.dirs {
-            left.push((dir, None));
+            if is_in(&left, &dir) {
+                left.push((dir, None));
+            }
         }
         for (path, file) in self.names {
-            let folder = parent(&path);
-            if folder != root && !left.iter().any(|(dir, _)| dir == folder) {
+            if !is_in(&left, &path) {
                 continue;
             }
             let LeftFile { safe, pending } = &self.files[file];
@@ -660,8 +696,15 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
         "rename",
         || real::rename(from, to),
         |state| {
-            // Only backups rename a folder, and these are not watched.
-            state.name(to, Some(from));
+            if to.is_dir() {
+                move_all(&mut state.names, from, to);
+                state.events.push(Event::MoveDir {
+                    from: from.to_path_buf(),
+                    to: to.to_path_buf(),
+                });
+            } else {
+                state.name(to, Some(from));
+            }
         },
     )
 }
@@ -699,8 +742,11 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     create_dir(path)
 }
 
+/// As one operation. What a power loss leaves of the folder is not worked out.
 pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
-    real::remove_dir_all(path)
+    let path = path.as_ref();
+    let remove = || real::remove_dir_all(path);
+    change(path, Kind::Other, "remove folder", remove, |_| {})
 }
 
 fn start_read(path: &Path, what: &str) -> io::Result<()> {
