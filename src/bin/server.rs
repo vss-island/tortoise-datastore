@@ -9,7 +9,7 @@ use actix_web::{get, web::Data, App, HttpResponse, HttpServer, Responder};
 use anyhow::{bail, Context, Result};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod};
 use tortoise_datastore::{
-    configure, limit_requests, record_requests, HttpMetrics, Limits, LsmEngine,
+    configure, limit_requests, record_requests, HttpMetrics, Limits, LsmEngine, Options,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -35,6 +35,7 @@ struct Config {
     addr: String,
     data_dir: PathBuf,
     tls: Option<TlsConfig>,
+    recover: bool,
     max_requests: usize,
 }
 
@@ -63,6 +64,11 @@ impl Config {
                 .unwrap_or_else(|| DEFAULT_DATA_DIR.to_string())
                 .into(),
             tls,
+            recover: match var("TORTOISE_RECOVER").as_deref() {
+                None | Some("0") => false,
+                Some("1") => true,
+                Some(other) => bail!("TORTOISE_RECOVER must be 0 or 1, not {other}"),
+            },
             max_requests,
         })
     }
@@ -167,7 +173,16 @@ async fn main() -> Result<()> {
     env::set_current_dir(&data_dir)?;
     // First, because it also raises the limit on open files that the storage engine goes by.
     let max_connections = max_connections();
-    let engine = LsmEngine::open(&data_dir)
+    if config.recover {
+        warn!(
+            "TORTOISE_RECOVER is set, so damage to the log is skipped. Unset it after this start"
+        );
+    }
+    let options = Options {
+        recover: config.recover,
+        ..Options::default()
+    };
+    let engine = LsmEngine::open_with(&data_dir, options)
         .with_context(|| format!("could not open data in {}", data_dir.display()))?;
 
     let metrics = Data::new(HttpMetrics::default());
@@ -223,6 +238,7 @@ mod tests {
             addr: "127.0.0.1:8088".to_string(),
             data_dir: "data".into(),
             tls: None,
+            recover: false,
             max_requests: 1024,
         };
         assert_eq!(load(&[]).unwrap(), expected);
@@ -236,6 +252,7 @@ mod tests {
             ("TORTOISE_DATA_DIR", "/var/lib/tortoise"),
             ("TORTOISE_TLS_CERT", "cert.pem"),
             ("TORTOISE_TLS_KEY", "key.pem"),
+            ("TORTOISE_RECOVER", "1"),
             ("TORTOISE_MAX_REQUESTS", "50"),
         ])
         .unwrap();
@@ -248,6 +265,7 @@ mod tests {
                     cert: "cert.pem".into(),
                     key: "key.pem".into(),
                 }),
+                recover: true,
                 max_requests: 50,
             }
         );
@@ -264,5 +282,6 @@ mod tests {
     fn rejects_half_configured_tls() {
         assert!(load(&[("TORTOISE_TLS_CERT", "cert.pem")]).is_err());
         assert!(load(&[("TORTOISE_TLS_KEY", "key.pem")]).is_err());
+        assert!(load(&[("TORTOISE_RECOVER", "yes")]).is_err());
     }
 }

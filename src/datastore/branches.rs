@@ -17,11 +17,12 @@ use std::sync::Arc;
 use imbl::ordmap::DiffItem;
 use imbl::OrdMap;
 use serde::Serialize;
+use tracing::error;
 
 use super::folder::Folder;
 use super::scan::merge;
 use super::tables::{get_from, pick_merge, DataFile, FileList, Scan};
-use super::wal::{add_line, Entry, SavedState, MAIN};
+use super::wal::{add_line, Entry, SavedState, MAIN, VERSION};
 use super::Record;
 use crate::error::DatastoreError;
 use crate::Result;
@@ -364,6 +365,7 @@ impl Branches {
                 self.release(&dropped.base.files);
             }
             Entry::Flush { branch, file } => {
+                self.branch_mut(branch)?;
                 let file = self.file(file);
                 self.hold(std::slice::from_ref(&file));
                 let state = &mut self.branch_mut(branch)?.state;
@@ -484,7 +486,7 @@ impl Branches {
         add_line(
             &mut saver.lines,
             &Entry::Start {
-                version: 1,
+                version: VERSION,
                 next_branch: self.next_branch,
                 next_file: self.next_file,
             },
@@ -508,7 +510,9 @@ impl Branches {
     }
 
     /// Rebuilds the state from a log.
-    pub fn load(folder: &Folder, entries: Vec<Entry>) -> Result<Branches> {
+    ///
+    /// `recover` skips changes that depend on a damaged part of the log.
+    pub fn load(folder: &Folder, entries: Vec<Entry>, recover: bool) -> Result<Branches> {
         let mut branches = Branches::new(folder);
         let mut lists: Vec<FileList> = Vec::new();
         let mut recents: Vec<Recent> = Vec::new();
@@ -577,7 +581,10 @@ impl Branches {
                         base,
                     });
                 }
-                entry => branches.apply(entry)?,
+                entry => match branches.apply(entry) {
+                    Err(e) if recover => error!("Skipped a change: {}", e),
+                    result => result?,
+                },
             }
         }
         // These may be long gone already. What is left is cleared by folder listing.

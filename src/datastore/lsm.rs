@@ -37,6 +37,8 @@ pub struct Options {
     /// Data files to keep open between reads. Others are opened again when needed. If the
     /// system allows few open files, a quarter of what it allows is used instead.
     pub max_open_files: usize,
+    /// Open a store with a damaged log anyway, without the changes in the damaged parts.
+    pub recover: bool,
 }
 
 impl Default for Options {
@@ -46,6 +48,7 @@ impl Default for Options {
             max_recent_bytes: 64 * 1024 * 1024,
             max_log_growth: 4 * 1024 * 1024,
             max_open_files: 128,
+            recover: false,
         }
     }
 }
@@ -167,7 +170,7 @@ impl LsmEngine {
         // Takes the lock above first, because this can repair the log, and another engine may
         // still be appending to it.
         let log = path.join("wal.log");
-        let (mut wal, contents) = Wal::open(&log)?;
+        let (mut wal, contents) = Wal::open(&log, options.recover)?;
         let folder = Folder::new(&dir, options.max_open_files);
         let mut branches = if contents.without_branches {
             if has_guard(&dir) {
@@ -183,14 +186,13 @@ impl LsmEngine {
             }
             branches
         } else {
-            let mut branches = Branches::load(&folder, contents.entries)?;
+            let mut branches = Branches::load(&folder, contents.entries, contents.damaged)?;
             branches.open_files()?;
             let highest = clear_unused_files(&dir, |id| branches.uses_file(id), contents.damaged)?;
             branches.next_file = branches.next_file.max(highest + 1);
             branches
         };
-        if contents.without_branches {
-            // Before anything else is logged, because it would be out of place in the old one.
+        if contents.must_replace {
             let lines = branches.save()?;
             wal.replace(&lines)?;
         }
@@ -317,7 +319,7 @@ impl LsmEngine {
     pub(crate) fn with_unwritable_log(path: &std::path::Path) -> LsmEngine {
         let wal_path = path.join("wal.log");
         fs::write(&wal_path, "").unwrap();
-        let wal = Wal::from_file(&wal_path, File::open(&wal_path).unwrap()).unwrap();
+        let wal = Wal::from_file(&wal_path, File::open(&wal_path).unwrap(), 0).unwrap();
         let dir = path.join("sst");
         let options = Options::default();
         let folder = Folder::new(&dir, options.max_open_files);
@@ -883,13 +885,21 @@ mod tests {
     use rand::{rngs::StdRng, Rng, SeedableRng};
     use std::collections::BTreeMap;
 
+    const RECOVER: Options = Options {
+        max_recent_records: 1000,
+        max_recent_bytes: 1024 * 1024,
+        max_log_growth: 1024 * 1024,
+        max_open_files: 128,
+        recover: true,
+    };
+
     async fn read(engine: &LsmEngine, key: &str) -> Option<String> {
         engine.get(key.to_string()).await.unwrap()?.value
     }
 
     /// Adds a record as an earlier version could have left it, with any timestamp.
     fn append_to_log(dir: &std::path::Path, record: &Record) {
-        let (mut wal, _) = Wal::open(&dir.join("wal.log")).unwrap();
+        let (mut wal, _) = Wal::open(&dir.join("wal.log"), false).unwrap();
         let mut lines = Vec::new();
         let entry = Entry::Write {
             branch: MAIN,
@@ -1056,10 +1066,67 @@ mod tests {
         let log = dir.path().join("wal.log");
         let text = fs::read_to_string(&log).unwrap();
         // Without this line, the log says nothing about the data file.
-        fs::write(&log, text.replace("{\"flush\"", "x\"flush\"")).unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let damaged = text.replace("{\"flush\"", "x\"flush\"");
+        fs::write(&log, &damaged).unwrap();
+        for _ in 0..2 {
+            assert!(LsmEngine::open(dir.path()).is_err());
+        }
+        assert_eq!(fs::read_to_string(&log).unwrap(), damaged);
+        assert!(dir.path().join("sst/1.sst").exists());
+
+        let engine = LsmEngine::open_with(dir.path(), RECOVER).unwrap();
         assert_keys(&engine, 1500).await;
         assert!(dir.path().join("sst/1.sst.unused").exists());
+        drop(engine);
+        // The log is in order again, so recovering is only needed once.
+        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
+    }
+
+    #[tokio::test]
+    async fn recovers_the_rest_when_the_line_that_made_a_branch_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        write_keys(&engine, 10).await;
+        let lost = engine.main().create_branch("lost").await.unwrap();
+        lost.put("x".into(), "y".into()).await.unwrap();
+        lost.merge(OnConflict::Fail).await.unwrap();
+        engine.main().create_branch("kept").await.unwrap();
+        drop((engine, lost));
+        let log = dir.path().join("wal.log");
+        let text = fs::read_to_string(&log).unwrap();
+        fs::write(&log, text.replacen("{\"create\"", "x\"create\"", 1)).unwrap();
+        assert!(LsmEngine::open(dir.path()).is_err());
+
+        let engine = LsmEngine::open_with(dir.path(), RECOVER).unwrap();
+        assert_keys(&engine, 10).await;
+        let names: Vec<_> = engine.branches().into_iter().map(|b| b.name).collect();
+        assert_eq!(names, ["kept", "main"]);
+    }
+
+    /// A store as the version before batches left it.
+    #[tokio::test]
+    async fn opens_a_log_with_branches_but_without_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        write_keys(&engine, 1500).await;
+        let branch = engine.main().create_branch("b").await.unwrap();
+        branch.put("only".into(), "here".into()).await.unwrap();
+        drop((engine, branch));
+        let log = dir.path().join("wal.log");
+        let text = fs::read_to_string(&log).unwrap();
+        let old: String = text
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with('\t'))
+            .collect();
+        fs::write(&log, old.replacen("\"version\":2", "\"version\":1", 1)).unwrap();
+
+        for _ in 0..2 {
+            let engine = LsmEngine::open(dir.path()).unwrap();
+            assert_keys(&engine, 1500).await;
+            let only = engine.branch("b").get("only".into()).await.unwrap();
+            assert_eq!(only.unwrap().value.as_deref(), Some("here"));
+            assert!(fs::read(&log).unwrap().starts_with(b"\t"));
+        }
     }
 
     #[tokio::test]
@@ -1144,6 +1211,7 @@ mod tests {
         max_recent_bytes: 2_000,
         max_log_growth: 3_000,
         max_open_files: 3,
+        recover: false,
     };
 
     type Values = BTreeMap<String, String>;
@@ -1396,8 +1464,8 @@ mod tests {
                 let mut logs = vec![old_log.clone(), new_log.clone()];
                 if new_log.starts_with(&old_log) {
                     let added = old_log.len()..new_log.len();
-                    let line_ends = added.clone().filter(|i| new_log[*i] == b'\n');
-                    logs.extend(line_ends.map(|i| new_log[..=i].to_vec()));
+                    let batches = added.clone().filter(|i| new_log[*i] == b'\t');
+                    logs.extend(batches.map(|i| new_log[..i].to_vec()));
                     if !added.is_empty() {
                         logs.push(new_log[..rng.gen_range(added)].to_vec());
                     }
@@ -1413,11 +1481,12 @@ mod tests {
                     }
                     let engine = LsmEngine::open_with(crashed.path(), SMALL).unwrap();
                     let is_old = log.len() <= old_log.len() && old_log.starts_with(&log);
-                    // The change itself is the first line that a step adds.
+                    // The change itself is the first batch that a step adds.
                     let is_new = !is_old
                         && (!log.starts_with(&old_log)
-                            || log[old_log.len()..].contains(&b'\n')
-                            || new_log.get(log.len()) == Some(&b'\n'));
+                            || log[old_log.len() + 1..].contains(&b'\t')
+                            || log.len() == new_log.len()
+                            || new_log[log.len()] == b'\t');
                     check(&engine, if is_new { &model } else { &before }).await;
                     check_files(&engine, crashed.path()).await;
                 }
