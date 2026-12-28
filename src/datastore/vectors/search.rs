@@ -16,6 +16,7 @@ use crate::datastore::branches::Recent;
 use crate::datastore::page::key_range;
 use crate::datastore::table::Table;
 use crate::datastore::tables::DataFile;
+use crate::datastore::Record;
 use crate::error::DatastoreError;
 use crate::Result;
 
@@ -174,7 +175,7 @@ impl Sources<'_> {
             .range::<_, str>((Bound::Included(prefix), Bound::Unbounded))
             .take_while(|(key, _)| key.starts_with(prefix));
         for (_, record) in in_range {
-            let part = Part::new(std::iter::once(Ok((**record).clone())))?;
+            let part = Part::new(std::iter::once(Ok(Record::clone(record))))?;
             each_in(&part, self.files.len())?;
         }
         let (start, end) = key_range(Some(prefix.to_string()), None, None);

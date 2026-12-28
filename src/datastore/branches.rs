@@ -11,7 +11,8 @@
 //! conflicts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Bound;
+use std::ops::{Bound, Deref};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use imbl::ordmap::DiffItem;
@@ -31,11 +32,62 @@ use crate::error::DatastoreError;
 use crate::Result;
 
 /// The saved state is split into batches of about this size.
-const BATCH_BYTES: usize = 256 * 1024;
+const BATCH_BYTES: u64 = 256 * 1024;
 /// About how much a record takes in the log besides its key and value.
 const RECORD_OVERHEAD: u64 = 60;
 
-pub type Recent = OrdMap<Arc<str>, Arc<Record>>;
+pub type Recent = OrdMap<Arc<str>, Arc<InMemory>>;
+
+/// About how much memory a recent record takes up besides its key and value.
+const MEMORY_OVERHEAD: u64 = 250;
+
+/// How much memory the recent records of all branches take up. Each counts once, however many
+/// branches have it, and until the last reader is done with it.
+#[derive(Clone, Default)]
+pub struct Memory(Arc<AtomicU64>);
+
+impl Memory {
+    pub fn used(&self) -> u64 {
+        self.0.load(Relaxed)
+    }
+
+    fn hold(&self, record: Record) -> InMemory {
+        self.0.fetch_add(footprint(&record), Relaxed);
+        InMemory {
+            record,
+            memory: self.clone(),
+        }
+    }
+}
+
+pub struct InMemory {
+    record: Record,
+    memory: Memory,
+}
+
+impl Drop for InMemory {
+    fn drop(&mut self) {
+        self.memory.0.fetch_sub(footprint(&self.record), Relaxed);
+    }
+}
+
+impl Deref for InMemory {
+    type Target = Record;
+
+    fn deref(&self) -> &Record {
+        &self.record
+    }
+}
+
+impl PartialEq for InMemory {
+    fn eq(&self, other: &InMemory) -> bool {
+        self.record == other.record
+    }
+}
+
+fn footprint(record: &Record) -> u64 {
+    size(record) + MEMORY_OVERHEAD
+}
 
 /// Everything in a branch at one moment. Cloning it takes constant time.
 #[derive(Clone, Default)]
@@ -43,6 +95,8 @@ pub struct State {
     files: FileList,
     /// Newer than the files.
     recent: Recent,
+    /// How much memory these take up, also if other states have them too.
+    memory: u64,
     /// How many recent records were there when the branch was made.
     inherited: usize,
     /// Bytes written since the branch was made or last moved its records to a file.
@@ -55,7 +109,7 @@ pub struct State {
 impl State {
     /// The record for `key`, delete markers included.
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
-        let recent = self.recent.get(key).map(|record| (**record).clone());
+        let recent = self.recent.get(key).map(|found| found.record.clone());
         get_from(&self.files, key, recent)
     }
 
@@ -162,7 +216,7 @@ impl State {
         }
     }
 
-    fn add(&mut self, records: Vec<Record>) {
+    fn add(&mut self, records: Vec<Record>, memory: &Memory) {
         for record in records {
             // Earlier versions could log an older record after a newer one.
             let superseded = self
@@ -173,13 +227,20 @@ impl State {
                 continue;
             }
             self.written += size(&record);
-            self.recent
-                .insert(record.key.as_str().into(), Arc::new(record));
+            self.replace(record, memory);
+        }
+    }
+
+    fn replace(&mut self, record: Record, memory: &Memory) {
+        self.memory += footprint(&record);
+        let key = record.key.as_str().into();
+        if let Some(replaced) = self.recent.insert(key, Arc::new(memory.hold(record))) {
+            self.memory -= footprint(&replaced);
         }
     }
 
     pub fn recent_records(&self) -> Vec<&Record> {
-        self.recent.values().map(|record| &**record).collect()
+        self.recent.values().map(|found| &found.record).collect()
     }
 
     /// Keys whose recent record is not the one it was in the `earlier` state of this branch.
@@ -202,9 +263,78 @@ impl State {
         let own = self.recent.len().saturating_sub(self.inherited);
         (own > max_records && own >= self.inherited) || self.written > max_bytes
     }
+
+    /// About how much memory the records take up that it hasn't inherited.
+    fn own_memory(&self) -> u64 {
+        let len = self.recent.len() as u64;
+        let own = len.saturating_sub(self.inherited as u64);
+        self.memory * own / len.max(1)
+    }
+
+    pub fn without_files(self) -> State {
+        State {
+            files: FileList::default(),
+            ..self
+        }
+    }
+
+    /// The records that this state has on top of an `earlier` one, if reading both gives this
+    /// state. Both must be from the time between the same two flushes of a branch.
+    pub fn records_after(&self, earlier: &State) -> Option<Vec<&Record>> {
+        if self.last_flush != earlier.last_flush {
+            return None;
+        }
+        let added = earlier.recent.diff(&self.recent).map(|item| match item {
+            DiffItem::Add(_, record) => Some(&record.record),
+            DiffItem::Update {
+                old: (_, old),
+                new: (_, new),
+            } => (new.timestamp >= old.timestamp).then_some(&new.record),
+            DiffItem::Remove(..) => None,
+        });
+        added.collect()
+    }
+
+    /// Whether the state still has all that is in `base`, in the same places.
+    fn is_based_on(&self, base: &State) -> bool {
+        let same_files = self.shares_files(base)
+            || (self.files.iter().map(|file| file.id)).eq(base.files.iter().map(|file| file.id));
+        same_files
+            && (base.recent.ptr_eq(&self.recent)
+                || !(base.recent.diff(&self.recent))
+                    .any(|item| matches!(item, DiffItem::Remove(..))))
+    }
+
+    /// The state after its recent records were written to `file`, except these, which are newer.
+    fn after_flush(&self, files: FileList, file: FileId, recent: Recent) -> State {
+        debug_assert_eq!(files.last().map(|file| file.id), Some(file));
+        State {
+            files,
+            memory: recent.values().map(|record| footprint(record)).sum(),
+            written: recent.values().map(|record| size(record)).sum(),
+            inherited: 0,
+            last_flush: Some(file),
+            recent,
+        }
+    }
 }
 
-fn size(record: &Record) -> u64 {
+fn with_file(files: &FileList, file: Arc<DataFile>) -> FileList {
+    let mut files = files.to_vec();
+    files.push(file);
+    Arc::new(files)
+}
+
+/// Which recent records of a branch are written to a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Flushed {
+    /// The current ones.
+    State,
+    /// Those that it started with.
+    Base,
+}
+
+pub fn size(record: &Record) -> u64 {
     (record.key.len() + record.value.as_ref().map_or(0, |value| value.len())) as u64
 }
 
@@ -243,6 +373,7 @@ pub struct Branches {
     files: OrdMap<FileId, FileUse>,
     /// Files that no branch has used since the last call to `take_unused`.
     unused: Vec<Arc<DataFile>>,
+    pub memory: Memory,
     pub next_branch: BranchId,
     pub next_file: FileId,
 }
@@ -270,6 +401,7 @@ impl Branches {
             by_id: OrdMap::unit(BranchId::MAIN, Arc::new(main)),
             files: OrdMap::new(),
             unused: Vec::new(),
+            memory: Memory::default(),
             next_branch: BranchId::MAIN.next(),
             next_file: FileId::FIRST,
         }
@@ -407,7 +539,10 @@ impl Branches {
                     state,
                 });
             }
-            Entry::Write { branch, records } => self.branch_mut(branch)?.state.add(records),
+            Entry::Write { branch, records } => {
+                let memory = self.memory.clone();
+                self.branch_mut(branch)?.state.add(records, &memory);
+            }
             Entry::Merge { branch, records } => {
                 let child = self.branch_mut(branch)?;
                 let parent = child.parent;
@@ -415,7 +550,8 @@ impl Branches {
                 let new_files = child.state.files.clone();
                 self.hold(&new_files);
                 self.release(&old_base.files);
-                self.branch_mut(parent)?.state.add(records);
+                let memory = self.memory.clone();
+                self.branch_mut(parent)?.state.add(records, &memory);
             }
             Entry::Refresh { branch, records } => {
                 let parent = self.branch_mut(branch)?.parent;
@@ -423,10 +559,11 @@ impl Branches {
                 // Holds the new files first, because most are among the old ones.
                 self.hold(&now.files);
                 self.hold(&now.files);
+                let memory = self.memory.clone();
                 let child = self.branch_mut(branch)?;
                 let old_base = std::mem::replace(&mut child.base, now.clone());
                 let old_state = std::mem::replace(&mut child.state, now);
-                child.state.add(records);
+                child.state.add(records, &memory);
                 self.release(&old_base.files);
                 self.release(&old_state.files);
             }
@@ -445,6 +582,21 @@ impl Branches {
                 file,
                 newer,
             } => self.flush(branch, file, &newer)?,
+            Entry::FlushBase {
+                branches,
+                after,
+                file,
+            } => {
+                let after = match after {
+                    Some(id) => Some(self.branch_mut(id)?.base.files.clone()),
+                    None => None,
+                };
+                // Mostly the same list for all of them, so keep sharing it.
+                let mut lists = None;
+                for branch in branches {
+                    self.flush_base(branch, after.as_ref(), file, &mut lists)?;
+                }
+            }
             Entry::Replace { files, with } => self.replace(&files, with)?,
             Entry::Start { .. }
             | Entry::Files { .. }
@@ -467,18 +619,102 @@ impl Branches {
             .filter_map(|key| state.recent.get_key_value(key.as_str()))
             .map(|(key, record)| (key.clone(), record.clone()))
             .collect();
-        let mut files = state.files.to_vec();
-        *state = State {
-            last_flush: Some(file.id),
-            files: {
-                files.push(file);
-                Arc::new(files)
-            },
-            written: recent.values().map(|record| size(record)).sum(),
-            inherited: 0,
-            recent,
-        };
+        let id = file.id;
+        *state = state.after_flush(with_file(&state.files, file), id, recent);
         Ok(())
+    }
+
+    /// Replaces the recent records that the branch started with by the file.
+    /// The file follows those in `after`, or else those that the branch had. `lists` has the
+    /// last list that got the file, without and with it.
+    fn flush_base(
+        &mut self,
+        branch: BranchId,
+        after: Option<&FileList>,
+        file: FileId,
+        lists: &mut Option<(FileList, FileList)>,
+    ) -> Result<()> {
+        self.branch_mut(branch)?;
+        let file = self.file(file);
+        let BranchData { state, base, .. } = self.branch_mut(branch)?;
+        let without = after.unwrap_or(&base.files).clone();
+        let files = match lists {
+            Some((other, with)) if Arc::ptr_eq(other, &without) => with.clone(),
+            _ => with_file(&without, file.clone()),
+        };
+        *lists = Some((without, files.clone()));
+        let mut released = vec![base.files.clone()];
+        // Else the branch has moved these records to a file of its own.
+        let in_state = state.is_based_on(base);
+        if in_state {
+            released.push(state.files.clone());
+            let own = base.recent.diff(&state.recent);
+            let own = own.filter_map(|item| match item {
+                DiffItem::Add(key, record)
+                | DiffItem::Update {
+                    new: (key, record), ..
+                } => Some((key.clone(), record.clone())),
+                DiffItem::Remove(..) => None,
+            });
+            *state = state.after_flush(files.clone(), file.id, own.collect());
+        }
+        *base = base.after_flush(files.clone(), file.id, Recent::new());
+        for old in released {
+            self.hold(&files);
+            self.release(&old);
+        }
+        Ok(())
+    }
+
+    /// The last file with records that the branch started with.
+    pub fn base_flush(&self, id: BranchId) -> Option<FileId> {
+        self.by_id(id)?.base.last_flush
+    }
+
+    /// Branches that started with the very same recent records as in this state.
+    pub fn based_on(&self, base: &State) -> Vec<BranchId> {
+        let branches = self.by_id.values();
+        branches
+            .filter(|branch| branch.base.recent.ptr_eq(&base.recent))
+            .map(|branch| branch.id)
+            .collect()
+    }
+
+    /// What to write to a file next in order to free memory, if there is something worth it.
+    ///
+    /// Records that a branch started with stay in memory after its parent has moved them to a
+    /// file, because the parent's file can have newer ones. They are freed once all branches
+    /// from that time have them in files, so this starts with the oldest ones.
+    pub fn pick_flush(&self, min_own: u64) -> Option<(BranchId, Flushed)> {
+        let mut oldest: Option<&BranchData> = None;
+        let mut largest: Option<&BranchData> = None;
+        for branch in self.by_id.values() {
+            let parent = self.by_id.get(&branch.parent);
+            let left_behind = !branch.base.recent.is_empty()
+                && parent.is_none_or(|parent| parent.state.last_flush != branch.base.last_flush);
+            let age = |branch: &BranchData| (branch.base.last_flush, branch.id);
+            if left_behind && oldest.is_none_or(|oldest| age(branch) < age(oldest)) {
+                oldest = Some(branch);
+            }
+            let own = branch.state.own_memory();
+            if own >= min_own.max(1) && largest.is_none_or(|l| own > l.state.own_memory()) {
+                largest = Some(branch);
+            }
+        }
+        match (oldest, largest) {
+            (Some(oldest), Some(largest)) if oldest.base.memory >= largest.state.own_memory() => {
+                Some((oldest.id, Flushed::Base))
+            }
+            // Else the file would also get what it started with, and that would stay in memory.
+            (_, Some(largest))
+                if !largest.base.recent.is_empty() && largest.state.is_based_on(&largest.base) =>
+            {
+                Some((largest.id, Flushed::Base))
+            }
+            (_, Some(largest)) => Some((largest.id, Flushed::State)),
+            (Some(oldest), None) => Some((oldest.id, Flushed::Base)),
+            (None, None) => None,
+        }
     }
 
     fn insert(&mut self, branch: BranchData) {
@@ -593,14 +829,14 @@ impl Branches {
     /// - The first has the lists of files. Without it, only a backup helps.
     /// - Then come the recent records. Damage there costs only records.
     /// - The last ones have the branches.
-    pub fn save(&self, max_batches: u64) -> Result<Vec<Vec<u8>>> {
+    pub fn save(&self, max_batches: u64) -> Result<SavedLog> {
         let mut saver = Saver::default();
         let mut branches = Parts::default();
         // A parent has a lower number than its children, so it is always saved first.
         for branch in self.by_id.values() {
             let base = saver.state(&branch.base, branch.parent)?;
             let state = saver.state(&branch.state, branch.id)?;
-            branches.add(&Entry::Branch {
+            branches.add_entry(&Entry::Branch {
                 id: branch.id,
                 name: branch.name.clone(),
                 parent: branch.parent,
@@ -608,15 +844,18 @@ impl Branches {
                 base,
             })?;
         }
-        let mut rest = saver.records.0;
-        rest.append(&mut branches.0);
+        let mut rest = saver.records.batches;
+        rest.append(&mut branches.batches);
         let max_rest = usize::try_from(max_batches).unwrap_or(usize::MAX).max(2) - 1;
-        let rest: Vec<Vec<u8>> = rest
-            .chunks(rest.len().div_ceil(max_rest).max(1))
-            .map(|batches| batches.concat())
-            .collect();
+        let in_each = rest.len().div_ceil(max_rest).max(1);
+        let mut batches = vec![Vec::new()];
+        for (i, lines) in rest.into_iter().enumerate() {
+            if max_batches >= 2 && i % in_each == 0 {
+                batches.push(Vec::new());
+            }
+            batches.last_mut().expect("never empty").extend(lines);
+        }
 
-        let together = max_batches < 2;
         let mut first = Vec::new();
         add_line(
             &mut first,
@@ -624,17 +863,13 @@ impl Branches {
                 version: VERSION,
                 next_branch: self.next_branch,
                 next_file: self.next_file,
-                batches: if together { 1 } else { 1 + rest.len() as u64 },
+                batches: batches.len() as u64,
                 recents: saver.recents_from,
             },
         )?;
         first.append(&mut saver.files);
-        let mut batches = vec![first];
-        batches.extend(rest);
-        if together {
-            return Ok(vec![batches.concat()]);
-        }
-        Ok(batches)
+        batches[0].insert(0, Line::Ready(first));
+        Ok(SavedLog(batches.into_iter()))
     }
 
     /// Rebuilds the state from a log.
@@ -678,17 +913,19 @@ impl Branches {
                     records,
                     removed,
                 } => {
-                    let mut recent = match from {
+                    let mut state = match from {
                         Some(from) => recents.get(from)?,
-                        None => Recent::new(),
+                        None => State::default(),
                     };
                     for key in removed {
-                        recent.remove(key.as_str());
+                        if let Some(removed) = state.recent.remove(key.as_str()) {
+                            state.memory -= footprint(&removed);
+                        }
                     }
                     for record in records {
-                        recent.insert(record.key.as_str().into(), Arc::new(record));
+                        state.replace(record, &branches.memory);
                     }
-                    recents.add(id, recent)?;
+                    recents.add(id, state)?;
                 }
                 Entry::Branch {
                     id,
@@ -700,10 +937,10 @@ impl Branches {
                     let restore = |from: SavedState| -> Result<State> {
                         Ok(State {
                             files: saved(&lists, from.files)?,
-                            recent: recents.get(from.recent)?,
                             inherited: from.inherited,
                             written: from.written,
                             last_flush: from.last_flush,
+                            ..recents.get(from.recent)?
                         })
                     };
                     needs_main &= id != BranchId::MAIN;
@@ -779,14 +1016,15 @@ fn saved<T: Clone>(saved: &[T], id: usize) -> Result<T> {
 /// The sets of recent records in a log, by their number.
 #[derive(Default)]
 struct SavedRecents {
-    sets: BTreeMap<usize, Recent>,
+    /// States that have only these records.
+    sets: BTreeMap<usize, State>,
     /// What each goes on from, also for those that are missing.
     from: Vec<Option<usize>>,
     recover: bool,
 }
 
 impl SavedRecents {
-    fn add(&mut self, id: usize, recent: Recent) -> Result<()> {
+    fn add(&mut self, id: usize, recent: State) -> Result<()> {
         if !self.recover {
             in_order(id, self.sets.len())?;
         }
@@ -794,7 +1032,7 @@ impl SavedRecents {
         Ok(())
     }
 
-    fn get(&self, mut id: usize) -> Result<Recent> {
+    fn get(&self, mut id: usize) -> Result<State> {
         loop {
             if let Some(recent) = self.sets.get(&id) {
                 return Ok(recent.clone());
@@ -805,24 +1043,99 @@ impl SavedRecents {
             // Leaves out only what the damaged part added.
             match self.from.get(id).copied().flatten() {
                 Some(from) if from < id => id = from,
-                _ => return Ok(Recent::new()),
+                _ => return Ok(State::default()),
             }
         }
     }
 }
 
-/// Lines in batches of up to `BATCH_BYTES`, or of one line if that is longer.
+/// The batches of a new log. Each is only put together when it is needed, because all of them
+/// can take up more memory than the records.
+pub struct SavedLog(std::vec::IntoIter<Vec<Line>>);
+
+impl Iterator for SavedLog {
+    type Item = Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let lines = self.0.next()?;
+        let mut batch = Vec::new();
+        let added = lines
+            .into_iter()
+            .try_for_each(|line| line.add_to(&mut batch));
+        Some(added.map(|_| batch))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl ExactSizeIterator for SavedLog {}
+
+enum Line {
+    Ready(Vec<u8>),
+    Recent {
+        id: usize,
+        from: Option<usize>,
+        records: Vec<Arc<InMemory>>,
+        removed: Vec<String>,
+    },
+}
+
+impl Line {
+    fn add_to(self, batch: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Line::Ready(mut line) => {
+                batch.append(&mut line);
+                Ok(())
+            }
+            Line::Recent {
+                id,
+                from,
+                records,
+                removed,
+            } => {
+                let records = records.iter().map(|found| found.record.clone()).collect();
+                let entry = Entry::Recent {
+                    id,
+                    from,
+                    records,
+                    removed,
+                };
+                add_line(batch, &entry)
+            }
+        }
+    }
+}
+
+/// Lines in batches of about `BATCH_BYTES`, or of one line if that is longer.
 #[derive(Default)]
-struct Parts(Vec<Vec<u8>>);
+struct Parts {
+    batches: Vec<Vec<Line>>,
+    /// About how long the last one is.
+    last_len: u64,
+}
 
 impl Parts {
-    fn add(&mut self, entry: &Entry) -> Result<()> {
+    fn add(&mut self, line: Line, len: u64) {
+        match self.batches.last_mut() {
+            // A bit more, so that a small line doesn't get a batch of its own before a full one.
+            Some(batch) if self.last_len + len <= BATCH_BYTES / 8 * 9 => {
+                batch.push(line);
+                self.last_len += len;
+            }
+            _ => {
+                self.batches.push(vec![line]);
+                self.last_len = len;
+            }
+        }
+    }
+
+    fn add_entry(&mut self, entry: &Entry) -> Result<()> {
         let mut line = Vec::new();
         add_line(&mut line, entry)?;
-        match self.0.last_mut() {
-            Some(batch) if batch.len() + line.len() <= BATCH_BYTES => batch.append(&mut line),
-            _ => self.0.push(line),
-        }
+        let len = line.len() as u64;
+        self.add(Line::Ready(line), len);
         Ok(())
     }
 }
@@ -885,11 +1198,11 @@ impl Saver {
                         DiffItem::Add(_, record)
                         | DiffItem::Update {
                             new: (_, record), ..
-                        } => records.push((**record).clone()),
+                        } => records.push(record.clone()),
                         DiffItem::Remove(key, _) => removed.push(key.to_string()),
                     }
                 }
-                self.add_recent(&state.recent, from, records, removed)?
+                self.add_recent(&state.recent, from, records, removed)
             }
         };
         self.near.insert(near, id);
@@ -903,32 +1216,34 @@ impl Saver {
         &mut self,
         recent: &Recent,
         mut from: Option<usize>,
-        records: Vec<Record>,
-        mut removed: Vec<String>,
-    ) -> Result<usize> {
-        let mut parts = vec![Vec::new()];
-        let mut bytes = 0;
+        records: Vec<Arc<InMemory>>,
+        removed: Vec<String>,
+    ) -> usize {
+        let removed_len: usize = removed.iter().map(|key| key.len() + 3).sum();
+        let mut parts = vec![(Vec::new(), removed_len as u64)];
         for record in records {
-            if bytes >= BATCH_BYTES as u64 {
-                parts.push(Vec::new());
-                bytes = 0;
+            if parts.last().is_some_and(|(_, len)| *len >= BATCH_BYTES) {
+                parts.push((Vec::new(), 0));
             }
-            bytes += size(&record) + RECORD_OVERHEAD;
-            parts.last_mut().expect("never empty").push(record);
+            let (part, len) = parts.last_mut().expect("never empty");
+            *len += size(&record) + RECORD_OVERHEAD;
+            part.push(record);
         }
         let first = self.recents.len();
         let last = first + parts.len() - 1;
-        for (id, records) in (first..).zip(parts) {
-            self.records.add(&Entry::Recent {
+        let mut removed = Some(removed);
+        for (id, (records, len)) in (first..).zip(parts) {
+            let line = Line::Recent {
                 id,
                 from,
                 records,
-                removed: std::mem::take(&mut removed),
-            })?;
+                removed: removed.take().unwrap_or_default(),
+            };
+            self.records.add(line, len + RECORD_OVERHEAD);
             self.recents.push(recent.clone());
             self.recents_from.push(from);
             from = Some(id);
         }
-        Ok(last)
+        last
     }
 }

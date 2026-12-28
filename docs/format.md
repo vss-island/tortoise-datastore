@@ -29,7 +29,7 @@ The first entry of the log has its version, and each data file has one too. A ve
 | none | `sst/N.log`, JSON | The first versions. Converted to the current format at the first start. |
 | 1 | 1 | Branches. Data files are sorted, have checksums and are read from disk. |
 | 2 | 1 | The log is written in batches with checksums. Later, `flush_older` and `refresh` entries were added, and the state at its start was split into parts. |
-| 3 | 1 | Values can be any bytes. |
+| 3 | 1 | Values can be any bytes. Later, `flush_base` entries were added. |
 
 Vectors came after log version 3 and didn't change it, because they are ordinary records for the versions before.
 
