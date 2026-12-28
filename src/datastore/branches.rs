@@ -875,23 +875,28 @@ impl Branches {
     /// Rebuilds the state from a log.
     ///
     /// `recover` goes on without what was in damaged parts of the log.
-    pub fn load(folder: &Folder, entries: Vec<Entry>, recover: bool) -> Result<Branches> {
+    pub fn load(
+        folder: &Folder,
+        entries: impl Iterator<Item = Result<Entry>>,
+        recover: bool,
+    ) -> Result<Branches> {
         let mut branches = Branches::new(folder);
         let mut lists: Vec<FileList> = Vec::new();
         let mut recents = SavedRecents {
             recover,
             ..SavedRecents::default()
         };
-        // Else its data would seem to be gone, though the files are there.
-        let mut needs_main = matches!(entries.first(), Some(Entry::Start { .. }));
+        let mut needs_main = false;
         for entry in entries {
-            match entry {
+            match entry? {
                 Entry::Start {
                     next_branch,
                     next_file,
                     recents: from,
                     ..
                 } => {
+                    // Else its data would seem to be gone, though the files are there.
+                    needs_main = true;
                     recents.from = from;
                     branches.next_branch = next_branch;
                     branches.next_file = next_file;

@@ -27,7 +27,7 @@ use super::tables::{
 };
 use super::update::{Edit, KeyVersion, Update, Updated};
 use super::vectors::{self, Definition, Hit, Nearest, SetName, VectorSet};
-use super::wal::{add_line, sync_parent_dir, Entry, Wal, WrittenLog};
+use super::wal::{add_line, sync_parent_dir, Contents, Entries, Entry, Wal, WrittenLog};
 use crate::datastore::{Record, Value};
 use crate::error::DatastoreError;
 use crate::Result;
@@ -253,9 +253,13 @@ impl LsmEngine {
         // Takes the lock above first, because this can repair the log, and another engine may
         // still be appending to it.
         let log = path.join("wal.log");
-        let (mut wal, contents) = Wal::open(&log, options.recover)?;
         let folder = Folder::new(&dir, options.max_open_files, options.max_vector_bytes);
-        let mut branches = if contents.without_branches {
+        let replay = |contents: Contents, entries: Entries| {
+            if !contents.without_branches {
+                let branches = Branches::load(&folder, entries, contents.damaged)?;
+                branches.open_files()?;
+                return Ok(branches);
+            }
             if has_guard(&dir) {
                 return Err(DatastoreError::Corrupt(format!(
                     "{} is lost or empty, and only it says which files belong to which branch",
@@ -264,19 +268,18 @@ impl LsmEngine {
             }
             let mut branches = Branches::new(&folder);
             branches.adopt(open_unbranched(&folder)?)?;
-            for entry in contents.entries {
-                branches.apply(entry)?;
+            for entry in entries {
+                branches.apply(entry?)?;
             }
-            branches
-        } else {
-            let mut branches = Branches::load(&folder, contents.entries, contents.damaged)?;
-            branches.open_files()?;
+            Ok(branches)
+        };
+        let (mut wal, contents, mut branches) = Wal::open(&log, options.recover, replay)?;
+        if !contents.without_branches {
             let highest = clear_unused_files(&dir, |id| branches.uses_file(id), contents.damaged)?;
             if let Some(highest) = highest {
                 branches.next_file = branches.next_file.max(highest.next());
             }
-            branches
-        };
+        }
         if contents.must_replace {
             wal.replace(branches.save(u64::MAX)?)?;
         }
@@ -1616,7 +1619,7 @@ mod tests {
 
     /// Adds a record as an earlier version could have left it, with any timestamp.
     fn append_to_log(dir: &std::path::Path, record: &Record) {
-        let (mut wal, _) = Wal::open(&dir.join("wal.log"), false).unwrap();
+        let (mut wal, ..) = Wal::open(&dir.join("wal.log"), false, |_, _| Ok(())).unwrap();
         let mut lines = Vec::new();
         let entry = Entry::Write {
             branch: BranchId::MAIN,
