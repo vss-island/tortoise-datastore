@@ -59,7 +59,10 @@ async fn put_all(branch: &Branch, writes: Vec<(String, String)>) {
             let (branch, chunk) = (branch.clone(), chunk.to_vec());
             tokio::spawn(async move {
                 for (key, value) in chunk {
-                    branch.put(key, value.into()).await.unwrap();
+                    branch
+                        .put(key.try_into().unwrap(), value.into())
+                        .await
+                        .unwrap();
                 }
             })
         })
