@@ -67,12 +67,14 @@ impl LsmEngine {
         fs::create_dir_all(&sst_dir)?;
         sync_parent_dir(&sst_dir)?;
 
+        // Takes the lock on the folder, so it must come before anything that reads or
+        // repairs the log. Another engine may still be appending to it.
+        let tables = TableSet::open(sst_dir)?;
         let (wal, records) = Wal::open(&path.join("wal.log"))?;
         let mut memtable = MemTable::new(Vec::new(), 0);
         for record in records {
             memtable.set(record);
         }
-        let tables = TableSet::open(sst_dir)?;
         info!("Restored {} records from the log", memtable.len());
         LsmEngine::start(wal, memtable, tables)
     }
@@ -424,6 +426,25 @@ mod tests {
         drop(engine);
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 2500).await;
         assert!(fs::read_dir(&sst_dir).unwrap().count() > 1);
+    }
+
+    /// The log can end in half a record while another engine is appending to it.
+    /// Repairing it then would replace the file that engine is still writing to.
+    #[tokio::test]
+    async fn a_refused_open_leaves_the_log_of_the_running_engine_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("wal.log");
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        write_keys(&engine, 10).await;
+        let complete = fs::read(&wal_path).unwrap();
+        fs::write(&wal_path, [&complete[..], b"{\"key\":\"ha"].concat()).unwrap();
+
+        assert!(LsmEngine::open(dir.path()).is_err());
+
+        fs::write(&wal_path, &complete).unwrap();
+        engine.put("k10".into(), "10".into()).await.unwrap();
+        drop(engine);
+        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 11).await;
     }
 
     #[tokio::test]
