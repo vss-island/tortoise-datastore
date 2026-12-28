@@ -7,7 +7,7 @@ use serde_json::json;
 use super::error_response;
 use super::kv::{page_size, BranchPath, MAX_PAGE};
 use crate::auth::{Access, AccessError, Caller};
-use crate::{first_page, Change, Merged, OnConflict};
+use crate::{first_page, Change, Conflict, Merged, OnConflict};
 
 #[derive(Deserialize)]
 pub struct CreateQuery {
@@ -40,6 +40,16 @@ enum Resolve {
     Fail,
     Branch,
     Parent,
+}
+
+impl MergeQuery {
+    fn on_conflict(&self) -> OnConflict {
+        match self.on_conflict {
+            Resolve::Fail => OnConflict::Fail,
+            Resolve::Branch => OnConflict::UseBranch,
+            Resolve::Parent => OnConflict::UseParent,
+        }
+    }
 }
 
 pub async fn list(caller: Caller) -> Result<HttpResponse, AccessError> {
@@ -103,22 +113,36 @@ pub async fn merge(
 ) -> Result<HttpResponse, AccessError> {
     // A merge changes the branch's parent too, so access to the branch isn't enough.
     let engine = caller.store(Access::Write)?;
-    let on_conflict = match query.on_conflict {
-        Resolve::Fail => OnConflict::Fail,
-        Resolve::Branch => OnConflict::UseBranch,
-        Resolve::Parent => OnConflict::UseParent,
-    };
-    Ok(match engine.branch(&path.branch).merge(on_conflict).await {
+    let branch = engine.branch(&path.branch);
+    Ok(match branch.merge(query.on_conflict()).await {
         Ok(Merged::Done(count)) => HttpResponse::Ok().json(json!({ "merged": count })),
-        Ok(Merged::Conflicts(conflicts)) => {
-            let total = conflicts.len();
-            // Only the first ones, because there can be as many as the branch has changes.
-            match first_page(conflicts.into_iter().map(Ok), MAX_PAGE) {
-                Ok(page) => HttpResponse::Conflict()
-                    .json(json!({ "conflicts": page.items, "total": total })),
-                Err(e) => error_response(e),
-            }
-        }
+        Ok(Merged::Conflicts(conflicts)) => conflict_response(conflicts),
         Err(e) => error_response(e),
     })
+}
+
+pub async fn refresh(
+    caller: Caller,
+    path: web::Path<BranchPath>,
+    query: web::Query<MergeQuery>,
+) -> Result<HttpResponse, AccessError> {
+    // It shows what is in the branch's parent now, so access to the branch isn't enough.
+    let engine = caller.store(Access::Write)?;
+    let branch = engine.branch(&path.branch);
+    Ok(match branch.refresh(query.on_conflict()).await {
+        Ok(Merged::Done(count)) => HttpResponse::Ok().json(json!({ "changes": count })),
+        Ok(Merged::Conflicts(conflicts)) => conflict_response(conflicts),
+        Err(e) => error_response(e),
+    })
+}
+
+fn conflict_response(conflicts: Vec<Conflict>) -> HttpResponse {
+    let total = conflicts.len();
+    // Only the first ones, because there can be as many as the branch has changes.
+    match first_page(conflicts.into_iter().map(Ok), MAX_PAGE) {
+        Ok(page) => {
+            HttpResponse::Conflict().json(json!({ "conflicts": page.items, "total": total }))
+        }
+        Err(e) => error_response(e),
+    }
 }

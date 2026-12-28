@@ -96,7 +96,7 @@ impl Store {
 const UPDATE: &str = r#"{"changes": [{"key": "b", "value": "v"}]}"#;
 
 /// Every request of the API, and the least that a token has to allow for it.
-const REQUESTS: [(&str, &str, &str, Needs); 29] = [
+const REQUESTS: [(&str, &str, &str, Needs); 30] = [
     ("GET", "/kv", "", Needs::ReadMain),
     ("GET", "/kv/a", "", Needs::ReadMain),
     ("PUT", "/kv/a", "v", Needs::WriteMain),
@@ -119,6 +119,7 @@ const REQUESTS: [(&str, &str, &str, Needs); 29] = [
     ("GET", "/branches", "", Needs::ReadAll),
     ("PUT", "/branches/new?from=mine", "", Needs::WriteAll),
     ("POST", "/branches/mine/merge", "", Needs::WriteAll),
+    ("POST", "/branches/mine/refresh", "", Needs::WriteAll),
     ("DELETE", "/branches/new", "", Needs::WriteAll),
     ("GET", "/metrics", "", Needs::ReadAll),
     ("GET", "/backups", "", Needs::ReadAll),
