@@ -13,4 +13,4 @@ pub use datastore::{
 pub use error::Result;
 pub use limits::{limit_requests, Limits};
 pub use metrics::{record_requests, HttpMetrics};
-pub use routes::configure;
+pub use routes::{configure, BackupFolder};
