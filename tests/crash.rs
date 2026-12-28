@@ -141,7 +141,7 @@ async fn crash_test_brancher() {
             tokio::spawn(async move {
                 for i in 0..u64::MAX {
                     let name = format!("{}-{}-{}", round, writer, i);
-                    let branch = main.create_branch(&name).await.unwrap();
+                    let branch = main.create_branch(name.parse().unwrap()).await.unwrap();
                     for k in 0..KEYS_PER_BRANCH {
                         let key = format!("{}/{}", name, k);
                         branch.put(key, name.clone()).await.unwrap();
@@ -180,7 +180,11 @@ async fn branches_survive_a_kill() {
 
         let engine = open_small(dir.path());
         let merged = count_keys(&engine, "main").await;
-        let branches: HashSet<String> = engine.branches().into_iter().map(|b| b.name).collect();
+        let branches: HashSet<String> = engine
+            .branches()
+            .into_iter()
+            .map(|b| b.name.to_string())
+            .collect();
         for (name, count) in &merged {
             assert_eq!(*count, KEYS_PER_BRANCH, "half of {} was merged", name);
         }
@@ -206,7 +210,7 @@ async fn branches_survive_a_kill() {
 /// How many keys the branch has for each name in the first part of the key.
 async fn count_keys(engine: &LsmEngine, branch: &str) -> HashMap<String, usize> {
     let records = engine
-        .branch(branch)
+        .branch(branch.parse().unwrap())
         .scan(Bound::Unbounded, Bound::Unbounded, usize::MAX)
         .await
         .unwrap();
@@ -240,13 +244,12 @@ async fn crash_test_updater() {
                     .map_or(Expected::Missing, Expected::Version);
                 let last = found.map_or(0, |r| r.value.unwrap().parse::<u64>().unwrap());
                 for i in last + 1.. {
-                    let update = Update {
-                        conditions: vec![(keys[0].clone(), expected)],
-                        changes: keys
-                            .iter()
-                            .map(|key| (key.clone(), Some(i.to_string())))
-                            .collect(),
-                    };
+                    let conditions = vec![(keys[0].clone(), expected)];
+                    let changes = keys
+                        .iter()
+                        .map(|key| (key.clone(), Some(i.to_string())))
+                        .collect();
+                    let update = Update::new(conditions, changes).unwrap();
                     let updated = main.update(update).await.unwrap();
                     let Updated::Done { versions, .. } = updated else {
                         panic!("nobody else writes these keys: {:?}", updated);

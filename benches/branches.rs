@@ -120,7 +120,10 @@ async fn main() {
     let mut branches = Vec::new();
     for i in 0..BRANCHES {
         let start = Instant::now();
-        let branch = main.create_branch(format!("b{}", i)).await.unwrap();
+        let branch = main
+            .create_branch(format!("b{}", i).parse().unwrap())
+            .await
+            .unwrap();
         times.push(start.elapsed());
         // Ten changes each, with many branches at work at once.
         let writes = (0..10)
@@ -138,7 +141,10 @@ async fn main() {
     let (mut attempts, mut merges, mut drops) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..300 {
         let start = Instant::now();
-        let branch = main.create_branch(format!("try{}", i)).await.unwrap();
+        let branch = main
+            .create_branch(format!("try{}", i).parse().unwrap())
+            .await
+            .unwrap();
         let writes = (0..100)
             .map(|_| (key(rng.gen_range(0..RECORDS)), value(rng)))
             .collect();

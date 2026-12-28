@@ -7,7 +7,8 @@ use serde_json::json;
 use super::error_response;
 use super::kv::{page_size, BranchPath, MAX_PAGE};
 use crate::auth::{Access, AccessError, Caller};
-use crate::{first_page, Change, Merged, OnConflict};
+use crate::error::DatastoreError;
+use crate::{first_page, BranchName, Change, Merged, OnConflict};
 
 #[derive(Deserialize)]
 pub struct CreateQuery {
@@ -49,15 +50,22 @@ pub async fn list(caller: Caller) -> Result<HttpResponse, AccessError> {
 
 pub async fn create(
     caller: Caller,
-    path: web::Path<BranchPath>,
+    name: web::Path<String>,
     query: web::Query<CreateQuery>,
 ) -> Result<HttpResponse, AccessError> {
     let engine = caller.store(Access::Write)?;
+    let name: BranchName = match name.parse() {
+        Ok(name) => name,
+        Err(e) => return Ok(error_response(e)),
+    };
     let parent = match &query.from {
-        Some(name) => engine.branch(name),
+        Some(from) => match from.parse() {
+            Ok(from) => engine.branch(from),
+            Err(_) => return Ok(error_response(DatastoreError::NoBranch(from.clone()))),
+        },
         None => engine.main(),
     };
-    Ok(match parent.create_branch(&path.branch).await {
+    Ok(match parent.create_branch(name).await {
         Ok(branch) => {
             HttpResponse::Created().json(json!({ "name": branch.name(), "parent": parent.name() }))
         }
@@ -65,10 +73,7 @@ pub async fn create(
     })
 }
 
-pub async fn delete(
-    caller: Caller,
-    path: web::Path<BranchPath>,
-) -> Result<HttpResponse, AccessError> {
+pub async fn delete(caller: Caller, path: BranchPath) -> Result<HttpResponse, AccessError> {
     Ok(match caller.delete_branch(&path.branch).await? {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(e) => error_response(e),
@@ -77,7 +82,7 @@ pub async fn delete(
 
 pub async fn changes(
     caller: Caller,
-    path: web::Path<BranchPath>,
+    path: BranchPath,
     query: web::Query<ChangesQuery>,
 ) -> Result<HttpResponse, AccessError> {
     let branch = caller.branch(&path.branch, Access::Read)?;
@@ -98,7 +103,7 @@ pub async fn changes(
 
 pub async fn merge(
     caller: Caller,
-    path: web::Path<BranchPath>,
+    path: BranchPath,
     query: web::Query<MergeQuery>,
 ) -> Result<HttpResponse, AccessError> {
     // A merge changes the branch's parent too, so access to the branch isn't enough.
@@ -108,7 +113,7 @@ pub async fn merge(
         Resolve::Branch => OnConflict::UseBranch,
         Resolve::Parent => OnConflict::UseParent,
     };
-    Ok(match engine.branch(&path.branch).merge(on_conflict).await {
+    Ok(match engine.branch(path.branch).merge(on_conflict).await {
         Ok(Merged::Done(count)) => HttpResponse::Ok().json(json!({ "merged": count })),
         Ok(Merged::Conflicts(conflicts)) => {
             let total = conflicts.len();

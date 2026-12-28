@@ -13,10 +13,11 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use super::backup::{self, Checked};
-use super::branches::{BranchData, BranchInfo, Branches, Change, State, MAIN_NAME};
+use super::branches::{BranchData, BranchInfo, Branches, Change, State};
 use super::folder::Folder;
 use super::merge::MergePlan;
 use super::metrics::EngineMetrics;
+use super::name::BranchName;
 use super::page::{first_page, Page, PageLimit};
 use super::table::Table;
 use super::tables::{
@@ -84,7 +85,7 @@ pub struct LsmEngine {
 #[derive(Clone)]
 pub struct Branch {
     engine: LsmEngine,
-    name: String,
+    name: BranchName,
 }
 
 /// What a merge does with a key that both branches changed, to different values.
@@ -138,20 +139,20 @@ type Answer<T> = oneshot::Sender<Result<T>>;
 
 enum Command {
     Update {
-        branch: String,
+        branch: BranchName,
         update: Update,
         answer: Answer<Updated>,
     },
     Create {
-        name: String,
-        parent: String,
+        name: BranchName,
+        parent: BranchName,
         answer: Answer<()>,
     },
     Merge(MergeRequest),
     /// What merging this branch changes has been worked out, or could not be.
     Planned(u64, Result<MergePlan>),
     Drop {
-        name: String,
+        name: BranchName,
         answer: Answer<()>,
     },
     /// A merge of data files has ended.
@@ -269,15 +270,15 @@ impl LsmEngine {
     }
 
     /// The branch with this name. If there is none, using it returns an error.
-    pub fn branch(&self, name: impl Into<String>) -> Branch {
+    pub fn branch(&self, name: BranchName) -> Branch {
         Branch {
             engine: self.clone(),
-            name: name.into(),
+            name,
         }
     }
 
     pub fn main(&self) -> Branch {
-        self.branch(MAIN_NAME)
+        self.branch(BranchName::main())
     }
 
     /// All branches, in the order of their names.
@@ -372,7 +373,7 @@ impl LsmEngine {
 }
 
 impl Branch {
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> &BranchName {
         &self.name
     }
 
@@ -442,11 +443,7 @@ impl Branch {
 
     /// Whether anything changed: deleting does nothing if the key holds no live value.
     async fn write(&self, key: String, value: Option<String>) -> Result<bool> {
-        let update = Update {
-            changes: vec![(key, value)],
-            ..Update::default()
-        };
-        let updated = self.update(update).await?;
+        let updated = self.update(Update::single(key, value, None)).await?;
         Ok(matches!(updated, Updated::Done { written: 1.., .. }))
     }
 
@@ -455,7 +452,6 @@ impl Branch {
     /// change the branch between checking the conditions and making the changes. Errors are
     /// the same as for `LsmEngine::put`.
     pub async fn update(&self, update: Update) -> Result<Updated> {
-        update.check()?;
         let branch = self.name.clone();
         self.engine
             .send(|answer| Command::Update {
@@ -467,13 +463,7 @@ impl Branch {
     }
 
     /// Makes a new branch that starts out equal to this one.
-    pub async fn create_branch(&self, name: impl Into<String>) -> Result<Branch> {
-        let name = name.into();
-        let valid = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-        // "." and ".." would get lost in a URL.
-        if !(1..=100).contains(&name.len()) || !name.chars().all(valid) || name.starts_with('.') {
-            return Err(DatastoreError::BranchName);
-        }
+    pub async fn create_branch(&self, name: BranchName) -> Result<Branch> {
         let parent = self.name.clone();
         let created = self.engine.branch(name.clone());
         self.engine
@@ -550,7 +540,7 @@ type Confirm = Box<dyn FnOnce(Option<&str>)>;
 
 /// Changes that take effect together, once the log has them.
 struct MergeRequest {
-    name: String,
+    name: BranchName,
     on_conflict: OnConflict,
     answer: Answer<Merged>,
 }
@@ -1182,10 +1172,11 @@ fn elapsed(since: Instant) -> f64 {
 
 type Outcome<T> = Result<(T, Option<Entry>)>;
 
-fn apply_update(batch: &mut Batch, branch: &str, update: Update) -> Outcome<Updated> {
+fn apply_update(batch: &mut Batch, branch: &BranchName, update: Update) -> Outcome<Updated> {
     let branch = batch.branches.find(branch)?.clone();
     let mut refused = Vec::new();
-    for (key, expected) in update.conditions {
+    let (conditions, changes) = update.into_parts();
+    for (key, expected) in conditions {
         let version = branch.state.get(&key)?.and_then(|r| r.version());
         if !expected.holds(version) {
             refused.push(KeyVersion { key, version });
@@ -1197,9 +1188,9 @@ fn apply_update(batch: &mut Batch, branch: &str, update: Update) -> Outcome<Upda
         return Ok((Updated::Refused(refused), None));
     }
 
-    let mut versions = Vec::with_capacity(update.changes.len());
-    let mut records = Vec::with_capacity(update.changes.len());
-    for (key, value) in update.changes {
+    let mut versions = Vec::with_capacity(changes.len());
+    let mut records = Vec::with_capacity(changes.len());
+    for (key, value) in changes {
         let record = next_record(&branch.state, key.clone(), value)?;
         let version = record.as_ref().and_then(Record::version);
         versions.push(KeyVersion { key, version });
@@ -1217,10 +1208,10 @@ fn apply_update(batch: &mut Batch, branch: &str, update: Update) -> Outcome<Upda
     Ok((Updated::Done { versions, written }, entry))
 }
 
-fn create(batch: &Batch, name: String, parent: &str) -> Outcome<()> {
+fn create(batch: &Batch, name: BranchName, parent: &BranchName) -> Outcome<()> {
     let parent = batch.branches.find(parent)?.id;
     if batch.branches.find(&name).is_ok() {
-        return Err(DatastoreError::BranchExists(name));
+        return Err(DatastoreError::BranchExists(name.to_string()));
     }
     let id = batch.branches.next_branch;
     Ok(((), Some(Entry::Create { id, name, parent })))
@@ -1242,7 +1233,7 @@ fn merge(batch: &mut Batch, id: u64, request: &MergeRequest) -> Outcome<Merged> 
 fn to_merge(
     branches: &Branches,
     id: u64,
-    name: &str,
+    name: &BranchName,
 ) -> Result<(Arc<BranchData>, Arc<BranchData>)> {
     let branch = branches
         .by_id(id)
@@ -1260,7 +1251,7 @@ fn to_merge(
 fn finish_plan(
     batch: &mut Batch,
     mut plan: MergePlan,
-    name: &str,
+    name: &BranchName,
     id: u64,
     mut touched: Vec<(u64, String)>,
 ) -> Outcome<Merged> {
@@ -1336,6 +1327,10 @@ mod tests {
         max_quick_merge: 1000,
         recover: true,
     };
+
+    fn named(name: &str) -> BranchName {
+        name.parse().unwrap()
+    }
 
     async fn read(engine: &LsmEngine, key: &str) -> Option<String> {
         engine.get(key.to_string()).await.unwrap()?.value
@@ -1446,10 +1441,10 @@ mod tests {
             assert_keys(&engine, 500).await;
         }
         let engine = LsmEngine::open(dir.path()).unwrap();
-        engine.main().create_branch("b").await.unwrap();
+        engine.main().create_branch(named("b")).await.unwrap();
         write_keys(&engine, 1500).await;
         assert!(engine
-            .branch("b")
+            .branch(named("b"))
             .get("k600".into())
             .await
             .unwrap()
@@ -1539,18 +1534,16 @@ mod tests {
         let main = engine.main();
         let write = |branch: Branch, value: &'static str, range: std::ops::Range<usize>| async move {
             for chunk in range.collect::<Vec<_>>().chunks(1000) {
-                let update = Update {
-                    changes: chunk
-                        .iter()
-                        .map(|i| (format!("key{:05}", i), Some(value.repeat(100))))
-                        .collect(),
-                    ..Update::default()
-                };
+                let changes = chunk
+                    .iter()
+                    .map(|i| (format!("key{:05}", i), Some(value.repeat(100))))
+                    .collect();
+                let update = Update::new(Vec::new(), changes).unwrap();
                 branch.update(update).await.unwrap();
             }
         };
         write(main.clone(), "m", 0..10_000).await;
-        let child = main.create_branch("child").await.unwrap();
+        let child = main.create_branch(named("child")).await.unwrap();
         write(child.clone(), "c", 5_000..10_000).await;
         let backups = tempfile::tempdir().unwrap();
         let saved = backups.path().join("b");
@@ -1582,7 +1575,7 @@ mod tests {
             let engine = engine.unwrap();
             let mut missing = 0;
             for (name, changed) in [("main", "m"), ("child", "c")] {
-                let branch = engine.branch(name);
+                let branch = engine.branch(named(name));
                 let found: BTreeMap<_, _> = branch
                     .scan(Bound::Unbounded, Bound::Unbounded, 20_000)
                     .await
@@ -1608,10 +1601,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         write_keys(&engine, 10).await;
-        let lost = engine.main().create_branch("lost").await.unwrap();
+        let lost = engine.main().create_branch(named("lost")).await.unwrap();
         lost.put("x".into(), "y".into()).await.unwrap();
         lost.merge(OnConflict::Fail).await.unwrap();
-        engine.main().create_branch("kept").await.unwrap();
+        engine.main().create_branch(named("kept")).await.unwrap();
         drop((engine, lost));
         let log = dir.path().join("wal.log");
         let text = fs::read_to_string(&log).unwrap();
@@ -1621,7 +1614,7 @@ mod tests {
         let engine = LsmEngine::open_with(dir.path(), RECOVER).unwrap();
         assert_keys(&engine, 10).await;
         let names: Vec<_> = engine.branches().into_iter().map(|b| b.name).collect();
-        assert_eq!(names, ["kept", "main"]);
+        assert_eq!(names, [named("kept"), BranchName::main()]);
     }
 
     /// A store as the version before batches left it.
@@ -1630,7 +1623,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         write_keys(&engine, 1500).await;
-        let branch = engine.main().create_branch("b").await.unwrap();
+        let branch = engine.main().create_branch(named("b")).await.unwrap();
         branch.put("only".into(), "here".into()).await.unwrap();
         drop((engine, branch));
         let log = dir.path().join("wal.log");
@@ -1644,7 +1637,7 @@ mod tests {
         for _ in 0..2 {
             let engine = LsmEngine::open(dir.path()).unwrap();
             assert_keys(&engine, 1500).await;
-            let only = engine.branch("b").get("only".into()).await.unwrap();
+            let only = engine.branch(named("b")).get("only".into()).await.unwrap();
             assert_eq!(only.unwrap().value.as_deref(), Some("here"));
             assert!(fs::read(&log).unwrap().starts_with(b"\t"));
         }
@@ -1748,7 +1741,7 @@ mod tests {
     }
 
     /// What the store should hold, by the name of the branch.
-    type Model = BTreeMap<String, ModelBranch>;
+    type Model = BTreeMap<BranchName, ModelBranch>;
 
     fn changed(from: &Values, to: &Values) -> Vec<Change> {
         let keys: std::collections::BTreeSet<&String> = from.keys().chain(to.keys()).collect();
@@ -1770,7 +1763,7 @@ mod tests {
             let parent = model.iter().find(|(_, b)| Some(b.id) == expected.parent);
             assert_eq!(info.parent.as_ref(), parent.map(|(name, _)| name));
 
-            let branch = engine.branch(name);
+            let branch = engine.branch(name.clone());
             let found: Values = branch
                 .scan(Bound::Unbounded, Bound::Unbounded, usize::MAX)
                 .await
@@ -1785,7 +1778,7 @@ mod tests {
                 let found = found.and_then(|record| record.value);
                 assert_eq!(found.as_ref(), expected.values.get(&key));
             }
-            if name != MAIN_NAME {
+            if *name != BranchName::main() {
                 let changes = branch.changes(Bound::Unbounded, usize::MAX).await.unwrap();
                 assert_eq!(changes, changed(&expected.base, &expected.values));
             }
@@ -1795,9 +1788,9 @@ mod tests {
 
     /// Does the same random thing to the store and to the model.
     async fn random_step(engine: &LsmEngine, model: &mut Model, rng: &mut StdRng, step: u64) {
-        let names: Vec<String> = model.keys().cloned().collect();
+        let names: Vec<BranchName> = model.keys().cloned().collect();
         let name = names[rng.gen_range(0..names.len())].clone();
-        let branch = engine.branch(&name);
+        let branch = engine.branch(name.clone());
         let values = &mut model.get_mut(&name).unwrap().values;
         match rng.gen_range(0..100) {
             0..=49 => {
@@ -1813,7 +1806,7 @@ mod tests {
                 }
             }
             50..=69 => {
-                let mut update = Update::default();
+                let (mut conditions, mut changes) = (Vec::new(), Vec::new());
                 let mut result = values.clone();
                 let mut holds = true;
                 let mut keys: Vec<String> = (0..60).map(|i| format!("k{:02}", i)).collect();
@@ -1831,7 +1824,7 @@ mod tests {
                         Expected::Missing => version.is_none(),
                         _ => version.is_some(),
                     };
-                    update.conditions.push((key, expected));
+                    conditions.push((key, expected));
                 }
                 let mut written = 0;
                 for key in keys.drain(..rng.gen_range(0..12)) {
@@ -1841,8 +1834,9 @@ mod tests {
                         None => result.remove(&key),
                     };
                     written += usize::from(value.is_some() || old.is_some());
-                    update.changes.push((key, value));
+                    changes.push((key, value));
                 }
+                let update = Update::new(conditions, changes).unwrap();
                 match branch.update(update).await.unwrap() {
                     Updated::Done { written: count, .. } => {
                         assert!(holds);
@@ -1853,8 +1847,8 @@ mod tests {
                 }
             }
             70..=81 => {
-                let new = format!("b{}", rng.gen_range(0..12));
-                let created = branch.create_branch(&new).await;
+                let new = named(&format!("b{}", rng.gen_range(0..12)));
+                let created = branch.create_branch(new.clone()).await;
                 if model.contains_key(&new) {
                     assert!(matches!(created, Err(DatastoreError::BranchExists(_))));
                     return;
@@ -1877,7 +1871,7 @@ mod tests {
                 ][rng.gen_range(0..3)];
                 let merged = branch.merge(policy).await;
                 let child = model[&name].clone();
-                if name == MAIN_NAME {
+                if name == BranchName::main() {
                     assert!(matches!(merged, Err(DatastoreError::MainBranch)));
                     return;
                 }
@@ -1917,7 +1911,7 @@ mod tests {
             }
             _ => {
                 let dropped = branch.drop_branch().await;
-                if name == MAIN_NAME {
+                if name == BranchName::main() {
                     assert!(matches!(dropped, Err(DatastoreError::MainBranch)));
                 } else {
                     dropped.unwrap();
@@ -1938,7 +1932,7 @@ mod tests {
             base: Values::new(),
             id: u64::MAX,
         };
-        Model::from([(MAIN_NAME.to_string(), main)])
+        Model::from([(BranchName::main(), main)])
     }
 
     fn data_files(dir: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
@@ -2004,7 +1998,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
             let mut rng = StdRng::seed_from_u64(seed);
-            let (main, child) = (engine.main(), engine.branch("child"));
+            let (main, child) = (engine.main(), engine.branch(named("child")));
             // Writes something, and returns where.
             async fn write(main: &Branch, child: &Branch, rng: &mut StdRng) -> (bool, String) {
                 let on_main = rng.gen_bool(0.5);
@@ -2023,7 +2017,7 @@ mod tests {
                     main.put(format!("k{:02}", i), "v".into()).await.unwrap();
                 }
             }
-            main.create_branch("child").await.unwrap();
+            main.create_branch(named("child")).await.unwrap();
             for _ in 0..30 {
                 write(&main, &child, &mut rng).await;
             }
@@ -2076,7 +2070,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
-        let child = engine.main().create_branch("child").await.unwrap();
+        let child = engine.main().create_branch(named("child")).await.unwrap();
         let mut writers = Vec::new();
         for writer in 0..8 {
             let on_main = writer % 2 == 0;
@@ -2142,28 +2136,25 @@ mod tests {
         let fill = |branch: Branch, count: usize| async move {
             for i in 0..count.div_ceil(1000) {
                 let keys = (0..count.min(1000)).map(|j| (format!("{}-{}", i, j), Some("v".into())));
-                let update = Update {
-                    changes: keys.collect(),
-                    ..Update::default()
-                };
+                let update = Update::new(Vec::new(), keys.collect()).unwrap();
                 branch.update(update).await.unwrap();
             }
         };
         for name in ["one", "two"] {
-            fill(main.create_branch(name).await.unwrap(), 20_000).await;
+            fill(main.create_branch(named(name)).await.unwrap(), 20_000).await;
         }
         for same in [false, true] {
             // Waits for the two others, or for an earlier merge of the same branch.
             let first = if same { "x" } else { "one" };
-            let x = main.create_branch("x").await.unwrap();
+            let x = main.create_branch(named("x")).await.unwrap();
             fill(x.clone(), if same { 20_000 } else { 100 }).await;
-            let (one, two) = (engine.branch(first), engine.branch("two"));
+            let (one, two) = (engine.branch(named(first)), engine.branch(named("two")));
             let (_, _, merged, dropped, created, written) = tokio::join!(
                 one.merge(OnConflict::Fail),
                 two.merge(OnConflict::Fail),
                 x.merge(OnConflict::Fail),
                 x.drop_branch(),
-                main.create_branch("x"),
+                main.create_branch(named("x")),
                 x.put("unasked".into(), "v".into()),
             );
             dropped.unwrap();
@@ -2450,7 +2441,7 @@ mod tests {
             let value = "v".repeat(1000);
             engine.put(format!("k{:04}", i), value).await.unwrap();
         }
-        let old = engine.main().create_branch("old").await.unwrap();
+        let old = engine.main().create_branch(named("old")).await.unwrap();
         for i in 0..4000 {
             engine.delete(format!("k{:04}", i)).await.unwrap();
         }
@@ -2533,7 +2524,7 @@ mod tests {
                 engine.put(key, "v".repeat(100)).await.unwrap();
             }
             let name = format!("b{}", round);
-            let branch = engine.main().create_branch(name).await.unwrap();
+            let branch = engine.main().create_branch(named(&name)).await.unwrap();
             let records = branch
                 .scan(Bound::Unbounded, Bound::Unbounded, usize::MAX)
                 .await
@@ -2552,7 +2543,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         let write = |branch: &str, value: Option<&str>| {
-            let branch = engine.branch(branch);
+            let branch = engine.branch(named(branch));
             let value = value.map(str::to_string);
             async move { branch.write("k".into(), value).await }
         };
@@ -2560,12 +2551,12 @@ mod tests {
         let results = tokio::join!(
             write("main", None),
             write("main", Some("a")),
-            main.create_branch("b"),
+            main.create_branch(named("b")),
             write("b", None),
             write("b", None),
             write("main", None),
             write("main", Some("a")),
-            async { engine.branch("b").merge(OnConflict::Fail).await },
+            async { engine.branch(named("b")).merge(OnConflict::Fail).await },
             write("main", None),
         );
         assert!(!results.0.unwrap());
@@ -2592,17 +2583,16 @@ mod tests {
     async fn updates_change_all_keys_or_none() {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
-        let branch = engine.main().create_branch("b").await.unwrap();
+        let branch = engine.main().create_branch(named("b")).await.unwrap();
         for branch in [engine.main(), branch] {
             branch.put("a".into(), "1".into()).await.unwrap();
             let read = version(&branch, "a").await.unwrap();
-            let update = Update {
-                conditions: vec![
-                    ("a".into(), Expected::Version(read)),
-                    ("b".into(), Expected::Missing),
-                ],
-                changes: vec![set("a", "1"), set("b", "2"), ("none".into(), None)],
-            };
+            let conditions = vec![
+                ("a".into(), Expected::Version(read)),
+                ("b".into(), Expected::Missing),
+            ];
+            let changes = vec![set("a", "1"), set("b", "2"), ("none".into(), None)];
+            let update = Update::new(conditions, changes).unwrap();
             let updated = branch.update(update.clone()).await.unwrap();
             let Updated::Done { versions, written } = updated else {
                 panic!("{updated:?}");
@@ -2623,13 +2613,8 @@ mod tests {
             let now = version(&branch, "a").await;
             assert!(now.is_some() && now != versions[0].version);
         }
-        let repeated = Update {
-            conditions: Vec::new(),
-            changes: vec![set("a", "x"), set("a", "y")],
-        };
-        let result = engine.main().update(repeated).await;
-        assert!(matches!(result, Err(DatastoreError::RepeatedKey(_))));
-        assert_eq!(read(&engine, "a").await.as_deref(), Some("1"));
+        let repeated = Update::new(Vec::new(), vec![set("a", "x"), set("a", "y")]);
+        assert!(matches!(repeated, Err(DatastoreError::RepeatedKey(_))));
     }
 
     #[tokio::test]
@@ -2646,7 +2631,7 @@ mod tests {
         assert_eq!(version(&engine.main(), "a").await, first);
 
         // A merge that doesn't change a key leaves its version alone too.
-        let branch = engine.main().create_branch("b").await.unwrap();
+        let branch = engine.main().create_branch(named("b")).await.unwrap();
         assert_eq!(version(&branch, "a").await, first);
         branch.put("other".into(), "1".into()).await.unwrap();
         branch.merge(OnConflict::Fail).await.unwrap();
@@ -2667,7 +2652,7 @@ mod tests {
                 tokio::spawn(async move {
                     let mut done = 0;
                     while done < 25 {
-                        let mut update = Update::default();
+                        let (mut conditions, mut changes) = (Vec::new(), Vec::new());
                         for key in counters {
                             let found = main.get(key.into()).await.unwrap();
                             let expected = found
@@ -2675,9 +2660,10 @@ mod tests {
                                 .and_then(Record::version)
                                 .map_or(Expected::Missing, Expected::Version);
                             let count = found.map_or(0, |r| r.value.unwrap().parse().unwrap());
-                            update.conditions.push((key.into(), expected));
-                            update.changes.push(set(key, &(count + 1u32).to_string()));
+                            conditions.push((key.into(), expected));
+                            changes.push(set(key, &(count + 1u32).to_string()));
                         }
+                        let update = Update::new(conditions, changes).unwrap();
                         let updated = main.update(update).await.unwrap();
                         done += usize::from(matches!(updated, Updated::Done { .. }));
                         // Reads never see half of an update.
@@ -2704,10 +2690,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::with_unwritable_log(dir.path());
         let main = engine.main();
-        let update = Update {
-            conditions: vec![("k".into(), Expected::Missing)],
-            changes: vec![set("k", "second")],
-        };
+        let update = Update::single("k".into(), Some("second".into()), Some(Expected::Missing));
         // Hands both over before the writer can answer either, so that they mostly share a
         // batch. In one of their own, each fails too.
         let (first, second) =
@@ -2716,15 +2699,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_bad_names() {
+    async fn rejects_a_name_that_is_taken() {
         let dir = tempfile::tempdir().unwrap();
         let main = LsmEngine::open(dir.path()).unwrap().main();
-        for name in ["", ".", "..", "a/b", "a b", "é", &"x".repeat(101)] {
-            let created = main.create_branch(name).await;
-            assert!(matches!(created, Err(DatastoreError::BranchName)));
-        }
         assert!(matches!(
-            main.create_branch("main").await,
+            main.create_branch(named("main")).await,
             Err(DatastoreError::BranchExists(_))
         ));
     }
