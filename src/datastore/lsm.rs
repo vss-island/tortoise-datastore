@@ -2263,10 +2263,15 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|e| e == ending))
             .filter(|path| !path.ends_with("00.sst"))
-            .map(|path| {
+            .filter_map(|path| {
                 let name = path.with_extension("sst");
                 let name = name.file_name().unwrap().to_str().unwrap().to_string();
-                (name, fs::read(path).unwrap())
+                match fs::read(path) {
+                    Ok(bytes) => Some((name, bytes)),
+                    // Not needed any more, and deleted once the last thread was done with it.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => panic!("{name}: {e}"),
+                }
             })
             .collect()
     }
