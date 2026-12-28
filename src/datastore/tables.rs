@@ -16,7 +16,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::{self, File};
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, RwLock};
@@ -129,7 +129,7 @@ impl TableSet {
         if compactor
             .as_ref()
             .is_some_and(|thread| !thread.is_finished())
-            || pick_merge(&self.inner.snapshot()).is_none()
+            || pick_merge(&sizes(&self.inner.snapshot())).is_none()
         {
             return;
         }
@@ -180,7 +180,7 @@ impl Inner {
     fn compact(&self) -> Result<()> {
         while !self.stop.load(SeqCst) {
             let tables = self.snapshot();
-            let Some(range) = pick_merge(&tables) else {
+            let Some(range) = pick_merge(&sizes(&tables)) else {
                 return Ok(());
             };
             self.merge(&tables[range])?;
@@ -236,6 +236,10 @@ impl Inner {
     }
 }
 
+fn sizes(tables: &[Arc<Table>]) -> Vec<u64> {
+    tables.iter().map(|table| table.size()).collect()
+}
+
 fn tier(size: u64) -> u32 {
     (size / SMALLEST_TIER)
         .checked_ilog(MERGE_WIDTH as u64)
@@ -245,8 +249,8 @@ fn tier(size: u64) -> u32 {
 /// Finds a run of at least `MERGE_WIDTH` neighbouring files, preferring small
 /// ones. Merging similar sizes keeps both the number of files a read checks
 /// and the number of times a record is rewritten logarithmic in the data size.
-fn pick_merge(tables: &[Arc<Table>]) -> Option<std::ops::Range<usize>> {
-    let tiers: Vec<u32> = tables.iter().map(|table| tier(table.size())).collect();
+fn pick_merge(sizes: &[u64]) -> Option<Range<usize>> {
+    let tiers: Vec<u32> = sizes.iter().map(|size| tier(*size)).collect();
     let mut limits = tiers.clone();
     limits.sort_unstable();
     limits.dedup();
@@ -254,14 +258,29 @@ fn pick_merge(tables: &[Arc<Table>]) -> Option<std::ops::Range<usize>> {
         let mut start = 0;
         for end in 0..=tiers.len() {
             if end == tiers.len() || tiers[end] > limit {
-                if end - start >= MERGE_WIDTH {
-                    return Some(start..end);
+                if let Some(run) = balanced_run(sizes, start..end) {
+                    return Some(run);
                 }
                 start = end + 1;
             }
         }
     }
     None
+}
+
+/// Narrows a run until no file is larger than the rest of it together. A larger
+/// file waits until its neighbours have grown, or every few flushes would
+/// rewrite the whole store. The files on either side of it can still merge.
+fn balanced_run(sizes: &[u64], run: Range<usize>) -> Option<Range<usize>> {
+    if run.len() < MERGE_WIDTH {
+        return None;
+    }
+    let total: u64 = sizes[run.clone()].iter().sum();
+    let largest = run.clone().max_by_key(|index| sizes[*index])?;
+    if sizes[largest] <= total - sizes[largest] {
+        return Some(run);
+    }
+    balanced_run(sizes, run.start..largest).or_else(|| balanced_run(sizes, largest + 1..run.end))
 }
 
 fn get_from(tables: &[Arc<Table>], key: &str) -> Result<Option<Record>> {
@@ -597,6 +616,39 @@ mod tests {
                 check(&set, &model, 2000);
                 assert!(set.ids().len() < 15, "nothing was merged");
                 assert_eq!(file_names(&dir).len(), set.ids().len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_file_does_not_stop_its_neighbours_from_merging() {
+        assert_eq!(pick_merge(&[250, 1, 1, 1, 1]), Some(1..5));
+        assert_eq!(pick_merge(&[1, 1, 1, 1, 250, 1]), Some(0..4));
+        assert_eq!(pick_merge(&[250, 1, 1, 1]), None);
+        assert_eq!(pick_merge(&[3, 1, 1, 1]), Some(0..4));
+    }
+
+    /// Overwrites a store that stays 100 flushes in size, and one that grows.
+    #[test]
+    fn merging_does_not_keep_rewriting_the_largest_file() {
+        for flush in [50 * 1024, 1024 * 1024, 5 * 1024 * 1024] {
+            for limit in [100 * flush, u64::MAX] {
+                let mut sizes: Vec<u64> = Vec::new();
+                let (mut rewritten, mut most_files) = (0, 0);
+                let flushes = 2000;
+                for _ in 0..flushes {
+                    sizes.push(flush);
+                    while let Some(range) = pick_merge(&sizes) {
+                        let merged = sizes[range.clone()].iter().sum::<u64>().min(limit);
+                        rewritten += merged;
+                        sizes.splice(range, [merged]);
+                    }
+                    most_files = most_files.max(sizes.len());
+                }
+                let per_record = rewritten as f64 / (flush * flushes) as f64;
+                println!("{flush} {limit}: {per_record:.1} rewrites, {most_files} files");
+                assert!(per_record < 8.0, "rewritten {per_record} times");
+                assert!(most_files < 25, "{most_files} files");
             }
         }
     }
