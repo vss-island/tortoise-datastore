@@ -41,7 +41,7 @@ impl Arguments {
         }
     }
 
-    fn bytes(&mut self) -> Result<Bytes, Failure> {
+    pub fn bytes(&mut self) -> Result<Bytes, Failure> {
         self.rest.next().ok_or_else(|| self.wrong_number())
     }
 

@@ -188,7 +188,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
             if inside && self.command_since.is_none() {
                 self.command_since = Some(Instant::now());
             }
-            let wait = self.shared.limits.body_timeout();
+            let wait = self.shared.limits.command_timeout();
             let (deadline, reason) = match authenticated {
                 true => (
                     self.command_since.map(|since| since + wait),
@@ -258,7 +258,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
 
     /// Fails if the client doesn't take any of the answers for too long.
     async fn flush(&mut self) -> io::Result<()> {
-        let wait = self.shared.limits.body_timeout();
+        let wait = self.shared.limits.command_timeout();
         let mut unsent = &self.output[..];
         while !unsent.is_empty() {
             match timeout(wait, self.stream.write(unsent)).await?? {
@@ -301,12 +301,12 @@ mod tests {
     }
 
     impl Server {
-        fn new(admin_token: Option<&str>, body_timeout: Duration) -> Server {
+        fn new(admin_token: Option<&str>, command_timeout: Duration) -> Server {
             let dir = tempfile::tempdir().unwrap();
             let shared = Arc::new(Shared {
                 engine: LsmEngine::open(dir.path()).unwrap(),
                 access: AccessControl::open(dir.path(), admin_token).unwrap(),
-                limits: Arc::new(crate::Limits::with_timeout(1, body_timeout)),
+                limits: crate::Limits::with_timeout(1, command_timeout),
                 metrics: Arc::default(),
                 backups: None,
                 transactions: Semaphore::new(1000),

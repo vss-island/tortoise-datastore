@@ -7,7 +7,7 @@ mod metrics;
 mod resp;
 mod routes;
 
-pub use auth::{require_token, Access, AccessControl, AccessError, Caller, Scope};
+pub use auth::{Access, AccessControl, AccessError, Caller, Scope};
 pub use backups::BackupFolder;
 pub use datastore::{
     check_store, first_page, Branch, BranchInfo, BranchName, Change, Checked, Conflict, Expected,
@@ -15,7 +15,6 @@ pub use datastore::{
     Update, Updated, Value, Version,
 };
 pub use error::Result;
-pub use limits::{limit_requests, Limits};
-pub use metrics::{record_requests, HttpMetrics};
+pub use limits::Limits;
 pub use resp::{RespMetrics, RespServer, RespStore};
 pub use routes::configure;
