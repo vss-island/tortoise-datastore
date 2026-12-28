@@ -41,6 +41,12 @@ pub enum DatastoreError {
     #[error("Tokens need a server that was started with TORTOISE_ADMIN_TOKEN")]
     NoAdminToken,
 
+    #[error("Set TORTOISE_BACKUP_DIR and restart the server to make backups")]
+    NoBackupFolder,
+
+    #[error("Another backup is running")]
+    BackupRunning,
+
     #[error("expires_in must be a number of seconds above 0")]
     TokenLifetime,
 

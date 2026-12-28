@@ -29,12 +29,10 @@ use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use super::folder::Temporary;
+use super::ids::{zero_is_none, BranchId, FileId};
 use crate::datastore::{BranchName, Record};
 use crate::error::DatastoreError;
 use crate::Result;
-
-/// The branch that every store starts with.
-pub const MAIN: u64 = 0;
 
 /// In the first entry. Goes up when earlier versions can't read the log any more.
 pub const VERSION: u32 = 2;
@@ -82,8 +80,8 @@ fn header(number: u64, len: u64, crc: u32) -> String {
 pub enum Entry {
     Start {
         version: u32,
-        next_branch: u64,
-        next_file: u64,
+        next_branch: BranchId,
+        next_file: FileId,
         /// How many batches the saved state has.
         #[serde(default = "one", skip_serializing_if = "is_one")]
         batches: u64,
@@ -94,7 +92,7 @@ pub enum Entry {
     /// A list of data files, oldest first, for `Branch` lines to refer to.
     Files {
         id: usize,
-        files: Vec<u64>,
+        files: Vec<FileId>,
     },
     /// A set of records that are not in a data file yet. It is stored as the difference
     /// to an earlier set, because branches have most of these in common. A large one is
@@ -106,51 +104,51 @@ pub enum Entry {
         removed: Vec<String>,
     },
     Branch {
-        id: u64,
+        id: BranchId,
         name: BranchName,
-        parent: u64,
+        parent: BranchId,
         state: SavedState,
         base: SavedState,
     },
     Create {
-        id: u64,
+        id: BranchId,
         name: BranchName,
-        parent: u64,
+        parent: BranchId,
     },
     Write {
-        branch: u64,
+        branch: BranchId,
         records: Vec<Record>,
     },
     /// Adds the records to the branch's parent. They are the branch's changes so far.
     Merge {
-        branch: u64,
+        branch: BranchId,
         records: Vec<Record>,
     },
     /// The branch starts again from what its parent is now. The records are its own changes.
     /// Earlier versions refuse a log with this entry.
     Refresh {
-        branch: u64,
+        branch: BranchId,
         records: Vec<Record>,
     },
     Drop {
-        branch: u64,
+        branch: BranchId,
     },
     /// The branch's recent records are now in this data file. Only earlier versions write this.
     Flush {
-        branch: u64,
-        file: u64,
+        branch: BranchId,
+        file: FileId,
     },
     /// The same, but these keys have been written again since the file was started, so their
     /// records stay. Earlier versions refuse a log with this entry.
     FlushOlder {
-        branch: u64,
-        file: u64,
+        branch: BranchId,
+        file: FileId,
         newer: Vec<String>,
     },
     /// One data file now stands in for these neighbouring ones, in every branch.
     Replace {
-        files: Vec<u64>,
-        with: u64,
+        files: Vec<FileId>,
+        with: FileId,
     },
 }
 
@@ -160,7 +158,8 @@ pub struct SavedState {
     pub recent: usize,
     pub inherited: usize,
     pub written: u64,
-    pub last_flush: u64,
+    #[serde(with = "zero_is_none")]
+    pub last_flush: Option<FileId>,
 }
 
 /// What `Wal::open` found in the file.
@@ -346,8 +345,9 @@ impl Wal {
 
     /// Makes the rewritten log the current one. After a crash it is either that or the old one,
     /// and they mean the same.
-    pub fn finish_rewrite(&mut self, mut rewrite: Rewrite) -> Result<()> {
+    pub fn finish_rewrite(&mut self, rewrite: WrittenLog) -> Result<()> {
         self.check_usable()?;
+        let WrittenLog(mut rewrite) = rewrite;
         rewrite.copy_appended()?;
         rewrite.file.sync_all()?;
         self.swap(rewrite.temporary, rewrite.file, rewrite.folder, rewrite.len)
@@ -383,7 +383,8 @@ impl Wal {
     }
 }
 
-/// A new log on its way to replace the old one, to which more is appended meanwhile.
+/// A new log on its way to replace the old one, to which more is appended meanwhile. It can't
+/// do that before `run` has made it a `WrittenLog`.
 pub struct Rewrite {
     old: File,
     folder: Option<File>,
@@ -398,6 +399,9 @@ pub struct Rewrite {
     len: u64,
 }
 
+/// A new log that has the whole state and most of what was appended to the old one meanwhile.
+pub struct WrittenLog(Rewrite);
+
 impl Rewrite {
     /// How many batches the state can have. More would need numbers below 0.
     pub fn max_batches(&self) -> u64 {
@@ -406,7 +410,7 @@ impl Rewrite {
 
     /// Writes the state and what is appended to the old log meanwhile. Leaves
     /// little to do for `finish_rewrite`, unless the disk can't keep up.
-    pub fn run(&mut self, state: &[Vec<u8>]) -> Result<()> {
+    pub fn run(mut self, state: &[Vec<u8>]) -> Result<WrittenLog> {
         // So that the numbers go on without a gap.
         let first = self.next_batch.saturating_sub(state.len() as u64);
         for part in to_batches(first, state).chunks(SYNC_EVERY) {
@@ -420,7 +424,7 @@ impl Rewrite {
             }
             self.copy_appended()?;
         }
-        Ok(())
+        Ok(WrittenLog(self))
     }
 
     fn copy_appended(&mut self) -> Result<()> {
@@ -570,7 +574,7 @@ fn parse_without_batches(bytes: &[u8]) -> Parsed {
             let record = serde_json::from_slice(line)?;
             parsed.bare_records += 1;
             Ok::<_, serde_json::Error>(Entry::Write {
-                branch: MAIN,
+                branch: BranchId::MAIN,
                 records: vec![record],
             })
         });
@@ -711,15 +715,15 @@ mod tests {
 
     const START: Entry = Entry::Start {
         version: VERSION,
-        next_branch: 1,
-        next_file: 1,
+        next_branch: BranchId::MAIN.next(),
+        next_file: FileId::FIRST,
         batches: 1,
         recents: Vec::new(),
     };
 
     fn write(key: &str) -> Entry {
         Entry::Write {
-            branch: MAIN,
+            branch: BranchId::MAIN,
             records: vec![Record {
                 key: key.to_string(),
                 value: Some("v".to_string()),
@@ -767,6 +771,32 @@ mod tests {
         fn copies(&self) -> usize {
             fs::read_dir(self.dir.path()).unwrap().count() - 1
         }
+    }
+
+    /// The types only exist in the code. A change here would make existing stores unreadable.
+    #[test]
+    fn numbers_and_names_are_stored_as_plain_values() {
+        let state = |last_flush| SavedState {
+            files: 1,
+            recent: 2,
+            inherited: 3,
+            written: 4,
+            last_flush,
+        };
+        let entry = Entry::Branch {
+            id: BranchId::MAIN.next(),
+            name: "try".parse().unwrap(),
+            parent: BranchId::MAIN,
+            state: state(Some(FileId::new(5))),
+            base: state(None),
+        };
+        let line = concat!(
+            r#"{"branch":{"id":1,"name":"try","parent":0,"#,
+            r#""state":{"files":1,"recent":2,"inherited":3,"written":4,"last_flush":5},"#,
+            r#""base":{"files":1,"recent":2,"inherited":3,"written":4,"last_flush":0}}}"#,
+        );
+        assert_eq!(serde_json::to_string(&entry).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Entry>(line).unwrap(), entry);
     }
 
     #[test]
@@ -877,7 +907,7 @@ mod tests {
     fn keys_and_values_cannot_look_like_a_batch() {
         let value = String::from_utf8(to_batch(8, &lines(&[write("fake")]))).unwrap();
         let entry = Entry::Write {
-            branch: MAIN,
+            branch: BranchId::MAIN,
             records: vec![Record {
                 key: value.clone(),
                 value: Some(value),
@@ -898,8 +928,8 @@ mod tests {
 
         let start = Entry::Start {
             version: VERSION_WITHOUT_BATCHES,
-            next_branch: 1,
-            next_file: 1,
+            next_branch: BranchId::MAIN.next(),
+            next_file: FileId::FIRST,
             batches: 1,
             recents: Vec::new(),
         };
@@ -919,8 +949,8 @@ mod tests {
     fn refuses_a_log_without_its_start_or_from_a_newer_version() {
         let newer = Entry::Start {
             version: VERSION + 1,
-            next_branch: 1,
-            next_file: 1,
+            next_branch: BranchId::MAIN.next(),
+            next_file: FileId::FIRST,
             batches: 1,
             recents: Vec::new(),
         };
@@ -950,8 +980,8 @@ mod tests {
     fn refuses_a_log_that_ends_within_the_saved_state() {
         let start = Entry::Start {
             version: VERSION,
-            next_branch: 1,
-            next_file: 1,
+            next_branch: BranchId::MAIN.next(),
+            next_file: FileId::FIRST,
             batches: 3,
             recents: Vec::new(),
         };
@@ -974,15 +1004,15 @@ mod tests {
         let (mut wal, _) = Wal::open(&test.path, false).unwrap();
         wal.append(&lines(&[START, write("a")])).unwrap();
         wal.append(&lines(&[write("b")])).unwrap();
-        let mut rewrite = wal.start_rewrite().unwrap();
+        let rewrite = wal.start_rewrite().unwrap();
         wal.append(&lines(&[write("c")])).unwrap();
-        rewrite.run(&[lines(&[START, write("a and b")])]).unwrap();
+        let rewritten = rewrite.run(&[lines(&[START, write("a and b")])]).unwrap();
         wal.append(&lines(&[write("d")])).unwrap();
         // Until the end, the old log is the one that counts.
         let old = [START, write("a"), write("b"), write("c"), write("d")];
         assert_eq!(test.entries(), old);
 
-        wal.finish_rewrite(rewrite).unwrap();
+        wal.finish_rewrite(rewritten).unwrap();
         wal.append(&lines(&[write("e")])).unwrap();
         assert_eq!(wal.len(), fs::metadata(&test.path).unwrap().len());
         let new = [START, write("a and b"), write("c"), write("d"), write("e")];

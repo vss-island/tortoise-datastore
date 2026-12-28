@@ -1,0 +1,187 @@
+//! Answers, and how they are sent.
+
+use tracing::error;
+
+use crate::auth::AccessError;
+use crate::error::DatastoreError;
+use crate::Version;
+
+/// The version of the protocol that a client has asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    Resp2,
+    Resp3,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Reply {
+    Status(&'static str),
+    Number(u64),
+    Text(String),
+    /// There is no such value, or nothing was done.
+    Null,
+    /// A transaction that did nothing. RESP2 has its own null for a missing list.
+    NoList,
+    List(Vec<Reply>),
+    /// RESP2 has no maps, so it gets a list in which each name is followed by its value.
+    Map(Vec<(&'static str, Reply)>),
+    Failure(Failure),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    /// The first word of the answer, by which clients tell failures apart.
+    pub code: &'static str,
+    message: String,
+}
+
+impl Failure {
+    /// The client sent something that can't work.
+    pub fn new(message: impl Into<String>) -> Failure {
+        Failure::with_code("ERR", message)
+    }
+
+    pub fn with_code(code: &'static str, message: impl Into<String>) -> Failure {
+        Failure {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<AccessError> for Failure {
+    fn from(e: AccessError) -> Failure {
+        match e {
+            AccessError::NoToken => Failure::with_code("NOAUTH", "Authentication required"),
+            AccessError::Forbidden => Failure::with_code("NOPERM", e.to_string()),
+            AccessError::NotSetUp => Failure::new(e.to_string()),
+        }
+    }
+}
+
+impl From<DatastoreError> for Failure {
+    fn from(e: DatastoreError) -> Failure {
+        let code = match e {
+            DatastoreError::NoBranch(_) => "NOBRANCH",
+            DatastoreError::BranchExists(_) => "BRANCHEXISTS",
+            DatastoreError::NoParent(_) => "NOPARENT",
+            DatastoreError::BackupRunning => "BUSY",
+            DatastoreError::MainBranch
+            | DatastoreError::BranchName
+            | DatastoreError::InvalidVersion
+            | DatastoreError::RepeatedKey(_)
+            | DatastoreError::NoAdminToken
+            | DatastoreError::NoBackupFolder
+            | DatastoreError::TokenLifetime => "ERR",
+            _ => {
+                error!("Datastore error: {}", e);
+                return Failure::with_code("FAILED", "Datastore error");
+            }
+        };
+        Failure::with_code(code, e.to_string())
+    }
+}
+
+impl From<Failure> for Reply {
+    fn from(failure: Failure) -> Reply {
+        Reply::Failure(failure)
+    }
+}
+
+impl From<String> for Reply {
+    fn from(text: String) -> Reply {
+        Reply::Text(text)
+    }
+}
+
+impl From<Version> for Reply {
+    fn from(version: Version) -> Reply {
+        Reply::Text(version.to_string())
+    }
+}
+
+impl<T: Into<Reply>> From<Option<T>> for Reply {
+    fn from(value: Option<T>) -> Reply {
+        value.map_or(Reply::Null, T::into)
+    }
+}
+
+impl Reply {
+    pub fn write(&self, protocol: Protocol, out: &mut Vec<u8>) {
+        match self {
+            Reply::Status(text) => line(out, b'+', text),
+            Reply::Number(number) => line(out, b':', &number.to_string()),
+            Reply::Text(text) => {
+                line(out, b'$', &text.len().to_string());
+                out.extend_from_slice(text.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+            Reply::Null | Reply::NoList if protocol == Protocol::Resp3 => line(out, b'_', ""),
+            Reply::Null => line(out, b'$', "-1"),
+            Reply::NoList => line(out, b'*', "-1"),
+            Reply::List(items) => {
+                line(out, b'*', &items.len().to_string());
+                items.iter().for_each(|item| item.write(protocol, out));
+            }
+            Reply::Map(entries) => {
+                match protocol {
+                    Protocol::Resp2 => line(out, b'*', &(entries.len() * 2).to_string()),
+                    Protocol::Resp3 => line(out, b'%', &entries.len().to_string()),
+                }
+                for (name, value) in entries {
+                    line(out, b'$', &name.len().to_string());
+                    out.extend_from_slice(name.as_bytes());
+                    out.extend_from_slice(b"\r\n");
+                    value.write(protocol, out);
+                }
+            }
+            Reply::Failure(failure) => {
+                // The message can quote the client, and a line break would end the answer early.
+                let message = failure.message.replace(char::is_control, " ");
+                line(out, b'-', &format!("{} {message}", failure.code));
+            }
+        }
+    }
+}
+
+fn line(out: &mut Vec<u8>, kind: u8, text: &str) {
+    out.push(kind);
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(b"\r\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn written(reply: Reply, protocol: Protocol) -> String {
+        let mut out = Vec::new();
+        reply.write(protocol, &mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn writes_what_each_protocol_expects() {
+        let reply = || {
+            Reply::Map(vec![
+                ("a", Reply::Number(1)),
+                ("b", Reply::List(vec![Reply::Null, Reply::NoList])),
+            ])
+        };
+        assert_eq!(
+            written(reply(), Protocol::Resp2),
+            "*4\r\n$1\r\na\r\n:1\r\n$1\r\nb\r\n*2\r\n$-1\r\n*-1\r\n"
+        );
+        assert_eq!(
+            written(reply(), Protocol::Resp3),
+            "%2\r\n$1\r\na\r\n:1\r\n$1\r\nb\r\n*2\r\n_\r\n_\r\n"
+        );
+    }
+
+    #[test]
+    fn a_quoted_key_can_not_end_the_answer_early() {
+        let failure = Failure::from(DatastoreError::RepeatedKey("a\r\n+OK\r\n".to_string()));
+        let text = written(failure.into(), Protocol::Resp2);
+        assert_eq!(text.find('\r'), Some(text.len() - 2));
+    }
+}

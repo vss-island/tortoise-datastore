@@ -3,7 +3,7 @@ use prometheus::TextEncoder;
 use tracing::error;
 
 use crate::auth::{Access, AccessError, Caller};
-use crate::{HttpMetrics, LsmEngine};
+use crate::{HttpMetrics, LsmEngine, RespMetrics};
 
 /// Fails only if a restart is needed, so that it can be used to trigger one.
 pub async fn health(engine: Data<LsmEngine>) -> impl Responder {
@@ -18,10 +18,14 @@ pub async fn health(engine: Data<LsmEngine>) -> impl Responder {
 pub async fn metrics(
     caller: Caller,
     http: Option<Data<HttpMetrics>>,
+    resp: Option<Data<RespMetrics>>,
 ) -> Result<HttpResponse, AccessError> {
     let mut families = caller.store(Access::Read)?.metrics();
     if let Some(http) = http {
         families.extend(http.collect());
+    }
+    if let Some(resp) = resp {
+        families.extend(resp.collect());
     }
     // Before a request is answered there is nothing to report about requests, and the
     // encoder refuses empty families.

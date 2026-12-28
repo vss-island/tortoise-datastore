@@ -32,6 +32,19 @@ docker run --detach --name "$name" --volume "$name:/data" \
 wait_until_healthy
 request /kv/a -X PUT -d saved
 
+# There is no Redis client in the image, but bash can open a connection itself.
+answer=$(docker exec "$name" bash -c '
+    exec 3<> /dev/tcp/127.0.0.1/8089
+    printf "AUTH %s\nGET a\nQUIT\n" "$1" | while read -r -a words; do
+        printf "*%d\r\n" "${#words[@]}"
+        for word in "${words[@]}"; do printf "$%d\r\n%s\r\n" "${#word}" "$word"; done
+    done >&3
+    timeout 5 cat <&3' - "$token" | tr -d '\r' | tr '\n' ' ')
+if [ "$answer" != '+OK $5 saved +OK ' ]; then
+    echo "Unexpected answer to a Redis client: $answer" >&2
+    exit 1
+fi
+
 docker stop "$name" > /dev/null
 code=$(docker inspect --format '{{.State.ExitCode}}' "$name")
 if [ "$code" != 0 ]; then

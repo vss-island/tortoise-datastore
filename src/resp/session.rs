@@ -1,0 +1,773 @@
+//! What a client can do, and what the server remembers about it between commands.
+
+use std::ops::Bound;
+use std::time::Instant;
+
+use tokio::sync::SemaphorePermit;
+
+use super::arguments::{existing_branch, Arguments};
+use super::keys::{self, KeyCommand, Transaction, Write, BYTES_PER_KEY};
+use super::parser::{Command, Reason, MAX_COMMAND_BYTES};
+use super::reply::{Failure, Protocol, Reply};
+use super::{run_in_order, Shared};
+use crate::auth::{Access, AccessError, Caller, NewToken, TokenInfo};
+use crate::error::DatastoreError;
+use crate::limits::MAX_KEYS;
+use crate::{first_page, BranchName, Checked, Merged, OnConflict, PageLimit};
+
+type Answer = Result<Reply, Failure>;
+
+/// Label of the metrics for all commands that don't exist.
+const UNKNOWN: &str = "unknown";
+
+/// Every command except for those about the connection, and so all that count as work.
+const DATA_COMMANDS: [&str; 27] = [
+    "BACKUP.CREATE",
+    "BACKUP.LIST",
+    "BRANCH.CHANGES",
+    "BRANCH.CREATE",
+    "BRANCH.DROP",
+    "BRANCH.LIST",
+    "BRANCH.MERGE",
+    "BRANCH.REFRESH",
+    "BRANCH.USE",
+    "DEL",
+    "EXEC",
+    "EXISTS",
+    "GET",
+    "KV.DEL",
+    "KV.GET",
+    "KV.SCAN",
+    "KV.SET",
+    "KV.UPDATE",
+    "MGET",
+    "MSET",
+    "SET",
+    "TOKEN.CREATE",
+    "TOKEN.LIST",
+    "TOKEN.REVOKE",
+    "WATCH",
+    // These two check a token.
+    "AUTH",
+    "HELLO",
+];
+
+/// Answered even if the server is busy, as they only touch the connection.
+const CONNECTION_COMMANDS: [&str; 11] = [
+    "CLIENT", "COMMAND", "DISCARD", "ECHO", "INFO", "MULTI", "PING", "QUIT", "RESET", "SELECT",
+    "UNWATCH",
+];
+
+/// These work without a token.
+const OPEN_COMMANDS: [&str; 4] = ["AUTH", "HELLO", "QUIT", "RESET"];
+
+fn find_command(name: &[u8]) -> Option<&'static str> {
+    DATA_COMMANDS
+        .into_iter()
+        .chain(CONNECTION_COMMANDS)
+        .find(|known| known.as_bytes().eq_ignore_ascii_case(name))
+}
+
+/// What to do for a command, once it is its turn.
+pub enum Step {
+    /// Can be made together with the writes after it.
+    Write(Write),
+    Other(Task),
+}
+
+pub enum Task {
+    /// There is nothing more to do.
+    Reply(Reply),
+    Read(KeyCommand),
+    Run(Arguments),
+}
+
+/// A command that has been read, with its name for the metrics.
+pub struct Request {
+    pub name: &'static str,
+    pub started: Instant,
+    pub step: Step,
+}
+
+pub struct Session<'a> {
+    shared: &'a Shared,
+    id: u64,
+    pub protocol: Protocol,
+    /// `None` until the client has sent a valid token, if it needs one.
+    caller: Option<Caller>,
+    /// Since when there has been no caller.
+    pub anonymous_since: Instant,
+    /// The branch that commands work on.
+    branch: BranchName,
+    transaction: Transaction,
+    /// Whether the client has sent MULTI.
+    queueing: bool,
+    /// Whether one of the queued commands was refused, so that the others must not run.
+    broken: bool,
+    /// Room taken by `transaction`.
+    bytes: usize,
+    reserved: Option<SemaphorePermit<'a>>,
+    pub quit: bool,
+}
+
+impl<'a> Session<'a> {
+    pub fn new(shared: &'a Shared, id: u64) -> Session<'a> {
+        Session {
+            shared,
+            id,
+            protocol: Protocol::Resp2,
+            caller: Caller::new(&shared.access, &shared.engine, None).ok(),
+            anonymous_since: Instant::now(),
+            branch: BranchName::main(),
+            transaction: Transaction::default(),
+            queueing: false,
+            broken: false,
+            bytes: 0,
+            reserved: None,
+            quit: false,
+        }
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.caller.is_some()
+    }
+
+    /// Works out what to do for a command, without doing it yet.
+    pub fn interpret(&mut self, command: Command) -> Request {
+        let started = Instant::now();
+        self.check_token();
+        let mut parts = match command {
+            Command::Complete(parts) => parts.into_iter(),
+            Command::Skipped(reason) => {
+                self.broken = self.queueing;
+                let failure = match reason {
+                    Reason::TooLarge => Failure::new(format!(
+                        "The command is too large. The most is {MAX_COMMAND_BYTES} bytes"
+                    )),
+                    Reason::NoRoom => busy(),
+                };
+                return Request {
+                    name: UNKNOWN,
+                    started,
+                    step: Step::Other(Task::Reply(failure.into())),
+                };
+            }
+        };
+        let sent_name = parts.next().unwrap_or_default();
+        let name = find_command(&sent_name);
+        let step = match name {
+            // Without a token, clients don't learn which commands there are.
+            _ if self.caller.is_none() && !name.is_some_and(|n| OPEN_COMMANDS.contains(&n)) => {
+                Err(AccessError::NoToken.into())
+            }
+            Some(name) => self.step(name, Arguments::new(name, parts)),
+            None => Err(unknown_command(&sent_name)),
+        };
+        let step = step.unwrap_or_else(|failure| {
+            // The client expects all queued commands to run, or none.
+            self.broken = self.queueing;
+            Step::Other(Task::Reply(failure.into()))
+        });
+        Request {
+            name: name.unwrap_or(UNKNOWN),
+            started,
+            step,
+        }
+    }
+
+    fn step(&mut self, name: &'static str, mut arguments: Arguments) -> Result<Step, Failure> {
+        if self.queueing {
+            if matches!(name, "EXEC" | "DISCARD" | "QUIT" | "RESET") {
+                return Ok(Step::Other(Task::Run(arguments)));
+            }
+            return match KeyCommand::parse(name, &mut arguments)? {
+                Some(command) => Ok(Step::Other(Task::Reply(self.queue(command)?))),
+                None => Err(Failure::new(format!(
+                    "{name} can't be used in a transaction"
+                ))),
+            };
+        }
+        if let Some(write) = Write::parse(name, &mut arguments)? {
+            return Ok(Step::Write(write));
+        }
+        Ok(match KeyCommand::parse(name, &mut arguments)? {
+            Some(KeyCommand::Write(write)) => Step::Write(write.try_into()?),
+            Some(command) => Step::Other(Task::Read(command)),
+            None => Step::Other(Task::Run(arguments)),
+        })
+    }
+
+    fn queue(&mut self, command: KeyCommand) -> Answer {
+        let queued = &self.transaction.commands;
+        let writes = command.is_write() || self.transaction.writes();
+        if writes && (command.needs_no_writes() || queued.iter().any(KeyCommand::needs_no_writes)) {
+            return Err(Failure::new(
+                "KV.GET and KV.SCAN only work in transactions that don't change anything",
+            ));
+        }
+        let keys: usize = queued.iter().map(KeyCommand::key_count).sum();
+        if keys + command.key_count() > MAX_KEYS {
+            return Err(Failure::new(format!(
+                "A transaction can have up to {MAX_KEYS} keys"
+            )));
+        }
+        self.reserve(command.bytes())?;
+        self.transaction.commands.push(command);
+        Ok(Reply::Status("QUEUED"))
+    }
+
+    /// Makes room for more of a transaction. Transactions that clients don't finish could
+    /// otherwise fill up the memory.
+    fn reserve(&mut self, bytes: usize) -> Result<(), Failure> {
+        if self.bytes + bytes > MAX_COMMAND_BYTES {
+            return Err(Failure::new(format!(
+                "The transaction is too large. The most is {MAX_COMMAND_BYTES} bytes. For more, \
+                 make the changes in a branch and merge it"
+            )));
+        }
+        let Ok(more) = self.shared.transactions.try_acquire_many(bytes as u32) else {
+            return Err(busy());
+        };
+        self.bytes += bytes;
+        match &mut self.reserved {
+            Some(reserved) => reserved.merge(more),
+            None => self.reserved = Some(more),
+        }
+        Ok(())
+    }
+
+    /// Ends the transaction and stops watching, and returns what there was.
+    fn take_transaction(&mut self) -> Transaction {
+        self.queueing = false;
+        self.broken = false;
+        self.bytes = 0;
+        self.reserved = None;
+        std::mem::take(&mut self.transaction)
+    }
+
+    fn caller(&self) -> Result<&Caller, Failure> {
+        Ok(self.caller.as_ref().ok_or(AccessError::NoToken)?)
+    }
+
+    /// Makes several updates at once, in their order.
+    pub async fn write(&mut self, writes: Vec<Write>) -> Vec<Reply> {
+        let place = self.shared.limits.try_start();
+        if place.is_none() {
+            return writes.iter().map(|_| busy().into()).collect();
+        }
+        let count = writes.len();
+        let branch = self
+            .caller
+            .as_ref()
+            .map_or(Err(AccessError::NoToken), |caller| {
+                caller.branch(&self.branch, Access::Write)
+            });
+        let answers = match branch {
+            Ok(branch) => {
+                run_in_order(writes.into_iter().map(|write| write.run(&branch)).collect()).await
+            }
+            Err(e) => {
+                let failure = Failure::from(e);
+                (0..count).map(|_| Err(failure.clone())).collect()
+            }
+        };
+        answers
+            .into_iter()
+            .map(|reply| self.finish(reply))
+            .collect()
+    }
+
+    /// Does anything but a write.
+    pub async fn run(&mut self, name: &'static str, task: Task) -> Reply {
+        let place = self.shared.limits.try_start();
+        let reply = match task {
+            Task::Reply(reply) => return reply,
+            _ if place.is_none() && !CONNECTION_COMMANDS.contains(&name) => {
+                // As after any other EXEC that fails.
+                if name == "EXEC" {
+                    self.take_transaction();
+                }
+                Err(busy())
+            }
+            Task::Read(command) => self.read(command).await,
+            Task::Run(arguments) => self.answer(name, arguments).await,
+        };
+        self.finish(reply)
+    }
+
+    async fn read(&self, command: KeyCommand) -> Answer {
+        let branch = self.caller()?.branch(&self.branch, Access::Read)?;
+        keys::read(command, &branch).await
+    }
+
+    fn finish(&mut self, reply: Answer) -> Reply {
+        reply.unwrap_or_else(|failure| {
+            // The token has been revoked or has expired. Without this, the connection could stay
+            // open forever.
+            if failure.code == "NOAUTH" && self.caller.is_some() {
+                self.forget_caller();
+            }
+            failure.into()
+        })
+    }
+
+    /// Gives up what a client had with a token that has been revoked or has expired. Otherwise it
+    /// could keep that by never using any data.
+    pub fn check_token(&mut self) {
+        if self
+            .caller
+            .as_ref()
+            .is_some_and(|caller| !caller.is_valid())
+        {
+            self.forget_caller();
+        }
+    }
+
+    fn forget_caller(&mut self) {
+        self.take_transaction();
+        self.caller = None;
+        self.anonymous_since = Instant::now();
+    }
+
+    async fn answer(&mut self, name: &'static str, mut arguments: Arguments) -> Answer {
+        match name {
+            "PING" => {
+                let reply = match arguments.is_empty() {
+                    true => Reply::Status("PONG"),
+                    false => arguments.text()?.into(),
+                };
+                arguments.end()?;
+                Ok(reply)
+            }
+            "ECHO" => {
+                let text = arguments.text()?;
+                arguments.end()?;
+                Ok(text.into())
+            }
+            "QUIT" => {
+                self.quit = true;
+                Ok(Reply::Status("OK"))
+            }
+            "RESET" => {
+                arguments.end()?;
+                *self = Session::new(self.shared, self.id);
+                Ok(Reply::Status("RESET"))
+            }
+            "SELECT" => match arguments.number()? {
+                0u64 => arguments.end().map(|()| Reply::Status("OK")),
+                _ => Err(Failure::new(
+                    "There is only database 0. Choose a branch with BRANCH.USE",
+                )),
+            },
+            "CLIENT" => self.client(arguments),
+            "COMMAND" => Ok(match arguments.option()?.as_deref() {
+                Some("COUNT") => {
+                    Reply::Number((DATA_COMMANDS.len() + CONNECTION_COMMANDS.len()) as u64)
+                }
+                // Clients that ask do without the answer.
+                _ => Reply::List(Vec::new()),
+            }),
+            "INFO" => Ok(format!(
+                "# Server\r\nserver_name:tortoise\r\ntortoise_version:{}\r\n\
+                 redis_mode:standalone\r\n# Persistence\r\nloading:0\r\n\
+                 # Replication\r\nrole:master\r\n",
+                env!("CARGO_PKG_VERSION")
+            )
+            .into()),
+            "AUTH" => {
+                let first = arguments.text()?;
+                let (user, token) = match arguments.is_empty() {
+                    true => (None, first),
+                    false => (Some(first), arguments.text()?),
+                };
+                arguments.end()?;
+                self.log_in(user, token)?;
+                Ok(Reply::Status("OK"))
+            }
+            "HELLO" => self.hello(arguments),
+            "MULTI" => {
+                arguments.end()?;
+                self.queueing = true;
+                Ok(Reply::Status("OK"))
+            }
+            "DISCARD" => {
+                arguments.end()?;
+                if !self.queueing {
+                    return Err(Failure::new("DISCARD without MULTI"));
+                }
+                self.take_transaction();
+                Ok(Reply::Status("OK"))
+            }
+            "UNWATCH" => {
+                arguments.end()?;
+                self.take_transaction();
+                Ok(Reply::Status("OK"))
+            }
+            "EXEC" => {
+                arguments.end()?;
+                if !self.queueing {
+                    return Err(Failure::new("EXEC without MULTI"));
+                }
+                self.exec().await
+            }
+            "WATCH" => self.watch(arguments).await,
+            "BRANCH.USE" => {
+                let name = arguments.branch()?;
+                arguments.end()?;
+                self.must_not_watch()?;
+                let branch = self.caller()?.branch(&name, Access::Read)?;
+                branch.snapshot()?;
+                drop(branch);
+                self.branch = name;
+                Ok(Reply::Status("OK"))
+            }
+            "BRANCH.LIST" => {
+                arguments.end()?;
+                let branches = self.caller()?.store(Access::Read)?.branches();
+                let branches = branches.into_iter().map(|branch| {
+                    let parent = branch.parent.map(String::from);
+                    Reply::List(vec![String::from(branch.name).into(), parent.into()])
+                });
+                Ok(Reply::List(branches.collect()))
+            }
+            "BRANCH.CREATE" => {
+                let name = arguments.text()?.parse::<BranchName>()?;
+                let mut parent = self.branch.clone();
+                if let Some(option) = arguments.option()? {
+                    match option.as_str() {
+                        "FROM" => parent = arguments.branch()?,
+                        _ => return Err(arguments.unknown_option(&option)),
+                    }
+                }
+                arguments.end()?;
+                let engine = self.caller()?.store(Access::Write)?;
+                engine.branch(parent).create_branch(name).await?;
+                Ok(Reply::Status("OK"))
+            }
+            "BRANCH.DROP" => {
+                let name = arguments.branch()?;
+                arguments.end()?;
+                self.caller()?.delete_branch(&name).await??;
+                Ok(Reply::Status("OK"))
+            }
+            "BRANCH.CHANGES" => self.changes(arguments).await,
+            "BRANCH.MERGE" => {
+                let name = arguments.branch()?;
+                let on_conflict = on_conflict(&mut arguments)?;
+                // This changes the parent too, so access to the branch isn't enough.
+                let engine = self.caller()?.store(Access::Write)?;
+                merged("MERGED", engine.branch(name).merge(on_conflict).await?)
+            }
+            "BRANCH.REFRESH" => {
+                let name = arguments.branch()?;
+                let on_conflict = on_conflict(&mut arguments)?;
+                // This shows what is in the parent, so access to the branch isn't enough.
+                let engine = self.caller()?.store(Access::Write)?;
+                merged("REFRESHED", engine.branch(name).refresh(on_conflict).await?)
+            }
+            "TOKEN.CREATE" => {
+                let new = new_token(&mut arguments)?;
+                let (token, info) = self.caller()?.tokens()?.create(new).await?;
+                let mut entries = vec![("token", token.into())];
+                entries.extend(token_entries(info));
+                Ok(Reply::Map(entries))
+            }
+            "TOKEN.LIST" => {
+                arguments.end()?;
+                let tokens = self.caller()?.tokens()?.list()?;
+                let tokens = tokens
+                    .into_iter()
+                    .map(|info| Reply::Map(token_entries(info)));
+                Ok(Reply::List(tokens.collect()))
+            }
+            "TOKEN.REVOKE" => {
+                let id = arguments.text()?;
+                arguments.end()?;
+                let revoked = self.caller()?.tokens()?.revoke(id).await?;
+                Ok(Reply::Number(revoked.into()))
+            }
+            "BACKUP.CREATE" => {
+                arguments.end()?;
+                // Not kept, or revoking the token would have to wait for the whole backup.
+                let engine = self.caller()?.store(Access::Write)?.clone();
+                let folder = self.shared.backups.as_ref();
+                let folder = folder.ok_or(DatastoreError::NoBackupFolder)?;
+                let (name, checked) = folder.create(engine).await?;
+                let Checked {
+                    branches,
+                    data_files,
+                    bytes,
+                } = checked;
+                Ok(Reply::Map(vec![
+                    ("name", name.into()),
+                    ("branches", Reply::Number(branches as u64)),
+                    ("data_files", Reply::Number(data_files as u64)),
+                    ("bytes", Reply::Number(bytes)),
+                ]))
+            }
+            "BACKUP.LIST" => {
+                arguments.end()?;
+                let _store = self.caller()?.store(Access::Read)?;
+                let folder = self.shared.backups.as_ref();
+                let names = folder.ok_or(DatastoreError::NoBackupFolder)?.list().await?;
+                Ok(Reply::List(names.into_iter().map(Reply::from).collect()))
+            }
+            // All others have been handled by `interpret`.
+            _ => Err(unknown_command(name.as_bytes())),
+        }
+    }
+
+    /// Commands that clients send about themselves when they connect.
+    fn client(&self, mut arguments: Arguments) -> Answer {
+        let command = arguments.text()?.to_ascii_uppercase();
+        match command.as_str() {
+            "ID" => arguments.end().map(|()| Reply::Number(self.id)),
+            "SETNAME" | "SETINFO" => Ok(Reply::Status("OK")),
+            _ => Err(arguments.unknown_option(&command)),
+        }
+    }
+
+    fn hello(&mut self, mut arguments: Arguments) -> Answer {
+        let mut protocol = self.protocol;
+        if !arguments.is_empty() {
+            protocol = match arguments.text()?.as_str() {
+                "2" => Protocol::Resp2,
+                "3" => Protocol::Resp3,
+                _ => {
+                    return Err(Failure::with_code(
+                        "NOPROTO",
+                        "unsupported protocol version",
+                    ))
+                }
+            };
+        }
+        let mut login = None;
+        while let Some(option) = arguments.option()? {
+            match option.as_str() {
+                "AUTH" => login = Some((arguments.text()?, arguments.text()?)),
+                "SETNAME" => drop(arguments.text()?),
+                _ => return Err(arguments.unknown_option(&option)),
+            }
+        }
+        if let Some((user, token)) = login {
+            self.log_in(Some(user), token)?;
+        }
+        self.caller()?;
+        self.protocol = protocol;
+        Ok(Reply::Map(vec![
+            ("server", "tortoise".to_string().into()),
+            ("version", env!("CARGO_PKG_VERSION").to_string().into()),
+            (
+                "proto",
+                Reply::Number(match protocol {
+                    Protocol::Resp2 => 2,
+                    Protocol::Resp3 => 3,
+                }),
+            ),
+            ("id", Reply::Number(self.id)),
+            ("mode", "standalone".to_string().into()),
+            ("role", "master".to_string().into()),
+            ("modules", Reply::List(Vec::new())),
+        ]))
+    }
+
+    /// The user is the branch to work on, so that the address of the server is all that a client
+    /// needs. `default` is what clients send if they were given only a password.
+    fn log_in(&mut self, user: Option<String>, token: String) -> Result<(), Failure> {
+        self.must_not_watch()?;
+        let caller = Caller::new(&self.shared.access, &self.shared.engine, Some(token));
+        let caller = caller.map_err(|_| Failure::with_code("WRONGPASS", "invalid token"))?;
+        let branch = match user {
+            Some(name) if !name.is_empty() && name != "default" => {
+                let name = existing_branch(name)?;
+                caller.branch(&name, Access::Read)?.snapshot()?;
+                name
+            }
+            _ => caller.only_branch()?.unwrap_or_else(BranchName::main),
+        };
+        self.branch = branch;
+        self.caller = Some(caller);
+        Ok(())
+    }
+
+    /// Watched keys belong to the current branch, and dropping them without a word would let the
+    /// next transaction overwrite what the client meant to protect.
+    fn must_not_watch(&self) -> Result<(), Failure> {
+        match self.transaction.watched.is_empty() {
+            true => Ok(()),
+            false => Err(Failure::new(
+                "Keys of this branch are being watched. Send UNWATCH first",
+            )),
+        }
+    }
+
+    async fn watch(&mut self, mut arguments: Arguments) -> Answer {
+        let mut keys = arguments.keys()?;
+        keys.retain(|key| self.transaction.watched.iter().all(|(k, _)| k != key));
+        keys.sort_unstable();
+        keys.dedup();
+        if self.transaction.watched.len() + keys.len() > MAX_KEYS {
+            return Err(Failure::new(format!(
+                "Up to {MAX_KEYS} keys can be watched"
+            )));
+        }
+        self.reserve(keys.iter().map(|key| key.len() + BYTES_PER_KEY).sum())?;
+        let branch = self.caller()?.branch(&self.branch, Access::Read)?;
+        let snapshot = branch.snapshot()?;
+        let watched = tokio::task::spawn_blocking(move || {
+            let version = |key: String| {
+                let record = snapshot.get(&key)?;
+                Ok((key, record.and_then(|record| record.version())))
+            };
+            keys.into_iter()
+                .map(version)
+                .collect::<crate::Result<Vec<_>>>()
+        });
+        let watched = watched.await.map_err(DatastoreError::from)??;
+        drop(branch);
+        self.transaction.watched.extend(watched);
+        Ok(Reply::Status("OK"))
+    }
+
+    async fn exec(&mut self) -> Answer {
+        let broken = self.broken;
+        // Kept until the end, because the transaction takes up its room until then.
+        let _reserved = self.reserved.take();
+        let transaction = self.take_transaction();
+        if broken {
+            return Err(Failure::with_code(
+                "EXECABORT",
+                "Transaction discarded because of previous errors.",
+            ));
+        }
+        let needed = match transaction.writes() {
+            true => Access::Write,
+            false => Access::Read,
+        };
+        let branch = self.caller()?.branch(&self.branch, needed)?;
+        transaction.run(&branch).await
+    }
+
+    async fn changes(&self, mut arguments: Arguments) -> Answer {
+        let name = arguments.branch()?;
+        let (mut start, mut items) = (String::new(), None);
+        while let Some(option) = arguments.option()? {
+            match option.as_str() {
+                "START" => start = arguments.text()?,
+                "LIMIT" => items = Some(arguments.number()?),
+                _ => return Err(arguments.unknown_option(&option)),
+            }
+        }
+        let limit = PageLimit::for_client(items).map_err(Failure::new)?;
+        let branch = self.caller()?.branch(&name, Access::Read)?;
+        let page = branch.changes_page(Bound::Included(start), limit).await?;
+        let changes = page.items.into_iter().map(|change| {
+            Reply::List(vec![
+                change.key.into(),
+                change.before.into(),
+                change.after.into(),
+            ])
+        });
+        Ok(Reply::List(vec![
+            page.next.into(),
+            Reply::List(changes.collect()),
+        ]))
+    }
+}
+
+fn unknown_command(name: &[u8]) -> Failure {
+    if ["SCAN", "KEYS"]
+        .map(str::as_bytes)
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(name))
+    {
+        return Failure::new("Use KV.SCAN, which lists keys in their order");
+    }
+    let name: String = String::from_utf8_lossy(name).chars().take(40).collect();
+    Failure::new(format!("unknown command '{name}'"))
+}
+
+fn busy() -> Failure {
+    Failure::with_code("BUSY", "Too many requests at once, try again later")
+}
+
+/// The last option of a command that merges.
+fn on_conflict(arguments: &mut Arguments) -> Result<OnConflict, Failure> {
+    let on_conflict = match arguments.option()?.as_deref() {
+        None => OnConflict::Fail,
+        Some("ONCONFLICT") => match arguments.text()?.to_ascii_uppercase().as_str() {
+            "FAIL" => OnConflict::Fail,
+            "BRANCH" => OnConflict::UseBranch,
+            "PARENT" => OnConflict::UseParent,
+            _ => return Err(Failure::new("ONCONFLICT must be FAIL, BRANCH or PARENT")),
+        },
+        Some(option) => return Err(arguments.unknown_option(option)),
+    };
+    arguments.end()?;
+    Ok(on_conflict)
+}
+
+fn merged(done: &'static str, merged: Merged) -> Answer {
+    let conflicts = match merged {
+        Merged::Done(count) => {
+            return Ok(Reply::List(vec![
+                Reply::Status(done),
+                Reply::Number(count as u64),
+            ]))
+        }
+        Merged::Conflicts(conflicts) => conflicts,
+    };
+    let total = conflicts.len() as u64;
+    // Only the first ones, because there can be as many as the branch has changes.
+    let page = first_page(conflicts.into_iter().map(Ok), PageLimit::MAX)?;
+    let conflicts = page.items.into_iter().map(|conflict| {
+        Reply::List(vec![
+            conflict.key.into(),
+            conflict.base.into(),
+            conflict.branch.into(),
+            conflict.parent.into(),
+        ])
+    });
+    Ok(Reply::List(vec![
+        Reply::Status("CONFLICTS"),
+        Reply::Number(total),
+        Reply::List(conflicts.collect()),
+    ]))
+}
+
+fn new_token(arguments: &mut Arguments) -> Result<NewToken, Failure> {
+    let branch = arguments.text()?;
+    let access = match arguments.text()?.to_ascii_uppercase().as_str() {
+        "READ" => Access::Read,
+        "WRITE" => Access::Write,
+        _ => return Err(Failure::new("The access must be READ or WRITE")),
+    };
+    let expires_in = match arguments.option()?.as_deref() {
+        None => None,
+        Some("EXPIRESIN") => Some(arguments.number()?),
+        Some(option) => return Err(arguments.unknown_option(option)),
+    };
+    arguments.end()?;
+    Ok(NewToken {
+        branch,
+        access,
+        expires_in,
+    })
+}
+
+fn token_entries(info: TokenInfo) -> Vec<(&'static str, Reply)> {
+    let access = match info.access {
+        Access::Read => "read",
+        Access::Write => "write",
+    };
+    vec![
+        ("id", info.id.into()),
+        ("branch", info.scope.to_string().into()),
+        ("access", access.to_string().into()),
+        ("created_at", Reply::Number(info.created_at)),
+        (
+            "expires_at",
+            info.expires_at.map_or(Reply::Null, Reply::Number),
+        ),
+    ]
+}

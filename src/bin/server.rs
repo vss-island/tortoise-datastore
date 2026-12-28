@@ -9,18 +9,21 @@ use actix_web::middleware::from_fn;
 use actix_web::{get, web::Data, App, HttpResponse, HttpServer, Responder};
 use anyhow::{bail, Context, Result};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod};
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
 use tortoise_datastore::{
     check_store, configure, limit_requests, record_requests, require_token, AccessControl,
-    BackupFolder, HttpMetrics, Limits, LsmEngine, Options,
+    BackupFolder, HttpMetrics, Limits, LsmEngine, Options, RespMetrics, RespServer, RespStore,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:8088";
+const DEFAULT_RESP_ADDR: &str = "127.0.0.1:8089";
 const DEFAULT_DATA_DIR: &str = "data";
 const DEFAULT_LOG_FILTER: &str = "warn,server=info";
 const DEFAULT_MAX_REQUESTS: usize = 1024;
-/// More clients wait until others disconnect. Fewer fit if the system allows few open files.
+/// For each protocol. More clients wait until others disconnect. Fewer fit if the system allows few open files.
 const MAX_CONNECTIONS: usize = 10_000;
 /// How long requests that have started may take when the server is stopped. Docker kills a
 /// container 10 seconds after asking it to stop.
@@ -35,6 +38,7 @@ struct TlsConfig {
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
     addr: String,
+    resp_addr: String,
     data_dir: PathBuf,
     backup_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
@@ -70,6 +74,7 @@ impl Config {
         };
         Ok(Config {
             addr: var("TORTOISE_ADDR").unwrap_or_else(|| DEFAULT_ADDR.to_string()),
+            resp_addr: var("TORTOISE_RESP_ADDR").unwrap_or_else(|| DEFAULT_RESP_ADDR.to_string()),
             data_dir: var("TORTOISE_DATA_DIR")
                 .unwrap_or_else(|| DEFAULT_DATA_DIR.to_string())
                 .into(),
@@ -152,16 +157,20 @@ fn has_old_data(dir: &Path) -> bool {
 }
 
 /// Raises the limit on open files as far as the system allows. Connections count towards it, like
-/// data files, so they get half of it.
+/// data files, so those of each protocol get a quarter of it.
 fn max_connections() -> usize {
     let open_files = rlimit::increase_nofile_limit(rlimit::INFINITY).unwrap_or(1024);
-    MAX_CONNECTIONS.min(open_files as usize / 2)
+    MAX_CONNECTIONS.min(open_files as usize / 4)
 }
 
 /// Lets requests in progress finish when the server is asked to stop. A second request to
 /// stop ends it at once.
 #[cfg(unix)]
-async fn stop_on_signal(server: ServerHandle) -> Result<()> {
+async fn stop_on_signal(
+    server: ServerHandle,
+    resp: AbortHandle,
+    stop: watch::Sender<bool>,
+) -> Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
@@ -175,17 +184,24 @@ async fn stop_on_signal(server: ServerHandle) -> Result<()> {
             info!("Stopping, once the requests in progress are done");
         } else {
             warn!("Stopping at once");
+            resp.abort();
         }
         // Not awaited, because that would block the next signal.
         drop(server.stop(graceful));
+        stop.send_replace(true);
         graceful = false;
     }
 }
 
 #[cfg(not(unix))]
-async fn stop_on_signal(server: ServerHandle) -> Result<()> {
+async fn stop_on_signal(
+    server: ServerHandle,
+    _resp: AbortHandle,
+    stop: watch::Sender<bool>,
+) -> Result<()> {
     tokio::signal::ctrl_c().await?;
     info!("Stopping, once the requests in progress are done");
+    stop.send_replace(true);
     server.stop(true).await;
     Ok(())
 }
@@ -195,7 +211,7 @@ async fn hello() -> impl Responder {
     HttpResponse::Ok().body("Hello world!")
 }
 
-#[actix_web::main]
+#[tokio::main]
 async fn main() -> Result<()> {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
@@ -212,6 +228,8 @@ async fn main() -> Result<()> {
     // TLS paths are relative to where the server was started, so load them
     // before changing directory below.
     let tls = config.tls.as_ref().map(tls_acceptor).transpose()?;
+    let resp_tls = config.tls.as_ref().map(tls_acceptor).transpose()?;
+    let resp_tls = resp_tls.map(SslAcceptorBuilder::build);
 
     if config.data_dir == Path::new(DEFAULT_DATA_DIR) && has_old_data(Path::new(".")) {
         warn!(
@@ -252,6 +270,14 @@ async fn main() -> Result<()> {
     let limits = Data::new(Limits::new(config.max_requests));
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let running_backups = backups.clone();
+    let resp_metrics = Data::new(RespMetrics::default());
+    let store = RespStore {
+        engine: engine.clone(),
+        access: access.clone(),
+        limits: limits.clone().into_inner(),
+        metrics: resp_metrics.clone().into_inner(),
+        backups: backups.as_ref().map(|backups| backups.get_ref().clone()),
+    };
     let server = HttpServer::new(move || {
         let mut app = App::new();
         if let Some(backups) = &backups {
@@ -261,6 +287,7 @@ async fn main() -> Result<()> {
             .app_data(access_data.clone())
             .app_data(metrics.clone())
             .app_data(limits.clone())
+            .app_data(resp_metrics.clone())
             // The last one runs first. So refused requests are counted too, and those without
             // a token take no place from others.
             .wrap(from_fn(limit_requests))
@@ -279,14 +306,32 @@ async fn main() -> Result<()> {
     };
     let server = server.with_context(|| format!("could not listen on {}", config.addr))?;
     // The server only answers requests once it runs, below.
-    check_exposure(&server.addrs(), &config, &access)?;
+    let resp = RespServer::bind(&config.resp_addr, resp_tls, max_connections)
+        .await
+        .with_context(|| format!("could not listen on {}", config.resp_addr))?;
+    let addrs = [server.addrs(), resp.addrs()?].concat();
+    check_exposure(&addrs, &config, &access)?;
     for addr in server.addrs() {
+        info!("Listening on {}://{}", scheme, addr);
+    }
+    for addr in resp.addrs()? {
+        let scheme = if config.tls.is_some() {
+            "rediss"
+        } else {
+            "redis"
+        };
         info!("Listening on {}://{}", scheme, addr);
     }
     info!("Storing data in {}", data_dir.display());
     let server = server.run();
-    let signals = actix_web::rt::spawn(stop_on_signal(server.handle()));
+    let (stop, stopped) = watch::channel(false);
+    let resp = tokio::spawn(resp.run(store, stopped, SHUTDOWN_TIMEOUT));
+    let signals = tokio::spawn(stop_on_signal(server.handle(), resp.abort_handle(), stop));
     server.await?;
+    match resp.await {
+        Err(e) if !e.is_cancelled() => return Err(e.into()),
+        _ => {}
+    }
     if let Some(backups) = running_backups {
         backups.stop().await;
     }
@@ -311,6 +356,7 @@ mod tests {
     fn defaults_to_local_http() {
         let expected = Config {
             addr: "127.0.0.1:8088".to_string(),
+            resp_addr: "127.0.0.1:8089".to_string(),
             data_dir: "data".into(),
             backup_dir: None,
             tls: None,
@@ -327,6 +373,7 @@ mod tests {
     fn reads_every_setting() {
         let config = load(&[
             ("TORTOISE_ADDR", "0.0.0.0:9000"),
+            ("TORTOISE_RESP_ADDR", "0.0.0.0:9001"),
             ("TORTOISE_DATA_DIR", "/var/lib/tortoise"),
             ("TORTOISE_BACKUP_DIR", "/backups"),
             ("TORTOISE_TLS_CERT", "cert.pem"),
@@ -341,6 +388,7 @@ mod tests {
             config,
             Config {
                 addr: "0.0.0.0:9000".to_string(),
+                resp_addr: "0.0.0.0:9001".to_string(),
                 data_dir: "/var/lib/tortoise".into(),
                 backup_dir: Some("/backups".into()),
                 tls: Some(TlsConfig {

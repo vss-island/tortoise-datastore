@@ -57,10 +57,10 @@ impl HttpMetrics {
 }
 
 /// Also counts down if the client goes away and the request is dropped.
-struct InProgress(IntGauge);
+pub(crate) struct InProgress(IntGauge);
 
 impl InProgress {
-    fn new(gauge: &IntGauge) -> InProgress {
+    pub(crate) fn new(gauge: &IntGauge) -> InProgress {
         gauge.inc();
         InProgress(gauge.clone())
     }

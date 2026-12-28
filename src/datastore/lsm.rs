@@ -15,6 +15,7 @@ use tracing::{error, info, warn};
 use super::backup::{self, Checked};
 use super::branches::{BranchData, BranchInfo, Branches, Change, State};
 use super::folder::Folder;
+use super::ids::{BranchId, FileId};
 use super::merge::MergePlan;
 use super::metrics::EngineMetrics;
 use super::name::BranchName;
@@ -25,7 +26,7 @@ use super::tables::{
     write_guard, write_table, DataFile,
 };
 use super::update::{KeyVersion, Update, Updated};
-use super::wal::{add_line, sync_parent_dir, Entry, Rewrite, Wal, MAIN};
+use super::wal::{add_line, sync_parent_dir, Entry, Wal, WrittenLog};
 use crate::datastore::Record;
 use crate::error::DatastoreError;
 use crate::Result;
@@ -86,6 +87,39 @@ pub struct LsmEngine {
 pub struct Branch {
     engine: LsmEngine,
     name: BranchName,
+}
+
+/// A branch as it was at one moment, to read several keys that belong together.
+pub struct Snapshot {
+    data: Arc<BranchData>,
+}
+
+impl Snapshot {
+    /// The live record for `key`, or `None` if the branch didn't have one. This can read files,
+    /// so async code should call it on a thread for blocking work.
+    pub fn get(&self, key: &str) -> Result<Option<Record>> {
+        let record = self.data.state.get(key)?;
+        Ok(record.filter(|record| !record.is_deleted()))
+    }
+
+    /// Live records between the bounds, in key order, and where to go on. This reads files too.
+    pub fn scan_page(
+        &self,
+        start: Bound<String>,
+        end: Bound<String>,
+        limit: PageLimit,
+    ) -> Result<Page<Record>> {
+        if let (Bound::Included(start), Bound::Excluded(end)) = (&start, &end) {
+            // Looking for such a range would panic.
+            if end <= start {
+                return Ok(Page {
+                    items: Vec::new(),
+                    next: None,
+                });
+            }
+        }
+        first_page(live_records(&self.data.state, start, end), limit)
+    }
 }
 
 /// What a merge does with a key that both branches changed, to different values.
@@ -151,19 +185,19 @@ enum Command {
     },
     Merge(MergeRequest),
     /// What merging this branch changes has been worked out, or could not be.
-    Planned(u64, Result<MergePlan>),
+    Planned(BranchId, Result<MergePlan>),
     Drop {
         name: BranchName,
         answer: Answer<()>,
     },
     /// A merge of data files has ended.
     Compacted {
-        branch: u64,
-        inputs: Vec<u64>,
+        branch: BranchId,
+        inputs: Vec<FileId>,
         output: Result<Option<DataFile>>,
     },
     /// This data file has been written, or could not be.
-    Flushed(u64),
+    Flushed(FileId),
     /// The new log is ready to replace the old one, or could not be written.
     Rewritten,
     Stop,
@@ -208,7 +242,9 @@ impl LsmEngine {
             let mut branches = Branches::load(&folder, contents.entries, contents.damaged)?;
             branches.open_files()?;
             let highest = clear_unused_files(&dir, |id| branches.uses_file(id), contents.damaged)?;
-            branches.next_file = branches.next_file.max(highest + 1);
+            if let Some(highest) = highest {
+                branches.next_file = branches.next_file.max(highest.next());
+            }
             branches
         };
         if contents.must_replace {
@@ -391,9 +427,13 @@ impl Branch {
 
     /// The live record for `key`, or `None` if the branch doesn't have one.
     pub async fn get(&self, key: String) -> Result<Option<Record>> {
-        let data = self.data()?;
-        let record = tokio::task::spawn_blocking(move || data.state.get(&key)).await??;
-        Ok(record.filter(|record| !record.is_deleted()))
+        let snapshot = self.snapshot()?;
+        tokio::task::spawn_blocking(move || snapshot.get(&key)).await?
+    }
+
+    /// The branch as it is now. Later writes don't show up in it.
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        Ok(Snapshot { data: self.data()? })
     }
 
     /// Up to `limit` live records between the bounds, in key order.
@@ -417,20 +457,8 @@ impl Branch {
         end: Bound<String>,
         limit: PageLimit,
     ) -> Result<Page<Record>> {
-        let data = self.data()?;
-        if let (Bound::Included(start), Bound::Excluded(end)) = (&start, &end) {
-            // Looking for such a range would panic.
-            if end <= start {
-                return Ok(Page {
-                    items: Vec::new(),
-                    next: None,
-                });
-            }
-        }
-        tokio::task::spawn_blocking(move || {
-            first_page(live_records(&data.state, start, end), limit)
-        })
-        .await?
+        let snapshot = self.snapshot()?;
+        tokio::task::spawn_blocking(move || snapshot.scan_page(start, end, limit)).await?
     }
 
     /// See `LsmEngine::put`.
@@ -566,15 +594,15 @@ struct Batch {
     lines: Vec<u8>,
     confirms: Vec<Confirm>,
     /// Branches that got new records.
-    written: Vec<u64>,
+    written: Vec<BranchId>,
     /// Branches of merges that are being planned.
-    watched: BTreeSet<u64>,
+    watched: BTreeSet<BranchId>,
     /// Keys written in those.
-    touched: Vec<(u64, String)>,
+    touched: Vec<(BranchId, String)>,
     /// Branches that started again from their parent.
-    refreshed: Vec<u64>,
+    refreshed: Vec<BranchId>,
     /// Parents of branches that let go of files. Only these branches may have kept them apart.
-    released: Vec<u64>,
+    released: Vec<BranchId>,
 }
 
 impl Batch {
@@ -644,7 +672,7 @@ struct Writer {
     /// How long the log was when it was last rewritten.
     saved_len: u64,
     /// Branches with enough recent records for a data file.
-    due: BTreeSet<u64>,
+    due: BTreeSet<BranchId>,
     flushing: Option<Flushing>,
     rewriting: Option<Rewriting>,
     /// How many more writes to wait for until a failed flush is tried again.
@@ -654,10 +682,10 @@ struct Writer {
     planning: Vec<Planning>,
     waiting: VecDeque<Queued>,
     /// Branches whose list of files may have become too long.
-    check_for_merges: BTreeSet<u64>,
+    check_for_merges: BTreeSet<BranchId>,
     /// Runs of files that were not worth merging. The answer stays the same, and samples of
     /// large files take long.
-    not_worth_merging: HashSet<Vec<u64>>,
+    not_worth_merging: HashSet<Vec<FileId>>,
     commands: mpsc::UnboundedSender<Command>,
     stop: Arc<AtomicBool>,
     #[cfg(test)]
@@ -666,8 +694,8 @@ struct Writer {
 
 /// A data file that is being written, on a thread of its own because it can take long.
 struct Flushing {
-    branch: u64,
-    file: u64,
+    branch: BranchId,
+    file: FileId,
     /// The branch when this started. The file gets its recent records.
     state: State,
     /// The branch has started again from its parent since, so the file isn't part of it.
@@ -676,15 +704,15 @@ struct Flushing {
 }
 
 struct Queued {
-    branch: u64,
-    parent: u64,
+    branch: BranchId,
+    parent: BranchId,
     request: MergeRequest,
 }
 
 impl Queued {
     /// Whether one of the two has to wait for the other, because that changes what it starts
     /// from in other ways than by writing to single keys.
-    fn clashes(&self, branch: u64, parent: u64, refresh: bool) -> bool {
+    fn clashes(&self, branch: BranchId, parent: BranchId, refresh: bool) -> bool {
         self.branch == branch
             || (self.request.refresh && self.branch == parent)
             || (refresh && self.parent == branch)
@@ -696,7 +724,7 @@ impl Queued {
 struct Planning {
     merge: Queued,
     /// Keys written in either branch since this started.
-    touched: Vec<(u64, String)>,
+    touched: Vec<(BranchId, String)>,
     thread: JoinHandle<()>,
 }
 
@@ -704,7 +732,7 @@ struct Planning {
 struct Rewriting {
     started: Instant,
     /// Returns how long the saved state is, too.
-    thread: JoinHandle<Result<(Rewrite, u64)>>,
+    thread: JoinHandle<Result<(WrittenLog, u64)>>,
 }
 
 impl Writer {
@@ -865,7 +893,7 @@ impl Writer {
             }
             Command::Drop { name, answer } => {
                 let outcome = match batch.branches.find(&name).cloned() {
-                    Ok(branch) if branch.id == MAIN => Err(DatastoreError::MainBranch),
+                    Ok(branch) if branch.id == BranchId::MAIN => Err(DatastoreError::MainBranch),
                     Ok(branch) => {
                         batch.note_released(&branch, &[&branch.state, &branch.base]);
                         Ok(((), Some(Entry::Drop { branch: branch.id })))
@@ -1008,7 +1036,7 @@ impl Writer {
         }
     }
 
-    fn note_due(&mut self, written: Vec<u64>) {
+    fn note_due(&mut self, written: Vec<BranchId>) {
         self.flush_pause = self.flush_pause.saturating_sub(written.len());
         for id in written {
             if self.is_due(id, 1) {
@@ -1018,7 +1046,7 @@ impl Writer {
     }
 
     /// Whether the branch has `times` as many recent records as it takes for a data file.
-    fn is_due(&self, id: u64, times: u64) -> bool {
+    fn is_due(&self, id: BranchId, times: u64) -> bool {
         let max_records = self.options.max_recent_records * times as usize;
         let max_bytes = self.options.max_recent_bytes * times;
         self.branches
@@ -1127,7 +1155,7 @@ impl Writer {
 
     /// Nothing is lost, the records are still in the log. Waits for more writes before trying
     /// again, rather than failing on each one.
-    fn flush_failed(&mut self, branch: u64, e: DatastoreError) {
+    fn flush_failed(&mut self, branch: BranchId, e: DatastoreError) {
         self.metrics.data_file_failures.inc();
         error!("Could not write a data file, will retry: {}", e);
         self.flush_pause = self.options.max_recent_records;
@@ -1135,9 +1163,9 @@ impl Writer {
     }
 
     /// Numbers are never used again, not even after a failure.
-    fn new_file_id(&mut self) -> u64 {
+    fn new_file_id(&mut self) -> FileId {
         let id = self.branches.next_file;
-        self.branches.next_file += 1;
+        self.branches.next_file = id.next();
         id
     }
 
@@ -1150,7 +1178,7 @@ impl Writer {
             let Some((inputs, newer)) = self.branches.pick_merge(branch) else {
                 continue;
             };
-            let numbers: Vec<u64> = inputs.iter().map(|file| file.id).collect();
+            let numbers: Vec<FileId> = inputs.iter().map(|file| file.id).collect();
             if self.not_worth_merging.contains(&numbers) {
                 continue;
             }
@@ -1193,13 +1221,13 @@ impl Writer {
         }
         let started = Instant::now();
         let (branches, commands) = (self.branches.clone(), self.commands.clone());
-        let thread = self.wal.start_rewrite().and_then(|mut rewrite| {
+        let thread = self.wal.start_rewrite().and_then(|rewrite| {
             let thread = thread::Builder::new()
                 .name("log-rewrite".to_string())
                 .spawn(move || {
                     let written = branches.save(rewrite.max_batches()).and_then(|batches| {
-                        rewrite.run(&batches)?;
-                        Ok((rewrite, batches.iter().map(Vec::len).sum::<usize>() as u64))
+                        let log = rewrite.run(&batches)?;
+                        Ok((log, batches.iter().map(Vec::len).sum::<usize>() as u64))
                     });
                     let _ = commands.send(Command::Rewritten);
                     written
@@ -1216,8 +1244,8 @@ impl Writer {
         let Some(Rewriting { started, thread }) = self.rewriting.take() else {
             return;
         };
-        let replaced = joined(thread.join()).and_then(|(rewrite, state_len)| {
-            self.wal.finish_rewrite(rewrite)?;
+        let replaced = joined(thread.join()).and_then(|(log, state_len)| {
+            self.wal.finish_rewrite(log)?;
             Ok(state_len)
         });
         match replaced {
@@ -1297,7 +1325,7 @@ fn create(batch: &Batch, name: BranchName, parent: &BranchName) -> Outcome<()> {
     Ok(((), Some(Entry::Create { id, name, parent })))
 }
 
-fn merge(batch: &mut Batch, id: u64, request: &MergeRequest) -> Outcome<Merged> {
+fn merge(batch: &mut Batch, id: BranchId, request: &MergeRequest) -> Outcome<Merged> {
     let (branch, parent) = to_merge(&batch.branches, id, &request.name)?;
     let plan = MergePlan::new(
         &branch.state,
@@ -1312,13 +1340,13 @@ fn merge(batch: &mut Batch, id: u64, request: &MergeRequest) -> Outcome<Merged> 
 /// The branch with this number and its parent. The name is for errors.
 fn to_merge(
     branches: &Branches,
-    id: u64,
+    id: BranchId,
     name: &BranchName,
 ) -> Result<(Arc<BranchData>, Arc<BranchData>)> {
     let branch = branches
         .by_id(id)
         .ok_or_else(|| DatastoreError::NoBranch(name.to_string()))?;
-    if branch.id == MAIN {
+    if branch.id == BranchId::MAIN {
         return Err(DatastoreError::MainBranch);
     }
     let parent = branches
@@ -1332,8 +1360,8 @@ fn finish_plan(
     batch: &mut Batch,
     mut plan: MergePlan,
     request: &MergeRequest,
-    id: u64,
-    mut touched: Vec<(u64, String)>,
+    id: BranchId,
+    mut touched: Vec<(BranchId, String)>,
 ) -> Outcome<Merged> {
     let (branch, parent) = to_merge(&batch.branches, id, &request.name)?;
     touched.extend(batch.touched.iter().cloned());
@@ -1438,7 +1466,7 @@ mod tests {
         let (mut wal, _) = Wal::open(&dir.join("wal.log"), false).unwrap();
         let mut lines = Vec::new();
         let entry = Entry::Write {
-            branch: MAIN,
+            branch: BranchId::MAIN,
             records: vec![record.clone()],
         };
         add_line(&mut lines, &entry).unwrap();
@@ -1529,7 +1557,12 @@ mod tests {
             value: Some(i.to_string()),
             timestamp: 1,
         };
-        write_table(&Folder::new(&sst, 1), 2, &[record(300), record(301)]).unwrap();
+        write_table(
+            &Folder::new(&sst, 1),
+            FileId::new(2),
+            &[record(300), record(301)],
+        )
+        .unwrap();
         fs::write(sst.join("3.sst.tmp"), "half a file").unwrap();
         fs::write(dir.path().join("wal.log"), bare_lines(250..500)).unwrap();
 
@@ -2786,7 +2819,7 @@ mod tests {
         // Now there is a longer run of files, so that is a new question.
         old[0].drop_branch().await.unwrap();
         engine.settle().await;
-        assert_eq!(next_file().await, before + 1);
+        assert_eq!(next_file().await, before.next());
     }
 
     #[tokio::test]
