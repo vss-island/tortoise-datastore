@@ -48,7 +48,7 @@ Keys and values are UTF-8 text, and anything else gets a 400. Percent-encode spe
 {"items": [{"key": "user:1", "value": "Ada"}], "next": "user:2"}
 ```
 
-`next` is null on the last page. Otherwise, send it as `start` to get the next page.
+`next` is null on the last page. Otherwise, send it as `start` to get the next page. A page also ends once its keys and values reach 4 MiB, so it can hold fewer items than `limit` even if more follow.
 
 ## Branches
 
@@ -67,7 +67,7 @@ curl -X DELETE http://127.0.0.1:8088/branches/try-1
 | `PUT /branches/{name}` | Makes a branch of `main`, or of another branch with `?from=`. Returns 201, or 409 if the name is taken. |
 | `GET /branches` | Lists the branches and what each was made from. |
 | `/branches/{name}/kv` | The key-value API above, for this branch. `/kv` is the branch `main`. |
-| `GET /branches/{name}/changes` | Lists the keys that the branch changed, with the values before and after. Accepts `start` and `limit`. |
+| `GET /branches/{name}/changes` | Lists the keys that the branch changed, with the values before and after. Accepts `start` and `limit`, and has pages like `GET /kv`. |
 | `POST /branches/{name}/merge` | Makes the branch's changes in the branch it was made from, all at once. |
 | `DELETE /branches/{name}` | Deletes the branch and its unmerged changes. |
 

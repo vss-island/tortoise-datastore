@@ -77,12 +77,11 @@ impl State {
 
     /// The keys from `start` on whose value differs from the one in `base`, in key order.
     /// Reads only what the two states don't share.
-    pub fn changes_since(
-        &self,
-        base: &State,
+    pub fn changes_since<'a>(
+        &'a self,
+        base: &'a State,
         start: Bound<String>,
-        limit: usize,
-    ) -> Result<Vec<Change>> {
+    ) -> Result<impl Iterator<Item = Result<Change>> + 'a> {
         let mut candidates: BTreeSet<String> = BTreeSet::new();
         for (one, other) in [(self, base), (base, self)] {
             let unshared: Vec<Arc<DataFile>> = one
@@ -108,17 +107,13 @@ impl State {
                 candidates.insert(key.to_string());
             }
         }
-        let mut changes = Vec::new();
-        for key in candidates {
-            if changes.len() == limit {
-                break;
-            }
+        let change = |key: String| {
             let (before, after) = (base.value(&key)?, self.value(&key)?);
-            if before != after {
-                changes.push(Change { key, before, after });
-            }
-        }
-        Ok(changes)
+            Ok((before != after).then_some(Change { key, before, after }))
+        };
+        Ok(candidates
+            .into_iter()
+            .filter_map(move |key| change(key).transpose()))
     }
 
     fn add(&mut self, records: Vec<Record>) {
