@@ -13,7 +13,7 @@ use super::{run_in_order, Shared};
 use crate::auth::{Access, AccessError, Caller, NewToken, TokenInfo};
 use crate::error::DatastoreError;
 use crate::limits::MAX_KEYS;
-use crate::{first_page, BranchName, Checked, Merged, OnConflict, PageLimit};
+use crate::{first_page, BranchName, Checked, Key, Merged, OnConflict, PageLimit};
 
 type Answer = Result<Reply, Failure>;
 
@@ -611,12 +611,16 @@ impl<'a> Session<'a> {
                 "Up to {MAX_KEYS} keys can be watched"
             )));
         }
-        self.reserve(keys.iter().map(|key| key.len() + BYTES_PER_KEY).sum())?;
+        self.reserve(
+            keys.iter()
+                .map(|key| key.as_str().len() + BYTES_PER_KEY)
+                .sum(),
+        )?;
         let branch = self.caller()?.branch(&self.branch, Access::Read)?;
         let snapshot = branch.snapshot()?;
         let watched = tokio::task::spawn_blocking(move || {
-            let version = |key: String| {
-                let record = snapshot.get(&key)?;
+            let version = |key: Key| {
+                let record = snapshot.get(key.as_str())?;
                 Ok((key, record.and_then(|record| record.version())))
             };
             keys.into_iter()

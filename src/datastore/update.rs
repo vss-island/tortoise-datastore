@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
-use super::{Record, Value};
+use super::{Key, Record, Value};
 use crate::error::DatastoreError;
 use crate::Result;
 
@@ -73,25 +73,46 @@ impl Expected {
     }
 }
 
+/// A change to one key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edit {
+    Set(Key, Value),
+    /// Works for any key, so that a store can get rid of those that couldn't be set today.
+    Delete(String),
+}
+
+impl Edit {
+    pub fn key(&self) -> &str {
+        match self {
+            Edit::Set(key, _) => key.as_str(),
+            Edit::Delete(key) => key,
+        }
+    }
+
+    /// The key and its new value, or `None` if it is deleted.
+    pub(super) fn into_parts(self) -> (String, Option<Value>) {
+        match self {
+            Edit::Set(key, value) => (key.into(), Some(value)),
+            Edit::Delete(key) => (key, None),
+        }
+    }
+}
+
 /// Changes that are made together, and only if all conditions hold. Conditions can be about
 /// keys that the update doesn't change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Update {
     conditions: Vec<(String, Expected)>,
     /// No key is repeated.
-    changes: Vec<(String, Option<Value>)>,
+    changes: Vec<Edit>,
 }
 
 impl Update {
-    /// The changes set each key to its value, or delete it if there is none. Fails if a key is
-    /// changed more than once.
-    pub fn new(
-        conditions: Vec<(String, Expected)>,
-        changes: Vec<(String, Option<Value>)>,
-    ) -> Result<Update> {
+    /// Fails if a key is changed more than once.
+    pub fn new(conditions: Vec<(String, Expected)>, changes: Vec<Edit>) -> Result<Update> {
         let mut seen = HashSet::new();
-        if let Some((key, _)) = changes.iter().find(|(key, _)| !seen.insert(key)) {
-            return Err(DatastoreError::RepeatedKey(key.clone()));
+        if let Some(key) = changes.iter().map(Edit::key).find(|key| !seen.insert(*key)) {
+            return Err(DatastoreError::RepeatedKey(key.to_string()));
         }
         Ok(Update {
             conditions,
@@ -100,19 +121,18 @@ impl Update {
     }
 
     /// Sets or deletes one key, if it holds what is expected.
-    pub fn single(key: String, value: Option<Value>, expected: Option<Expected>) -> Update {
+    pub fn single(change: Edit, expected: Option<Expected>) -> Update {
         Update {
             conditions: expected
-                .map(|expected| (key.clone(), expected))
+                .map(|expected| (change.key().to_string(), expected))
                 .into_iter()
                 .collect(),
-            changes: vec![(key, value)],
+            changes: vec![change],
         }
     }
 
     /// The conditions and the changes.
-    #[allow(clippy::type_complexity)]
-    pub(super) fn into_parts(self) -> (Vec<(String, Expected)>, Vec<(String, Option<Value>)>) {
+    pub(super) fn into_parts(self) -> (Vec<(String, Expected)>, Vec<Edit>) {
         (self.conditions, self.changes)
     }
 }

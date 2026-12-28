@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tortoise_datastore::{Expected, LsmEngine, Merged, OnConflict, Options, Update, Updated};
+use tortoise_datastore::{Edit, Expected, LsmEngine, Merged, OnConflict, Options, Update, Updated};
 
 const DIR_VARIABLE: &str = "TORTOISE_CRASH_TEST_DIR";
 const ROUND_VARIABLE: &str = "TORTOISE_CRASH_TEST_ROUND";
@@ -30,7 +30,10 @@ async fn crash_test_writer() {
             tokio::spawn(async move {
                 for i in 0..u64::MAX {
                     let key = format!("{}-{}-{}", round, writer, i);
-                    engine.put(key.clone(), key.clone().into()).await.unwrap();
+                    engine
+                        .put(key.clone().try_into().unwrap(), key.clone().into())
+                        .await
+                        .unwrap();
                     // One write call, so a kill cannot leave a mangled line behind.
                     let line = format!("confirmed {}\n", key);
                     std::io::stderr().write_all(line.as_bytes()).unwrap();
@@ -144,7 +147,10 @@ async fn crash_test_brancher() {
                     let branch = main.create_branch(name.parse().unwrap()).await.unwrap();
                     for k in 0..KEYS_PER_BRANCH {
                         let key = format!("{}/{}", name, k);
-                        branch.put(key, name.clone().into()).await.unwrap();
+                        branch
+                            .put(key.try_into().unwrap(), name.clone().into())
+                            .await
+                            .unwrap();
                     }
                     confirm(format!("written {}", name));
                     // One in ten stays, unmerged.
@@ -249,7 +255,7 @@ async fn crash_test_updater() {
                     let conditions = vec![(keys[0].clone(), expected)];
                     let changes = keys
                         .iter()
-                        .map(|key| (key.clone(), Some(i.to_string().into())))
+                        .map(|key| Edit::Set(key.parse().unwrap(), i.to_string().into()))
                         .collect();
                     let update = Update::new(conditions, changes).unwrap();
                     let updated = main.update(update).await.unwrap();

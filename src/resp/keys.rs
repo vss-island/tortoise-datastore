@@ -8,7 +8,9 @@ use super::arguments::Arguments;
 use super::reply::{Failure, Reply};
 use crate::datastore::key_range;
 use crate::limits::MAX_KEYS;
-use crate::{Branch, Expected, PageLimit, Result, Snapshot, Update, Updated, Value, Version};
+use crate::{
+    Branch, Edit, Expected, Key, PageLimit, Result, Snapshot, Update, Updated, Value, Version,
+};
 
 /// How often a transaction starts again because others changed the keys that it uses.
 const MAX_ATTEMPTS: usize = 100;
@@ -30,11 +32,11 @@ pub const BYTES_PER_KEY: usize = 100;
 /// The commands that work the same way inside and outside of a transaction.
 #[derive(Debug)]
 pub enum KeyCommand {
-    Get(String),
-    GetMany(Vec<String>),
-    CountExisting(Vec<String>),
+    Get(Key),
+    GetMany(Vec<Key>),
+    CountExisting(Vec<Key>),
     /// A value and its version.
-    GetVersion(String),
+    GetVersion(Key),
     Scan {
         start: Bound<String>,
         end: Bound<String>,
@@ -46,13 +48,13 @@ pub enum KeyCommand {
 #[derive(Debug)]
 pub enum SimpleWrite {
     Set {
-        key: String,
+        key: Key,
         value: Value,
         expected: Option<Expected>,
     },
     /// No key is repeated in these two.
-    SetMany(BTreeMap<String, Value>),
-    Delete(HashSet<String>),
+    SetMany(BTreeMap<Key, Value>),
+    Delete(HashSet<Key>),
 }
 
 impl KeyCommand {
@@ -131,9 +133,9 @@ impl KeyCommand {
     /// Roughly what it takes up in memory.
     pub fn bytes(&self) -> usize {
         let text = match self {
-            KeyCommand::Get(key) | KeyCommand::GetVersion(key) => key.len(),
+            KeyCommand::Get(key) | KeyCommand::GetVersion(key) => key.as_str().len(),
             KeyCommand::GetMany(keys) | KeyCommand::CountExisting(keys) => {
-                keys.iter().map(String::len).sum()
+                keys.iter().map(|key| key.as_str().len()).sum()
             }
             KeyCommand::Scan { start, end, .. } => [start, end]
                 .into_iter()
@@ -142,12 +144,16 @@ impl KeyCommand {
                     Bound::Unbounded => 0,
                 })
                 .sum(),
-            KeyCommand::Write(SimpleWrite::Set { key, value, .. }) => key.len() + value.len(),
+            KeyCommand::Write(SimpleWrite::Set { key, value, .. }) => {
+                key.as_str().len() + value.len()
+            }
             KeyCommand::Write(SimpleWrite::SetMany(values)) => values
                 .iter()
-                .map(|(key, value)| key.len() + value.len())
+                .map(|(key, value)| key.as_str().len() + value.len())
                 .sum(),
-            KeyCommand::Write(SimpleWrite::Delete(keys)) => keys.iter().map(String::len).sum(),
+            KeyCommand::Write(SimpleWrite::Delete(keys)) => {
+                keys.iter().map(|key| key.as_str().len()).sum()
+            }
         };
         text + self.key_count() * BYTES_PER_KEY
     }
@@ -191,13 +197,16 @@ impl TryFrom<SimpleWrite> for Write {
                 key,
                 value,
                 expected,
-            } => (Update::single(key, Some(value), expected), Answer::Done),
+            } => (
+                Update::single(Edit::Set(key, value), expected),
+                Answer::Done,
+            ),
             SimpleWrite::SetMany(values) => {
-                let changes = values.into_iter().map(|(key, value)| (key, Some(value)));
+                let changes = values.into_iter().map(|(key, value)| Edit::Set(key, value));
                 (Update::new(Vec::new(), changes.collect())?, Answer::Done)
             }
             SimpleWrite::Delete(keys) => {
-                let changes = keys.into_iter().map(|key| (key, None));
+                let changes = keys.into_iter().map(|key| Edit::Delete(key.into()));
                 (Update::new(Vec::new(), changes.collect())?, Answer::Count)
             }
         };
@@ -221,7 +230,10 @@ impl Write {
                     Some("IFVERSION") => Some(Expected::Version(version(arguments)?)),
                     Some(option) => return Err(arguments.unknown_option(option)),
                 };
-                (Update::single(key, Some(value), expected), Answer::Version)
+                (
+                    Update::single(Edit::Set(key, value), expected),
+                    Answer::Version,
+                )
             }
             "KV.DEL" => {
                 let key = arguments.key()?;
@@ -230,7 +242,10 @@ impl Write {
                     Some("IFVERSION") => Some(Expected::Version(version(arguments)?)),
                     Some(option) => return Err(arguments.unknown_option(option)),
                 };
-                (Update::single(key, None, expected), Answer::Count)
+                (
+                    Update::single(Edit::Delete(key.into()), expected),
+                    Answer::Count,
+                )
             }
             "KV.UPDATE" => {
                 let (mut conditions, mut changes) = (Vec::new(), Vec::new());
@@ -239,12 +254,12 @@ impl Write {
                     match option.as_str() {
                         "IFVERSION" => {
                             let expected = Expected::Version(version(arguments)?);
-                            conditions.push((key, expected));
+                            conditions.push((key.into(), expected));
                         }
-                        "IFMISSING" => conditions.push((key, Expected::Missing)),
-                        "IFEXISTS" => conditions.push((key, Expected::Exists)),
-                        "SET" => changes.push((key, Some(arguments.value()?))),
-                        "DEL" => changes.push((key, None)),
+                        "IFMISSING" => conditions.push((key.into(), Expected::Missing)),
+                        "IFEXISTS" => conditions.push((key.into(), Expected::Exists)),
+                        "SET" => changes.push(Edit::Set(key, arguments.value()?)),
+                        "DEL" => changes.push(Edit::Delete(key.into())),
                         _ => return Err(arguments.unknown_option(&option)),
                     }
                 }
@@ -296,7 +311,7 @@ fn version(arguments: &mut Arguments) -> std::result::Result<Version, Failure> {
 }
 
 /// The version that a key had when the client started to watch it.
-pub type Watched = (String, Option<Version>);
+pub type Watched = (Key, Option<Version>);
 
 /// Commands that take effect together, and only if no watched key has changed. Their answers are
 /// all from the moment at which their changes are made.
@@ -358,13 +373,15 @@ impl Transaction {
             .collect();
         let expected = |version: Option<_>| version.map_or(Expected::Missing, Expected::Version);
         let conditions = view.read.into_iter();
-        let conditions = conditions.map(|(key, version)| (key, expected(version)));
-        let update = match view.changes.is_empty() {
+        let conditions = conditions.map(|(key, version)| (key.into(), expected(version)));
+        let no_changes = view.changes.is_empty();
+        let changes = view.changes.into_iter().map(|(key, value)| match value {
+            Some(value) => Edit::Set(key, value),
+            None => Edit::Delete(key.into()),
+        });
+        let update = match no_changes {
             true => None,
-            false => Some(Update::new(
-                conditions.collect(),
-                view.changes.into_iter().collect(),
-            )?),
+            false => Some(Update::new(conditions.collect(), changes.collect())?),
         };
         Ok(Some(Plan {
             replies: replies?,
@@ -384,9 +401,9 @@ pub async fn read(command: KeyCommand, branch: &Branch) -> std::result::Result<R
 /// A snapshot with changes on top that have not been made yet.
 struct View<'a> {
     snapshot: &'a Snapshot,
-    changes: BTreeMap<String, Option<Value>>,
+    changes: BTreeMap<Key, Option<Value>>,
     /// The version of each key that the answers depend on.
-    read: BTreeMap<String, Option<Version>>,
+    read: BTreeMap<Key, Option<Version>>,
     answer_bytes: usize,
 }
 
@@ -400,23 +417,23 @@ impl View<'_> {
         }
     }
 
-    fn version(&mut self, key: &str) -> Result<Option<Version>> {
+    fn version(&mut self, key: &Key) -> Result<Option<Version>> {
         self.get(key)?;
         Ok(self.read.get(key).copied().flatten())
     }
 
-    fn get(&mut self, key: &str) -> Result<Option<Value>> {
+    fn get(&mut self, key: &Key) -> Result<Option<Value>> {
         if let Some(value) = self.changes.get(key) {
             return Ok(value.clone());
         }
-        let record = self.snapshot.get(key)?;
+        let record = self.snapshot.get(key.as_str())?;
         let version = record.as_ref().and_then(|record| record.version());
-        self.read.insert(key.to_string(), version);
+        self.read.insert(key.clone(), version);
         Ok(record.and_then(|record| record.value))
     }
 
     /// Like `get`, for a value that becomes part of the answer.
-    fn answer(&mut self, key: &str) -> std::result::Result<Reply, Failure> {
+    fn answer(&mut self, key: &Key) -> std::result::Result<Reply, Failure> {
         let value = self.get(key)?;
         self.count_bytes(value.as_ref().map_or(0, |value| value.len()))?;
         Ok(value.into())
@@ -442,7 +459,7 @@ impl View<'_> {
                 Reply::List(values?)
             }
             KeyCommand::GetVersion(key) => {
-                let Some(record) = self.snapshot.get(key)? else {
+                let Some(record) = self.snapshot.get(key.as_str())? else {
                     return Ok(Reply::Null);
                 };
                 let version = record.version();
