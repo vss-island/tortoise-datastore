@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
@@ -12,6 +12,7 @@ use tracing::{error, info, warn};
 
 use super::branches::{BranchData, BranchInfo, Branches, Change, State, MAIN_NAME};
 use super::folder::Folder;
+use super::metrics::EngineMetrics;
 use super::tables::{
     clear_unused_files, has_guard, merge_files, open_unbranched, remove_temporary_files,
     write_guard, write_table, DataFile,
@@ -55,6 +56,7 @@ impl Default for Options {
 pub struct LsmEngine {
     writer: Arc<WriterHandle>,
     branches: Arc<RwLock<Branches>>,
+    metrics: Arc<EngineMetrics>,
 }
 
 /// One branch of the store, found by its name each time it is used.
@@ -210,7 +212,10 @@ impl LsmEngine {
         let (commands, queue) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(RwLock::new(branches.clone()));
+        let metrics = Arc::new(EngineMetrics::default());
+        metrics.log_changed(&wal);
         let writer = Writer {
+            metrics: metrics.clone(),
             folder,
             wal,
             check_for_merges: branches.ids().collect(),
@@ -236,6 +241,7 @@ impl LsmEngine {
                 _lock: lock,
             }),
             branches: shared,
+            metrics,
         })
     }
 
@@ -255,6 +261,18 @@ impl LsmEngine {
     pub fn branches(&self) -> Vec<BranchInfo> {
         let branches = self.branches.read().unwrap().clone();
         branches.list()
+    }
+
+    /// Whether changes can be saved. If not, only opening the store again can help.
+    pub fn is_writable(&self) -> bool {
+        // The writer thread closes its queue when it ends, even if it panics.
+        !self.writer.commands.is_closed() && !self.metrics.log_failed()
+    }
+
+    /// Numbers about the store, for Prometheus.
+    pub fn metrics(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let branches = self.branches.read().unwrap().clone();
+        self.metrics.collect(&branches, self.is_writable())
     }
 
     /// The live record for `key`, or `None` if it was never written or has been deleted.
@@ -468,6 +486,7 @@ impl Batch {
 /// Makes all changes, on one thread, so they need no further ordering. Commands that arrive
 /// while a sync is running are picked up together and share the next one.
 struct Writer {
+    metrics: Arc<EngineMetrics>,
     folder: Folder,
     wal: Wal,
     branches: Branches,
@@ -519,6 +538,7 @@ impl Writer {
             self.start_merge();
         }
         self.shorten_log();
+        self.metrics.log_changed(&self.wal);
         #[cfg(test)]
         if self.merging.is_none() {
             for settled in self.settling.drain(..) {
@@ -591,11 +611,15 @@ impl Writer {
                         if let Err(e) = batch.add(entry) {
                             error!("Could not use a merged data file: {}", e);
                         }
+                        self.metrics.merges.inc();
                         self.check_for_merges.push(branch);
                     }
                     Ok(None) => {}
                     // The inputs are untouched, so reads still work. The next flush tries again.
-                    Err(e) => warn!("Could not merge data files: {}", e),
+                    Err(e) => {
+                        self.metrics.data_file_failures.inc();
+                        warn!("Could not merge data files: {}", e)
+                    }
                 }
             }
             Command::Stop => {}
@@ -607,7 +631,12 @@ impl Writer {
     /// Logs the batch, then shows it to reads and confirms it.
     fn commit(&mut self, mut batch: Batch) -> Result<()> {
         if !batch.lines.is_empty() {
-            if let Err(e) = self.wal.append(&batch.lines) {
+            let started = Instant::now();
+            let appended = self.wal.append(&batch.lines);
+            // Before the answers, so that a client that sees a failure can see it here too.
+            self.metrics.log_changed(&self.wal);
+            if let Err(e) = appended {
+                self.metrics.log_write_failures.inc();
                 error!("Could not log {} changes: {}", batch.confirms.len(), e);
                 // New data files stay where they are. The log may mention them after all, and
                 // if not, the next start clears them.
@@ -617,6 +646,7 @@ impl Writer {
                 }
                 return Err(e);
             }
+            self.metrics.log_write_seconds.observe(elapsed(started));
             let unused = batch.branches.take_unused();
             self.branches = batch.branches;
             let old = std::mem::replace(&mut *self.shared.write().unwrap(), self.branches.clone());
@@ -645,6 +675,7 @@ impl Writer {
             if let Err(e) = self.flush(id, &mut batch) {
                 // Nothing is lost, the records are still in the log. Wait for more writes
                 // before trying again, rather than failing on each one.
+                self.metrics.data_file_failures.inc();
                 error!("Could not write a data file, will retry: {}", e);
                 self.flush_pause = self.options.max_recent_records;
                 break;
@@ -721,6 +752,7 @@ impl Writer {
         if len <= self.saved_len.saturating_mul(3) + self.options.max_log_growth {
             return;
         }
+        let started = Instant::now();
         let replaced = self
             .branches
             .save()
@@ -728,11 +760,17 @@ impl Writer {
         if let Err(e) = replaced {
             // The old log is still complete.
             error!("Could not shorten the log, will retry: {}", e);
+            self.metrics.log_write_failures.inc();
             self.saved_len = len;
             return;
         }
+        self.metrics.log_rewrite_seconds.observe(elapsed(started));
         self.saved_len = self.wal.len();
     }
+}
+
+fn elapsed(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64()
 }
 
 type Outcome<T> = Result<(T, Option<Entry>)>;

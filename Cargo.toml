@@ -6,27 +6,34 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-actix-web = { version = "4", features = ["openssl"] }
+# Without HTTP/2, because the version of h2 that actix-web uses has a known memory problem.
+actix-web = { version = "4.9", default-features = false, features = ["macros", "openssl", "unicode"] }
 openssl = { version = "0.10", features = ["v110"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
-tracing-subscriber = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
 thiserror = "1.0"
 serde = {version = "1", features = ["derive"]}
+prometheus = { version = "0.14", default-features = false }
 serde_json = "1"
-crossbeam = "0.7.1"
 crc32fast = "1.4"
 imbl = "7"
 percent-encoding = "2.1"
 rand = "0.8.4"
+rlimit = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
+futures-util = "0.3"
 tempfile = "3"
 
 [[bench]]
 name = "branches"
 harness = false
+
+[lints.clippy]
+# Handlers return a ready response as the error.
+result_large_err = "allow"

@@ -1,17 +1,28 @@
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use actix_web::dev::ServerHandle;
+use actix_web::middleware::from_fn;
 use actix_web::{get, web::Data, App, HttpResponse, HttpServer, Responder};
 use anyhow::{bail, Context, Result};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod};
-use tortoise_datastore::{configure, LsmEngine};
+use tortoise_datastore::{
+    configure, limit_requests, record_requests, HttpMetrics, Limits, LsmEngine,
+};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:8088";
 const DEFAULT_DATA_DIR: &str = "data";
 const DEFAULT_LOG_FILTER: &str = "warn,server=info";
+const DEFAULT_MAX_REQUESTS: usize = 1024;
+/// More clients wait until others disconnect. Fewer fit if the system allows few open files.
+const MAX_CONNECTIONS: usize = 10_000;
+/// How long requests that have started may take when the server is stopped. Docker kills a
+/// container 10 seconds after asking it to stop.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, PartialEq, Eq)]
 struct TlsConfig {
@@ -24,6 +35,7 @@ struct Config {
     addr: String,
     data_dir: PathBuf,
     tls: Option<TlsConfig>,
+    max_requests: usize,
 }
 
 impl Config {
@@ -38,12 +50,20 @@ impl Config {
             (None, None) => None,
             _ => bail!("set both TORTOISE_TLS_CERT and TORTOISE_TLS_KEY to use TLS, or neither"),
         };
+        let max_requests = match var("TORTOISE_MAX_REQUESTS") {
+            None => DEFAULT_MAX_REQUESTS,
+            Some(value) => match value.parse() {
+                Ok(max) if max > 0 => max,
+                _ => bail!("TORTOISE_MAX_REQUESTS must be a whole number above 0, not {value:?}"),
+            },
+        };
         Ok(Config {
             addr: var("TORTOISE_ADDR").unwrap_or_else(|| DEFAULT_ADDR.to_string()),
             data_dir: var("TORTOISE_DATA_DIR")
                 .unwrap_or_else(|| DEFAULT_DATA_DIR.to_string())
                 .into(),
             tls,
+            max_requests,
         })
     }
 }
@@ -74,9 +94,48 @@ fn prepare_data_dir(dir: &Path) -> Result<()> {
 
 /// Earlier versions always stored data in the directory the server was started from.
 fn has_old_data(dir: &Path) -> bool {
-    let wal_has_data = fs::metadata(dir.join("wal.log")).map_or(false, |m| m.len() > 0);
-    let sst_has_data = fs::read_dir(dir.join("sst")).map_or(false, |mut d| d.next().is_some());
+    let wal_has_data = fs::metadata(dir.join("wal.log")).is_ok_and(|m| m.len() > 0);
+    let sst_has_data = fs::read_dir(dir.join("sst")).is_ok_and(|mut d| d.next().is_some());
     wal_has_data || sst_has_data
+}
+
+/// Raises the limit on open files as far as the system allows. Connections count towards it, like
+/// data files, so they get half of it.
+fn max_connections() -> usize {
+    let open_files = rlimit::increase_nofile_limit(rlimit::INFINITY).unwrap_or(1024);
+    MAX_CONNECTIONS.min(open_files as usize / 2)
+}
+
+/// Lets requests in progress finish when the server is asked to stop. A second request to
+/// stop ends it at once.
+#[cfg(unix)]
+async fn stop_on_signal(server: ServerHandle) -> Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut graceful = true;
+    loop {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        if graceful {
+            info!("Stopping, once the requests in progress are done");
+        } else {
+            warn!("Stopping at once");
+        }
+        // Not awaited, because that would block the next signal.
+        drop(server.stop(graceful));
+        graceful = false;
+    }
+}
+
+#[cfg(not(unix))]
+async fn stop_on_signal(server: ServerHandle) -> Result<()> {
+    tokio::signal::ctrl_c().await?;
+    info!("Stopping, once the requests in progress are done");
+    server.stop(true).await;
+    Ok(())
 }
 
 #[get("/")]
@@ -106,15 +165,29 @@ async fn main() -> Result<()> {
     let data_dir = config.data_dir.canonicalize()?;
     // The storage engine opens some of its files relative to the current directory.
     env::set_current_dir(&data_dir)?;
+    // First, because it also raises the limit on open files that the storage engine goes by.
+    let max_connections = max_connections();
     let engine = LsmEngine::open(&data_dir)
         .with_context(|| format!("could not open data in {}", data_dir.display()))?;
 
+    let metrics = Data::new(HttpMetrics::default());
+    let limits = Data::new(Limits::new(config.max_requests));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let server = HttpServer::new(move || {
         App::new()
             .app_data(Data::new(engine.clone()))
+            .app_data(metrics.clone())
+            .app_data(limits.clone())
+            // The last one runs first, so refused requests are counted too.
+            .wrap(from_fn(limit_requests))
+            .wrap(from_fn(record_requests))
             .service(hello)
             .configure(configure)
-    });
+    })
+    .workers(workers)
+    .max_connections((max_connections / workers).max(1))
+    .shutdown_timeout(SHUTDOWN_TIMEOUT.as_secs())
+    .disable_signals();
     let (server, scheme) = match tls {
         Some(builder) => (server.bind_openssl(&config.addr, builder), "https"),
         None => (server.bind(&config.addr), "http"),
@@ -124,7 +197,11 @@ async fn main() -> Result<()> {
         info!("Listening on {}://{}", scheme, addr);
     }
     info!("Storing data in {}", data_dir.display());
-    server.run().await?;
+    let server = server.run();
+    let signals = actix_web::rt::spawn(stop_on_signal(server.handle()));
+    server.await?;
+    signals.abort();
+    info!("Stopped");
     Ok(())
 }
 
@@ -146,6 +223,7 @@ mod tests {
             addr: "127.0.0.1:8088".to_string(),
             data_dir: "data".into(),
             tls: None,
+            max_requests: 1024,
         };
         assert_eq!(load(&[]).unwrap(), expected);
         assert_eq!(load(&[("TORTOISE_ADDR", "")]).unwrap(), expected);
@@ -158,6 +236,7 @@ mod tests {
             ("TORTOISE_DATA_DIR", "/var/lib/tortoise"),
             ("TORTOISE_TLS_CERT", "cert.pem"),
             ("TORTOISE_TLS_KEY", "key.pem"),
+            ("TORTOISE_MAX_REQUESTS", "50"),
         ])
         .unwrap();
         assert_eq!(
@@ -169,8 +248,16 @@ mod tests {
                     cert: "cert.pem".into(),
                     key: "key.pem".into(),
                 }),
+                max_requests: 50,
             }
         );
+    }
+
+    #[test]
+    fn rejects_a_request_limit_that_is_not_a_positive_number() {
+        for value in ["0", "-1", "many"] {
+            assert!(load(&[("TORTOISE_MAX_REQUESTS", value)]).is_err());
+        }
     }
 
     #[test]

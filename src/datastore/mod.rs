@@ -33,6 +33,7 @@ where
 mod branches;
 mod folder;
 mod lsm;
+mod metrics;
 mod scan;
 mod table;
 mod tables;
