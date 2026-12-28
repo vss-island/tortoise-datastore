@@ -175,3 +175,34 @@ fn refuses_requests_above_the_limit_but_still_reports_its_health() {
     assert!(read(slow).starts_with("HTTP/1.1 204"));
     assert!(server.get("/kv/slow").ends_with("ab"));
 }
+
+#[test]
+fn requests_without_a_token_take_no_place_and_health_stays_open() {
+    let server = Server::start(&[
+        ("TORTOISE_ADMIN_TOKEN", "an-admin-token-for-tests"),
+        ("TORTOISE_MAX_REQUESTS", "1"),
+    ]);
+    // Answered without waiting for the rest of the body.
+    let mut slow = server.send(HALF_A_WRITE);
+    assert!(read_some(&mut slow).starts_with("HTTP/1.1 401"));
+    // The paths that need no token don't wait for a body either.
+    let open = ["/", "/health"].map(|path| {
+        let request = HALF_A_WRITE.replace("PUT /kv/slow", &format!("POST {path}"));
+        let mut slow = server.send(&request);
+        assert!(!read_some(&mut slow).starts_with("HTTP/1.1 408"), "{path}");
+        slow
+    });
+    let admin = "GET /kv HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+                 Authorization: Bearer an-admin-token-for-tests\r\n\r\n";
+    assert!(read(server.send(admin)).starts_with("HTTP/1.1 200"));
+    drop(open);
+    assert!(server.get("/health").starts_with("HTTP/1.1 200"));
+    for path in ["/metrics", "/kv/a", "/tokens", "/no-such-path"] {
+        assert!(server.get(path).starts_with("HTTP/1.1 401"), "{path}");
+    }
+    let metrics = read(server.send(
+        "GET /metrics HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+         Authorization: Bearer an-admin-token-for-tests\r\n\r\n",
+    ));
+    assert!(metrics.starts_with("HTTP/1.1 200"), "{metrics}");
+}

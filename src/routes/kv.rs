@@ -2,7 +2,7 @@ use actix_web::{
     dev::Payload,
     error::ErrorBadRequest,
     web::{self, Bytes},
-    FromRequest, HttpRequest, HttpResponse, Responder,
+    FromRequest, HttpRequest, HttpResponse,
 };
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use std::future::{ready, Ready};
 use std::ops::Bound;
 
 use super::error_response;
-use crate::LsmEngine;
+use crate::auth::{Access, AccessError, Caller};
 
 const DEFAULT_SCAN_LIMIT: usize = 100;
 const MAX_SCAN_LIMIT: usize = 1000;
@@ -74,9 +74,9 @@ struct ScanResponse {
     next: Option<String>,
 }
 
-pub async fn get_key(path: KeyPath, engine: web::Data<LsmEngine>) -> impl Responder {
+pub async fn get_key(caller: Caller, path: KeyPath) -> Result<HttpResponse, AccessError> {
     let KeyPath { branch, key } = path;
-    match engine.branch(branch).get(key).await {
+    Ok(match caller.branch(&branch, Access::Read)?.get(key).await {
         Ok(record) => match record.and_then(|record| record.value) {
             Some(value) => HttpResponse::Ok()
                 .content_type("text/plain; charset=utf-8")
@@ -84,41 +84,47 @@ pub async fn get_key(path: KeyPath, engine: web::Data<LsmEngine>) -> impl Respon
             None => HttpResponse::NotFound().body("Key not found"),
         },
         Err(e) => error_response(e),
-    }
+    })
 }
 
-pub async fn put_key(path: KeyPath, body: Bytes, engine: web::Data<LsmEngine>) -> impl Responder {
+pub async fn put_key(
+    caller: Caller,
+    path: KeyPath,
+    body: Bytes,
+) -> Result<HttpResponse, AccessError> {
+    let KeyPath { branch, key } = path;
+    let branch = caller.branch(&branch, Access::Write)?;
     let value = match String::from_utf8(body.to_vec()) {
         Ok(value) => value,
-        Err(_) => return HttpResponse::BadRequest().body("The value must be UTF-8 text"),
+        Err(_) => return Ok(HttpResponse::BadRequest().body("The value must be UTF-8 text")),
     };
-    let KeyPath { branch, key } = path;
-    match engine.branch(branch).put(key, value).await {
+    Ok(match branch.put(key, value).await {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(e) => error_response(e),
-    }
+    })
 }
 
-pub async fn delete_key(path: KeyPath, engine: web::Data<LsmEngine>) -> impl Responder {
+pub async fn delete_key(caller: Caller, path: KeyPath) -> Result<HttpResponse, AccessError> {
     let KeyPath { branch, key } = path;
-    match engine.branch(branch).delete(key).await {
+    let branch = caller.branch(&branch, Access::Write)?;
+    Ok(match branch.delete(key).await {
         Ok(true) => HttpResponse::NoContent().finish(),
         Ok(false) => HttpResponse::NotFound().body("Key not found"),
         Err(e) => error_response(e),
-    }
+    })
 }
 
 pub async fn scan_keys(
+    caller: Caller,
     path: web::Path<BranchPath>,
     query: web::Query<ScanQuery>,
-    engine: web::Data<LsmEngine>,
-) -> impl Responder {
+) -> Result<HttpResponse, AccessError> {
     let query = query.into_inner();
     let limit = match page_size(query.limit) {
         Ok(limit) => limit,
-        Err(response) => return response,
+        Err(response) => return Ok(response),
     };
-    let branch = engine.branch(&path.branch);
+    let branch = caller.branch(&path.branch, Access::Read)?;
 
     let prefix = query.prefix.unwrap_or_default();
     // A prefix is the range from the prefix itself up to the first key past it, so it combines
@@ -129,34 +135,36 @@ pub async fn scan_keys(
         (end, prefix_end) => end.or(prefix_end),
     };
     if matches!(&end, Some(end) if *end <= start) {
-        return HttpResponse::Ok().json(ScanResponse {
+        return Ok(HttpResponse::Ok().json(ScanResponse {
             items: Vec::new(),
             next: None,
-        });
+        }));
     }
 
     let end = end.map_or(Bound::Unbounded, Bound::Excluded);
     // One extra record tells us whether there is another page, and where it starts.
-    match branch.scan(Bound::Included(start), end, limit + 1).await {
-        Ok(mut records) => {
-            let next = if records.len() > limit {
-                records.pop().map(|record| record.key)
-            } else {
-                None
-            };
-            let items = records
-                .into_iter()
-                .filter_map(|record| {
-                    Some(ScanItem {
-                        key: record.key,
-                        value: record.value?,
+    Ok(
+        match branch.scan(Bound::Included(start), end, limit + 1).await {
+            Ok(mut records) => {
+                let next = if records.len() > limit {
+                    records.pop().map(|record| record.key)
+                } else {
+                    None
+                };
+                let items = records
+                    .into_iter()
+                    .filter_map(|record| {
+                        Some(ScanItem {
+                            key: record.key,
+                            value: record.value?,
+                        })
                     })
-                })
-                .collect();
-            HttpResponse::Ok().json(ScanResponse { items, next })
-        }
-        Err(e) => error_response(e),
-    }
+                    .collect();
+                HttpResponse::Ok().json(ScanResponse { items, next })
+            }
+            Err(e) => error_response(e),
+        },
+    )
 }
 
 pub fn page_size(limit: Option<usize>) -> Result<usize, HttpResponse> {
@@ -184,6 +192,7 @@ fn prefix_end(prefix: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AccessControl, LsmEngine};
     use actix_web::{
         http::StatusCode,
         test::{call_service, init_service, TestRequest},
@@ -197,6 +206,7 @@ mod tests {
         let app = init_service(
             App::new()
                 .app_data(web::Data::new(engine.clone()))
+                .app_data(web::Data::new(AccessControl::disabled()))
                 .configure(crate::configure),
         )
         .await;

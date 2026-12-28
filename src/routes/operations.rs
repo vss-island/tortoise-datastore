@@ -2,6 +2,7 @@ use actix_web::{web::Data, HttpResponse, Responder};
 use prometheus::TextEncoder;
 use tracing::error;
 
+use crate::auth::{Access, AccessError, Caller};
 use crate::{HttpMetrics, LsmEngine};
 
 /// Fails only if a restart is needed, so that it can be used to trigger one.
@@ -14,15 +15,18 @@ pub async fn health(engine: Data<LsmEngine>) -> impl Responder {
     }
 }
 
-pub async fn metrics(engine: Data<LsmEngine>, http: Option<Data<HttpMetrics>>) -> impl Responder {
-    let mut families = engine.metrics();
+pub async fn metrics(
+    caller: Caller,
+    http: Option<Data<HttpMetrics>>,
+) -> Result<HttpResponse, AccessError> {
+    let mut families = caller.store(Access::Read)?.metrics();
     if let Some(http) = http {
         families.extend(http.collect());
     }
     // Before a request is answered there is nothing to report about requests, and the
     // encoder refuses empty families.
     families.retain(|family| !family.get_metric().is_empty());
-    match TextEncoder::new().encode_to_string(&families) {
+    Ok(match TextEncoder::new().encode_to_string(&families) {
         Ok(text) => HttpResponse::Ok()
             .content_type("text/plain; version=0.0.4; charset=utf-8")
             .body(text),
@@ -30,7 +34,7 @@ pub async fn metrics(engine: Data<LsmEngine>, http: Option<Data<HttpMetrics>>) -
             error!("Could not write metrics: {}", e);
             HttpResponse::InternalServerError().body("Could not write metrics")
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -47,6 +51,7 @@ mod tests {
         let app = init_service(
             App::new()
                 .app_data(Data::new(engine.clone()))
+                .app_data(Data::new(crate::AccessControl::disabled()))
                 .configure(crate::configure),
         )
         .await;
