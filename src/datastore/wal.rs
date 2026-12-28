@@ -25,6 +25,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
+use super::folder::Temporary;
 use crate::datastore::Record;
 use crate::error::DatastoreError;
 use crate::Result;
@@ -293,7 +294,7 @@ impl Wal {
         let (temporary, mut file) = create_temporary(&self.path)?;
         file.write_all(&batch)?;
         file.sync_all()?;
-        self.swap(&temporary, file, folder, batch.len() as u64)?;
+        self.swap(temporary, file, folder, batch.len() as u64)?;
         self.next_batch += 1;
         Ok(())
     }
@@ -322,16 +323,17 @@ impl Wal {
         self.check_usable()?;
         rewrite.copy_appended()?;
         rewrite.file.sync_all()?;
-        self.swap(
-            &rewrite.temporary,
-            rewrite.file,
-            rewrite.folder,
-            rewrite.len,
-        )
+        self.swap(rewrite.temporary, rewrite.file, rewrite.folder, rewrite.len)
     }
 
-    fn swap(&mut self, temporary: &Path, file: File, folder: Option<File>, len: u64) -> Result<()> {
-        fs::rename(temporary, &self.path)?;
+    fn swap(
+        &mut self,
+        temporary: Temporary,
+        file: File,
+        folder: Option<File>,
+        len: u64,
+    ) -> Result<()> {
+        temporary.rename(&self.path)?;
         self.file = file;
         self.synced_len = Arc::new(AtomicU64::new(len));
         if let Some(folder) = folder {
@@ -358,7 +360,7 @@ impl Wal {
 pub struct Rewrite {
     old: File,
     folder: Option<File>,
-    temporary: PathBuf,
+    temporary: Temporary,
     file: File,
     number: u64,
     /// Up to where the new log covers the old one.
@@ -624,14 +626,14 @@ pub fn add_line(lines: &mut Vec<u8>, line: &impl Serialize) -> Result<()> {
 }
 
 /// An empty file next to the log, ready to be written and renamed over it.
-fn create_temporary(path: &Path) -> Result<(PathBuf, File)> {
+fn create_temporary(path: &Path) -> Result<(Temporary, File)> {
     let temporary = path.with_extension("tmp");
     let file = OpenOptions::new()
         .append(true)
         .create(true)
         .open(&temporary)?;
     file.set_len(0)?;
-    Ok((temporary, file))
+    Ok((Temporary::new(temporary), file))
 }
 
 /// Makes a created or renamed file survive a power loss.
@@ -903,6 +905,14 @@ mod tests {
         wal.append(&lines(&[write("e")])).unwrap();
         assert_eq!(wal.len(), fs::metadata(&test.path).unwrap().len());
         let new = [START, write("a and b"), write("c"), write("d"), write("e")];
+        assert_eq!(test.entries(), new);
+
+        // One that is given up leaves nothing behind.
+        let temporary = test.path.with_extension("tmp");
+        let rewrite = wal.start_rewrite().unwrap();
+        assert!(temporary.exists());
+        drop(rewrite);
+        assert!(!temporary.exists());
         assert_eq!(test.entries(), new);
     }
 

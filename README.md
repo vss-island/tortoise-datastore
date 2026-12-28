@@ -309,6 +309,8 @@ TORTOISE_ADDR=0.0.0.0:8088 TORTOISE_DATA_DIR=. TORTOISE_ALLOW_NO_AUTH=1 \
 
 The first start converts existing data files to a new format and then removes the old ones. Data files and the log, `wal.log`, both change, and the log now records which files belong to which branch, so never delete it. Earlier versions can't read either, so back up the data folder first if you may want to go back.
 
+If you start an earlier version on the data folder by mistake, it refuses to run, but some versions change the log first and keep the original as `wal.damaged.1`. If this version then reports a damaged log, stop the server and move the newest `wal.damaged.N` back to `wal.log`. `TORTOISE_RECOVER=1` would lose changes in this case.
+
 ## Test it
 
 ```sh

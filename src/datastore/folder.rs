@@ -30,6 +30,32 @@ impl Folder {
     }
 }
 
+/// A file that is still being written. It is removed if that fails, because the disk may be full.
+pub struct Temporary(Option<PathBuf>);
+
+impl Temporary {
+    pub fn new(path: PathBuf) -> Temporary {
+        Temporary(Some(path))
+    }
+
+    pub fn rename(mut self, to: &Path) -> io::Result<()> {
+        if let Some(path) = &self.0 {
+            std::fs::rename(path, to)?;
+        }
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            // If this fails too, the next start removes it.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// How many files the system lets this process have open. Connections count too.
 #[cfg(unix)]
 fn allowed_open_files() -> usize {
