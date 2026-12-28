@@ -140,6 +140,11 @@ impl State {
             || base.recent.diff(&self.recent).nth(max_changes).is_some()
     }
 
+    /// Whether both have the very same list of files.
+    pub fn shares_files(&self, other: &State) -> bool {
+        Arc::ptr_eq(&self.files, &other.files)
+    }
+
     /// What a branch made from this one starts with.
     fn for_child(&self) -> State {
         State {
@@ -318,6 +323,10 @@ impl Branches {
     /// Every file that some branch uses.
     pub fn files(&self) -> impl Iterator<Item = &Arc<DataFile>> {
         self.files.values().map(|used| &used.file)
+    }
+
+    pub fn has_file(&self, id: u64) -> bool {
+        self.files.contains_key(&id)
     }
 
     pub fn open_files(&self) -> Result<()> {
