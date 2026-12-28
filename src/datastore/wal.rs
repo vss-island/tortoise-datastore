@@ -35,7 +35,10 @@ use crate::error::DatastoreError;
 use crate::Result;
 
 /// In the first entry. Goes up when earlier versions can't read the log any more.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+/// Had only values that are UTF-8 text. Versions that write it can't read the data files with
+/// other ones, and have to notice that when they open the store.
+const VERSION_WITH_TEXT: u32 = 2;
 /// Had branches, but no batches.
 const VERSION_WITHOUT_BATCHES: u32 = 1;
 
@@ -612,13 +615,13 @@ fn read(path: &Path) -> Result<Read> {
         parse_without_batches(&bytes)
     };
     let without_branches = parsed.bare_records == parsed.entries.len();
-    let version = if has_batches {
-        VERSION
+    let versions = if has_batches {
+        VERSION_WITH_TEXT..=VERSION
     } else {
-        VERSION_WITHOUT_BATCHES
+        VERSION_WITHOUT_BATCHES..=VERSION_WITHOUT_BATCHES
     };
     let starts_well = match parsed.entries.first() {
-        Some(Entry::Start { version: found, .. }) => *found == version,
+        Some(Entry::Start { version, .. }) => versions.contains(version),
         _ => without_branches && !has_batches,
     };
     if !starts_well {
@@ -726,7 +729,7 @@ mod tests {
             branch: BranchId::MAIN,
             records: vec![Record {
                 key: key.to_string(),
-                value: Some("v".to_string()),
+                value: Some("v".into()),
                 timestamp: u128::MAX,
             }],
         }
@@ -910,7 +913,7 @@ mod tests {
             branch: BranchId::MAIN,
             records: vec![Record {
                 key: value.clone(),
-                value: Some(value),
+                value: Some(value.into()),
                 timestamp: 1,
             }],
         };

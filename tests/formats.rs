@@ -78,7 +78,10 @@ async fn reads_the_stores_of_earlier_versions() {
         // Changes enough to write new files and a new log.
         for i in 0..400 {
             let key = format!("new{:03}", i);
-            engine.put(key.clone(), "x".repeat(50)).await.unwrap();
+            engine
+                .put(key.clone(), "x".repeat(50).into())
+                .await
+                .unwrap();
             engine.delete(key).await.unwrap();
         }
         assert_eq!(contents(&engine).await, expected, "{}", store.display());
@@ -87,7 +90,7 @@ async fn reads_the_stores_of_earlier_versions() {
         assert_eq!(contents(&engine).await, expected, "{}", store.display());
         stores += 1;
     }
-    assert!(stores >= 8);
+    assert!(stores >= 10);
 }
 
 #[tokio::test]
@@ -110,7 +113,10 @@ async fn write(store: &Path, options: Options) {
     let put = |branch: tortoise_datastore::Branch, value: &'static str, keys: Vec<usize>| async move {
         for i in keys {
             let value = format!("{} \"{}\" \u{e9}\n", value, i);
-            branch.put(format!("key{:03}", i), value).await.unwrap();
+            branch
+                .put(format!("key{:03}", i), value.into())
+                .await
+                .unwrap();
         }
     };
     put(main.clone(), "first", (0..300).collect()).await;
@@ -131,6 +137,16 @@ async fn write(store: &Path, options: Options) {
         .unwrap();
     put(dropped.clone(), "dropped", (0..80).collect()).await;
     dropped.drop_branch().await.unwrap();
+    // Not text. Enough of them to be in a data file, a large branch and the log.
+    let mixed = main.create_branch("mixed".parse().unwrap()).await.unwrap();
+    for i in 0..130u8 {
+        let value = [&[i, 0xff, b'\t', b'\n', 0], "\u{e9}".as_bytes()].concat();
+        let key = format!("bytes{:03}", i);
+        mixed.put(key.clone(), value.into()).await.unwrap();
+        if i % 10 == 0 {
+            main.put(key, vec![i, 0xfe].into()).await.unwrap();
+        }
+    }
     // The last changes are only in the log.
     put(main.clone(), "last", (100..110).collect()).await;
     main.delete("key001".into()).await.unwrap();
@@ -157,7 +173,7 @@ async fn write(store: &Path, options: Options) {
     for round in ["a", "b", "c"] {
         for i in 0..6 {
             let value = round.repeat(50_000);
-            main.put(format!("large{}", i), value).await.unwrap();
+            main.put(format!("large{}", i), value.into()).await.unwrap();
         }
     }
 

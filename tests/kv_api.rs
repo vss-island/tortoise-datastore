@@ -103,11 +103,19 @@ async fn keys_can_hold_slashes_and_encoded_characters() {
 }
 
 #[actix_web::test]
-async fn rejects_values_that_are_not_text() {
+async fn values_can_be_any_bytes() {
     let (_dir, engine) = new_store();
     let app = app!(engine);
     let response = send!(app, put, "/kv/a", vec![0xff, 0xfe]);
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(read_body(send!(app, get, "/kv/a")).await, vec![0xff, 0xfe]);
+    let page: Value = read_body_json(send!(app, get, "/kv")).await;
+    assert_eq!(page["items"][0]["value"], json!({"base64": "//4="}));
+
+    let update = json!({"changes": [{"key": "b", "value": {"base64": "/w=="}}]});
+    let response = send!(app, post, "/kv", update.to_string());
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(read_body(send!(app, get, "/kv/b")).await, vec![0xff]);
 }
 
 #[actix_web::test]

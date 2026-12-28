@@ -551,7 +551,7 @@ mod tests {
     fn record(key: &str, value: &str, timestamp: u128) -> Record {
         Record {
             key: key.to_string(),
-            value: Some(value.to_string()),
+            value: Some(value.into()),
             timestamp,
         }
     }
@@ -825,12 +825,8 @@ mod tests {
             let files = open_unbranched(&folder(&dir)).unwrap();
             check(&files, &model, 200);
             assert_eq!(
-                get_from(&files, "shared", None)
-                    .unwrap()
-                    .unwrap()
-                    .value
-                    .as_deref(),
-                Some("150")
+                get_from(&files, "shared", None).unwrap().unwrap().value,
+                Some("150".into())
             );
             assert_eq!(
                 file_names(&dir),
@@ -855,12 +851,8 @@ mod tests {
         let files = open_unbranched(&folder(&dir)).unwrap();
         assert_eq!(file_names(&dir), ["1.sst", "2.sst"]);
         assert_eq!(
-            get_from(&files, "k", None)
-                .unwrap()
-                .unwrap()
-                .value
-                .as_deref(),
-            Some("second")
+            get_from(&files, "k", None).unwrap().unwrap().value,
+            Some("second".into())
         );
     }
 
