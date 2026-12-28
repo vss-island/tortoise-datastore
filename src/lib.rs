@@ -12,7 +12,7 @@ pub use backups::BackupFolder;
 pub use datastore::{
     check_store, first_page, Branch, BranchInfo, BranchName, Change, Checked, Conflict, Expected,
     KeyVersion, LsmEngine, Merged, OnConflict, Operations, Options, Page, PageLimit, Snapshot,
-    Update, Updated, Version,
+    Update, Updated, Value, Version,
 };
 pub use error::Result;
 pub use limits::Limits;

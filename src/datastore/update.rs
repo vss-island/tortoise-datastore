@@ -4,9 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
-
-use super::Record;
+use super::{Record, Value};
 use crate::error::DatastoreError;
 use crate::Result;
 
@@ -15,8 +13,7 @@ use crate::Result;
 ///
 /// Within a branch the timestamps of a key only go up. The checksum is for versions from
 /// elsewhere, such as another branch, that happen to have the same timestamp.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Version {
     timestamp: u128,
     checksum: u32,
@@ -25,12 +22,6 @@ pub struct Version {
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:x}-{:08x}", self.timestamp, self.checksum)
-    }
-}
-
-impl From<Version> for String {
-    fn from(version: Version) -> String {
-        version.to_string()
     }
 }
 
@@ -51,21 +42,13 @@ impl FromStr for Version {
     }
 }
 
-impl TryFrom<String> for Version {
-    type Error = DatastoreError;
-
-    fn try_from(text: String) -> Result<Version> {
-        text.parse()
-    }
-}
-
 impl Record {
     /// `None` if the key is deleted.
     pub fn version(&self) -> Option<Version> {
         let value = self.value.as_ref()?;
         Some(Version {
             timestamp: self.timestamp,
-            checksum: crc32fast::hash(value.as_bytes()),
+            checksum: crc32fast::hash(value),
         })
     }
 }
@@ -96,7 +79,7 @@ impl Expected {
 pub struct Update {
     conditions: Vec<(String, Expected)>,
     /// No key is repeated.
-    changes: Vec<(String, Option<String>)>,
+    changes: Vec<(String, Option<Value>)>,
 }
 
 impl Update {
@@ -104,7 +87,7 @@ impl Update {
     /// changed more than once.
     pub fn new(
         conditions: Vec<(String, Expected)>,
-        changes: Vec<(String, Option<String>)>,
+        changes: Vec<(String, Option<Value>)>,
     ) -> Result<Update> {
         let mut seen = HashSet::new();
         if let Some((key, _)) = changes.iter().find(|(key, _)| !seen.insert(key)) {
@@ -117,7 +100,7 @@ impl Update {
     }
 
     /// Sets or deletes one key, if it holds what is expected.
-    pub fn single(key: String, value: Option<String>, expected: Option<Expected>) -> Update {
+    pub fn single(key: String, value: Option<Value>, expected: Option<Expected>) -> Update {
         Update {
             conditions: expected
                 .map(|expected| (key.clone(), expected))
@@ -129,7 +112,7 @@ impl Update {
 
     /// The conditions and the changes.
     #[allow(clippy::type_complexity)]
-    pub(super) fn into_parts(self) -> (Vec<(String, Expected)>, Vec<(String, Option<String>)>) {
+    pub(super) fn into_parts(self) -> (Vec<(String, Expected)>, Vec<(String, Option<Value>)>) {
         (self.conditions, self.changes)
     }
 }
@@ -146,7 +129,7 @@ pub enum Updated {
     Refused(Vec<KeyVersion>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyVersion {
     pub key: String,
     /// `None` if the key doesn't exist.
@@ -162,7 +145,7 @@ mod tests {
         for timestamp in [0, 1_798_000_000_000, u128::MAX] {
             let record = Record {
                 key: "k".to_string(),
-                value: Some("v".to_string()),
+                value: Some("v".into()),
                 timestamp,
             };
             let version = record.version().unwrap();

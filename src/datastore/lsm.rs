@@ -8,7 +8,6 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
@@ -27,7 +26,7 @@ use super::tables::{
 };
 use super::update::{KeyVersion, Update, Updated};
 use super::wal::{add_line, sync_parent_dir, Entry, Wal, WrittenLog};
-use crate::datastore::Record;
+use crate::datastore::{Record, Value};
 use crate::error::DatastoreError;
 use crate::Result;
 
@@ -141,13 +140,13 @@ pub enum Merged {
 }
 
 /// The values of a key that both branches changed. `None` means that the key doesn't exist.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
     pub key: String,
     /// When the branch was made or last merged.
-    pub base: Option<String>,
-    pub branch: Option<String>,
-    pub parent: Option<String>,
+    pub base: Option<Value>,
+    pub branch: Option<Value>,
+    pub parent: Option<Value>,
 }
 
 /// Stops the writer thread when the last engine is dropped, and waits for it. Else it
@@ -369,7 +368,7 @@ impl LsmEngine {
 
     /// Stores `value`, replacing whatever `key` holds. Returns `Ok` once it is synced to
     /// disk. After an error the write may or may not be there following a restart.
-    pub async fn put(&self, key: String, value: String) -> Result<()> {
+    pub async fn put(&self, key: String, value: Value) -> Result<()> {
         self.main().put(key, value).await
     }
 
@@ -462,7 +461,7 @@ impl Branch {
     }
 
     /// See `LsmEngine::put`.
-    pub async fn put(&self, key: String, value: String) -> Result<()> {
+    pub async fn put(&self, key: String, value: Value) -> Result<()> {
         self.write(key, Some(value)).await.map(|_| ())
     }
 
@@ -472,7 +471,7 @@ impl Branch {
     }
 
     /// Whether anything changed: deleting does nothing if the key holds no live value.
-    async fn write(&self, key: String, value: Option<String>) -> Result<bool> {
+    async fn write(&self, key: String, value: Option<Value>) -> Result<bool> {
         let updated = self.update(Update::single(key, value, None)).await?;
         Ok(matches!(updated, Updated::Done { written: 1.., .. }))
     }
@@ -1408,7 +1407,7 @@ fn to_entry(
 pub(super) fn next_record(
     state: &State,
     key: String,
-    value: Option<String>,
+    value: Option<Value>,
 ) -> Result<Option<Record>> {
     // Includes delete markers, because a new record must be newer than those too.
     let current = state.get(&key)?;
@@ -1458,7 +1457,8 @@ mod tests {
     }
 
     async fn read(engine: &LsmEngine, key: &str) -> Option<String> {
-        engine.get(key.to_string()).await.unwrap()?.value
+        let value = engine.get(key.to_string()).await.unwrap()?.value?;
+        Some(value.as_text().unwrap().to_string())
     }
 
     /// Adds a record as an earlier version could have left it, with any timestamp.
@@ -1485,7 +1485,10 @@ mod tests {
 
     async fn write_keys(engine: &LsmEngine, count: usize) {
         for i in 0..count {
-            engine.put(format!("k{}", i), i.to_string()).await.unwrap();
+            engine
+                .put(format!("k{}", i), i.to_string().into())
+                .await
+                .unwrap();
         }
     }
 
@@ -1554,7 +1557,7 @@ mod tests {
         fs::write(sst.join("1.log"), bare_lines(0..300)).unwrap();
         let record = |i: usize| Record {
             key: format!("k{}", i),
-            value: Some(i.to_string()),
+            value: Some(i.to_string().into()),
             timestamp: 1,
         };
         write_table(
@@ -1666,7 +1669,7 @@ mod tests {
             for chunk in range.collect::<Vec<_>>().chunks(1000) {
                 let changes = chunk
                     .iter()
-                    .map(|i| (format!("key{:05}", i), Some(value.repeat(100))))
+                    .map(|i| (format!("key{:05}", i), Some(value.repeat(100).into())))
                     .collect();
                 let update = Update::new(Vec::new(), changes).unwrap();
                 branch.update(update).await.unwrap();
@@ -1716,7 +1719,7 @@ mod tests {
                 for i in 0..10_000 {
                     let right = if i < 5_000 { "m" } else { changed };
                     match found.get(&format!("key{:05}", i)) {
-                        Some(value) if value.starts_with(right) => {}
+                        Some(value) if value.starts_with(right.as_bytes()) => {}
                         _ => missing += 1,
                     }
                 }
@@ -1762,13 +1765,13 @@ mod tests {
             .split_inclusive('\n')
             .filter(|line| !line.starts_with('\t'))
             .collect();
-        fs::write(&log, old.replacen("\"version\":2", "\"version\":1", 1)).unwrap();
+        fs::write(&log, old.replacen("\"version\":3", "\"version\":1", 1)).unwrap();
 
         for _ in 0..2 {
             let engine = LsmEngine::open(dir.path()).unwrap();
             assert_keys(&engine, 1500).await;
             let only = engine.branch(named("b")).get("only".into()).await.unwrap();
-            assert_eq!(only.unwrap().value.as_deref(), Some("here"));
+            assert_eq!(only.unwrap().value, Some("here".into()));
             assert!(fs::read(&log).unwrap().starts_with(b"\t"));
         }
     }
@@ -1859,7 +1862,7 @@ mod tests {
         recover: false,
     };
 
-    type Values = BTreeMap<String, String>;
+    type Values = BTreeMap<String, Value>;
 
     #[derive(Clone, Debug, PartialEq)]
     struct ModelBranch {
@@ -1917,6 +1920,11 @@ mod tests {
     }
 
     /// Does the same random thing to the store and to the model.
+    /// Few different values, so that branches sometimes agree.
+    fn random_value(rng: &mut StdRng) -> Value {
+        [&b""[..], b"v", b"vv", b"\xff\0\t\n"][rng.gen_range(0..4)].into()
+    }
+
     async fn random_step(engine: &LsmEngine, model: &mut Model, rng: &mut StdRng, step: u64) {
         let names: Vec<BranchName> = model.keys().cloned().collect();
         let name = names[rng.gen_range(0..names.len())].clone();
@@ -1929,8 +1937,7 @@ mod tests {
                     let existed = values.remove(&key).is_some();
                     assert_eq!(branch.delete(key).await.unwrap(), existed);
                 } else {
-                    // Few different values, so that branches sometimes agree.
-                    let value = "v".repeat(rng.gen_range(0..4));
+                    let value = random_value(rng);
                     values.insert(key.clone(), value.clone());
                     branch.put(key, value).await.unwrap();
                 }
@@ -1958,7 +1965,7 @@ mod tests {
                 }
                 let mut written = 0;
                 for key in keys.drain(..rng.gen_range(0..12)) {
-                    let value = rng.gen_bool(0.7).then(|| "v".repeat(rng.gen_range(0..4)));
+                    let value = rng.gen_bool(0.7).then(|| random_value(rng));
                     let old = match &value {
                         Some(value) => result.insert(key.clone(), value.clone()),
                         None => result.remove(&key),
@@ -2147,7 +2154,7 @@ mod tests {
                 let key = format!("k{:02}", rng.gen_range(0..40));
                 if rng.gen_bool(0.7) {
                     let value = "v".repeat(rng.gen_range(0..3));
-                    branch.put(key.clone(), value).await.unwrap();
+                    branch.put(key.clone(), value.into()).await.unwrap();
                 } else {
                     branch.delete(key.clone()).await.unwrap();
                 }
@@ -2223,7 +2230,7 @@ mod tests {
             writers.push(tokio::spawn(async move {
                 for i in 0..2000 {
                     let key = format!("{}-{}", writer, i % 700);
-                    branch.put(key, i.to_string()).await.unwrap();
+                    branch.put(key, i.to_string().into()).await.unwrap();
                 }
             }));
         }
@@ -2266,7 +2273,7 @@ mod tests {
     async fn put_many(branch: &Branch, prefix: &str, count: usize) {
         for start in (0..count).step_by(1000) {
             let keys = (start..count.min(start + 1000)).map(|i| format!("{}{}", prefix, i));
-            let changes = keys.map(|key| (key, Some("v".to_string()))).collect();
+            let changes = keys.map(|key| (key, Some("v".into()))).collect();
             let update = Update::new(Vec::new(), changes).unwrap();
             branch.update(update).await.unwrap();
         }
@@ -2297,7 +2304,7 @@ mod tests {
         assert_eq!(left, Merged::Done(20_000));
         check_files(&engine, dir.path()).await;
         let found = child.get("k".into()).await.unwrap().unwrap();
-        assert_eq!(found.value.as_deref(), Some("parent"));
+        assert_eq!(found.value, Some("parent".into()));
         let all = child.scan(Bound::Unbounded, Bound::Unbounded, usize::MAX);
         assert_eq!(all.await.unwrap().len(), 40_001);
     }
@@ -2350,9 +2357,12 @@ mod tests {
                 writers.push(tokio::spawn(async move {
                     for i in 0..3000 {
                         let key = format!("{}-{}", writer, i % 300);
-                        branch.put(key.clone(), format!("{:04}", i)).await.unwrap();
+                        branch
+                            .put(key.clone(), format!("{:04}", i).into())
+                            .await
+                            .unwrap();
                         let found = branch.get(key).await.unwrap().unwrap();
-                        assert_eq!(found.value, Some(format!("{:04}", i)));
+                        assert_eq!(found.value, Some(format!("{:04}", i).into()));
                     }
                 }));
             }
@@ -2387,7 +2397,7 @@ mod tests {
                     for i in 0..300 {
                         let key = format!("{}-{}", writer, i);
                         let found = engine.branch(named(name)).get(key).await.unwrap().unwrap();
-                        assert_eq!(found.value, Some(format!("{:04}", 2700 + i)));
+                        assert_eq!(found.value, Some(format!("{:04}", 2700 + i).into()));
                     }
                 }
             }
@@ -2540,7 +2550,7 @@ mod tests {
                 tokio::spawn(async move {
                     for i in 0..1500 {
                         let key = format!("w{}-{:05}", writer, i);
-                        engine.put(key, i.to_string()).await.unwrap();
+                        engine.put(key, i.to_string().into()).await.unwrap();
                     }
                     done.fetch_add(1, SeqCst);
                 })
@@ -2666,7 +2676,7 @@ mod tests {
                     for i in 0..1000 {
                         // Some stay the same for a while, and some are only written once.
                         let key = format!("{}-{}", writer, if i % 3 == 0 { i } else { i % 20 });
-                        engine.put(key.clone(), i.to_string()).await.unwrap();
+                        engine.put(key.clone(), i.to_string().into()).await.unwrap();
                         assert_eq!(read(&engine, &key).await, Some(i.to_string()));
                     }
                 })
@@ -2742,7 +2752,10 @@ mod tests {
         let used = || data_files(dir.path()).values().map(Vec::len).sum::<usize>();
         for i in 0..4000 {
             let value = "v".repeat(1000);
-            engine.put(format!("k{:04}", i), value).await.unwrap();
+            engine
+                .put(format!("k{:04}", i), value.into())
+                .await
+                .unwrap();
         }
         let old = engine.main().create_branch(named("old")).await.unwrap();
         for i in 0..4000 {
@@ -2779,7 +2792,7 @@ mod tests {
         let main = engine.main();
         for i in 0..101 {
             let value = "v".repeat(10_000);
-            main.put(format!("large{}", i), value).await.unwrap();
+            main.put(format!("large{}", i), value.into()).await.unwrap();
         }
         engine.settle().await;
         put_many(&main, "small", 101).await;
@@ -2810,7 +2823,10 @@ mod tests {
                 .create_branch(named(&format!("short{}", i)))
                 .await
                 .unwrap();
-            branch.put("small0".into(), i.to_string()).await.unwrap();
+            branch
+                .put("small0".into(), i.to_string().into())
+                .await
+                .unwrap();
             branch.merge(OnConflict::Fail).await.unwrap();
             branch.drop_branch().await.unwrap();
             engine.settle().await;
@@ -2835,7 +2851,10 @@ mod tests {
             async move {
                 for i in 0..110 {
                     let value = format!("{}{}", round, "v".repeat(size));
-                    engine.put(format!("{}{}", prefix, i), value).await.unwrap();
+                    engine
+                        .put(format!("{}{}", prefix, i), value.into())
+                        .await
+                        .unwrap();
                 }
             }
         };
@@ -2879,7 +2898,7 @@ mod tests {
         for round in 0..30 {
             for _ in 0..1000 {
                 let key = format!("k{:04}", rng.gen_range(0..5000));
-                engine.put(key, "v".repeat(100)).await.unwrap();
+                engine.put(key, "v".repeat(100).into()).await.unwrap();
             }
             let name = format!("b{}", round);
             let branch = engine.main().create_branch(named(&name)).await.unwrap();
@@ -2902,7 +2921,7 @@ mod tests {
         let engine = LsmEngine::open(dir.path()).unwrap();
         let write = |branch: &str, value: Option<&str>| {
             let branch = engine.branch(named(branch));
-            let value = value.map(str::to_string);
+            let value = value.map(Value::from);
             async move { branch.write("k".into(), value).await }
         };
         let main = engine.main();
@@ -2929,8 +2948,8 @@ mod tests {
         assert_eq!(read(&engine, "k").await, None);
     }
 
-    fn set(key: &str, value: &str) -> (String, Option<String>) {
-        (key.to_string(), Some(value.to_string()))
+    fn set(key: &str, value: &str) -> (String, Option<Value>) {
+        (key.to_string(), Some(value.into()))
     }
 
     async fn version(branch: &Branch, key: &str) -> Option<Version> {
@@ -3017,7 +3036,9 @@ mod tests {
                                 .as_ref()
                                 .and_then(Record::version)
                                 .map_or(Expected::Missing, Expected::Version);
-                            let count = found.map_or(0, |r| r.value.unwrap().parse().unwrap());
+                            let count = found.map_or(0, |r| {
+                                r.value.unwrap().as_text().unwrap().parse().unwrap()
+                            });
                             conditions.push((key.into(), expected));
                             changes.push(set(key, &(count + 1u32).to_string()));
                         }

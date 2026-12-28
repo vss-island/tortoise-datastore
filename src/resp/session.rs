@@ -334,15 +334,15 @@ impl<'a> Session<'a> {
             "PING" => {
                 let reply = match arguments.is_empty() {
                     true => Reply::Status("PONG"),
-                    false => arguments.text()?.into(),
+                    false => Reply::Bytes(arguments.bytes()?.to_vec()),
                 };
                 arguments.end()?;
                 Ok(reply)
             }
             "ECHO" => {
-                let text = arguments.text()?;
+                let bytes = arguments.bytes()?;
                 arguments.end()?;
-                Ok(text.into())
+                Ok(Reply::Bytes(bytes.to_vec()))
             }
             "QUIT" => {
                 self.quit = true;

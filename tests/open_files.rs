@@ -25,7 +25,10 @@ async fn works_with_more_branches_than_open_files() {
     for b in 0..200 {
         let branch = engine.main().create_branch(name(b)).await.unwrap();
         for k in 0..12 {
-            branch.put(format!("k{k}"), format!("{b}")).await.unwrap();
+            branch
+                .put(format!("k{k}"), format!("{b}").into())
+                .await
+                .unwrap();
         }
     }
     drop(engine);
@@ -35,7 +38,7 @@ async fn works_with_more_branches_than_open_files() {
     for b in 0..200 {
         for k in 0..12 {
             let found = engine.branch(name(b)).get(format!("k{k}")).await;
-            assert_eq!(found.unwrap().unwrap().value, Some(b.to_string()));
+            assert_eq!(found.unwrap().unwrap().value, Some(b.to_string().into()));
         }
     }
 }

@@ -5,7 +5,9 @@ mod client;
 use std::sync::Arc;
 
 use client::{command, Server};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{
+    AsyncBufReadExt, {AsyncReadExt, AsyncWriteExt},
+};
 
 #[tokio::test]
 async fn standard_commands_do_what_they_do_in_redis() {
@@ -54,11 +56,23 @@ async fn standard_commands_do_what_they_do_in_redis() {
     assert_eq!(client.read().await, "OK");
     client
         .0
-        .write_all(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n\xff\r\n")
+        .write_all(b"*3\r\n$3\r\nSET\r\n$1\r\n\xff\r\n$1\r\na\r\n")
         .await
         .unwrap();
     assert!(client.read().await.contains("UTF-8"));
     client.expect(&["GET", "a"], "\0").await;
+    let value = b"$6\r\n\xff\0\r\n\t\x80\r\n";
+    let set = [b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n", &value[..]].concat();
+    client.0.write_all(&set).await.unwrap();
+    assert_eq!(client.read().await, "OK");
+    let get = command(&["GET", "a"]).into_bytes();
+    let echo = [b"*2\r\n$4\r\nECHO\r\n", &value[..]].concat();
+    for request in [get, echo] {
+        client.0.write_all(&request).await.unwrap();
+        let mut answer = vec![0; value.len()];
+        client.0.read_exact(&mut answer).await.unwrap();
+        assert_eq!(answer, value);
+    }
     client.expect(&["QUIT"], "OK").await;
     assert_eq!(client.read().await, "closed");
 }

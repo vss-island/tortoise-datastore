@@ -130,10 +130,9 @@ impl Grant {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct TokenInfo {
     pub id: String,
-    #[serde(rename = "branch")]
     pub scope: Scope,
     pub access: Access,
     pub created_at: u64,
@@ -451,8 +450,7 @@ impl Caller {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct NewToken {
     pub branch: String,
     pub access: Access,

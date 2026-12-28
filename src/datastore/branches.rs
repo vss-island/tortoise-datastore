@@ -25,7 +25,7 @@ use super::name::BranchName;
 use super::scan::merge;
 use super::tables::{get_from, pick_merge, pick_stale, DataFile, FileList, Scan};
 use super::wal::{add_line, Entry, SavedState, VERSION};
-use super::Record;
+use super::{Record, Value};
 use crate::error::DatastoreError;
 use crate::Result;
 
@@ -58,7 +58,7 @@ impl State {
         get_from(&self.files, key, recent)
     }
 
-    pub fn value(&self, key: &str) -> Result<Option<String>> {
+    pub fn value(&self, key: &str) -> Result<Option<Value>> {
         Ok(self.get(key)?.and_then(|record| record.value))
     }
 
@@ -197,7 +197,7 @@ impl State {
 }
 
 fn size(record: &Record) -> u64 {
-    (record.key.len() + record.value.as_ref().map_or(0, String::len)) as u64
+    (record.key.len() + record.value.as_ref().map_or(0, |value| value.len())) as u64
 }
 
 /// A key whose value differs between a branch and what it was made from.
@@ -205,12 +205,12 @@ fn size(record: &Record) -> u64 {
 pub struct Change {
     pub key: String,
     /// `None` if the key did not exist.
-    pub before: Option<String>,
+    pub before: Option<Value>,
     /// `None` if the branch deleted the key.
-    pub after: Option<String>,
+    pub after: Option<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchInfo {
     pub name: BranchName,
     /// `None` for the main branch, and once the parent has been deleted.
