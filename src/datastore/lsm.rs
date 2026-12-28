@@ -989,7 +989,7 @@ mod tests {
             let engine = LsmEngine::open(dir.path()).unwrap();
             write_keys(&engine, count).await;
             drop(engine);
-            assert!(open_unbranched(&dir.path().join("sst")).is_err());
+            assert!(open_unbranched(&Folder::new(&dir.path().join("sst"), 8)).is_err());
         }
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
     }
