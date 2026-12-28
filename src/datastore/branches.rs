@@ -20,10 +20,11 @@ use serde::Serialize;
 use tracing::error;
 
 use super::folder::Folder;
+use super::ids::{BranchId, FileId};
 use super::name::BranchName;
 use super::scan::merge;
 use super::tables::{get_from, pick_merge, pick_stale, DataFile, FileList, Scan};
-use super::wal::{add_line, Entry, SavedState, MAIN, VERSION};
+use super::wal::{add_line, Entry, SavedState, VERSION};
 use super::Record;
 use crate::error::DatastoreError;
 use crate::Result;
@@ -45,9 +46,9 @@ pub struct State {
     inherited: usize,
     /// Bytes written since the branch was made or last moved its records to a file.
     written: u64,
-    /// The file that `recent` was last emptied into, 0 for none. States with the same number
-    /// have most of their recent records in common.
-    last_flush: u64,
+    /// The file that `recent` was last emptied into. States with the same one have most of their
+    /// recent records in common.
+    last_flush: Option<FileId>,
 }
 
 impl State {
@@ -218,9 +219,9 @@ pub struct BranchInfo {
 
 #[derive(Clone)]
 pub struct BranchData {
-    pub id: u64,
+    pub id: BranchId,
     pub name: BranchName,
-    pub parent: u64,
+    pub parent: BranchId,
     pub state: State,
     pub base: State,
 }
@@ -229,13 +230,13 @@ pub struct BranchData {
 #[derive(Clone)]
 pub struct Branches {
     folder: Folder,
-    by_id: OrdMap<u64, Arc<BranchData>>,
-    by_name: OrdMap<BranchName, u64>,
-    files: OrdMap<u64, FileUse>,
+    by_id: OrdMap<BranchId, Arc<BranchData>>,
+    by_name: OrdMap<BranchName, BranchId>,
+    files: OrdMap<FileId, FileUse>,
     /// Files that no branch has used since the last call to `take_unused`.
     unused: Vec<Arc<DataFile>>,
-    pub next_branch: u64,
-    pub next_file: u64,
+    pub next_branch: BranchId,
+    pub next_file: FileId,
 }
 
 #[derive(Clone)]
@@ -249,29 +250,29 @@ impl Branches {
     /// Only an empty main branch.
     pub fn new(folder: &Folder) -> Branches {
         let main = BranchData {
-            id: MAIN,
+            id: BranchId::MAIN,
             name: BranchName::main(),
-            parent: MAIN,
+            parent: BranchId::MAIN,
             state: State::default(),
             base: State::default(),
         };
         Branches {
             folder: folder.clone(),
-            by_name: OrdMap::unit(main.name.clone(), MAIN),
-            by_id: OrdMap::unit(MAIN, Arc::new(main)),
+            by_name: OrdMap::unit(main.name.clone(), BranchId::MAIN),
+            by_id: OrdMap::unit(BranchId::MAIN, Arc::new(main)),
             files: OrdMap::new(),
             unused: Vec::new(),
-            next_branch: 1,
-            next_file: 1,
+            next_branch: BranchId::MAIN.next(),
+            next_file: FileId::FIRST,
         }
     }
 
     /// Gives the main branch the files of a store from a version without branches.
     pub fn adopt(&mut self, files: Vec<Arc<DataFile>>) -> Result<()> {
-        self.next_file = files.last().map_or(1, |file| file.id + 1);
+        self.next_file = files.last().map_or(FileId::FIRST, |file| file.id.next());
         let files = Arc::new(files);
         self.hold(&files);
-        self.branch_mut(MAIN)?.state.files = files;
+        self.branch_mut(BranchId::MAIN)?.state.files = files;
         Ok(())
     }
 
@@ -282,7 +283,7 @@ impl Branches {
             .ok_or_else(|| DatastoreError::NoBranch(name.to_string()))
     }
 
-    pub fn by_id(&self, id: u64) -> Option<&Arc<BranchData>> {
+    pub fn by_id(&self, id: BranchId) -> Option<&Arc<BranchData>> {
         self.by_id.get(&id)
     }
 
@@ -290,7 +291,7 @@ impl Branches {
     pub fn list(&self) -> Vec<BranchInfo> {
         let parent = |branch: &BranchData| {
             let parent = self.by_id.get(&branch.parent)?;
-            (branch.id != MAIN).then(|| parent.name.clone())
+            (branch.id != BranchId::MAIN).then(|| parent.name.clone())
         };
         self.by_name
             .values()
@@ -302,7 +303,7 @@ impl Branches {
             .collect()
     }
 
-    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+    pub fn ids(&self) -> impl Iterator<Item = BranchId> + '_ {
         self.by_id.keys().copied()
     }
 
@@ -315,7 +316,7 @@ impl Branches {
         self.files.values().map(|used| used.file.table().size())
     }
 
-    pub fn uses_file(&self, id: u64) -> bool {
+    pub fn uses_file(&self, id: FileId) -> bool {
         self.files.contains_key(&id)
     }
 
@@ -324,7 +325,7 @@ impl Branches {
         self.files.values().map(|used| &used.file)
     }
 
-    pub fn has_file(&self, id: u64) -> bool {
+    pub fn has_file(&self, id: FileId) -> bool {
         self.files.contains_key(&id)
     }
 
@@ -343,7 +344,7 @@ impl Branches {
         std::mem::take(&mut self.unused)
     }
 
-    fn branch_mut(&mut self, id: u64) -> Result<&mut BranchData> {
+    fn branch_mut(&mut self, id: BranchId) -> Result<&mut BranchData> {
         self.by_id
             .get_mut(&id)
             .map(Arc::make_mut)
@@ -351,8 +352,8 @@ impl Branches {
     }
 
     /// Finds a file by number. While the log is read, the file is opened later.
-    fn file(&mut self, id: u64) -> Arc<DataFile> {
-        self.next_file = self.next_file.max(id + 1);
+    fn file(&mut self, id: FileId) -> Arc<DataFile> {
+        self.next_file = self.next_file.max(id.next());
         match self.files.get(&id) {
             Some(used) => used.file.clone(),
             None => Arc::new(DataFile::unopened(&self.folder, id)),
@@ -389,7 +390,7 @@ impl Branches {
         match entry {
             Entry::Create { id, name, parent } => {
                 let state = self.branch_mut(parent)?.state.for_child();
-                self.next_branch = self.next_branch.max(id + 1);
+                self.next_branch = self.next_branch.max(id.next());
                 self.insert(BranchData {
                     id,
                     name,
@@ -448,7 +449,7 @@ impl Branches {
     }
 
     /// Replaces the recent records of the branch, except the `newer` ones, with the file.
-    fn flush(&mut self, branch: u64, file: u64, newer: &[String]) -> Result<()> {
+    fn flush(&mut self, branch: BranchId, file: FileId, newer: &[String]) -> Result<()> {
         self.branch_mut(branch)?;
         let file = self.file(file);
         self.hold(std::slice::from_ref(&file));
@@ -460,7 +461,7 @@ impl Branches {
             .collect();
         let mut files = state.files.to_vec();
         *state = State {
-            last_flush: file.id,
+            last_flush: Some(file.id),
             files: {
                 files.push(file);
                 Arc::new(files)
@@ -481,7 +482,7 @@ impl Branches {
 
     /// Puts the file `with` in the place of `old` wherever these are listed next to each
     /// other. A branch that has only some of them keeps those.
-    fn replace(&mut self, old: &[u64], with: u64) -> Result<()> {
+    fn replace(&mut self, old: &[FileId], with: FileId) -> Result<()> {
         let with = self.file(with);
         // Lists are shared, so replace each only once and keep sharing the result.
         let mut replaced: HashMap<*const Vec<Arc<DataFile>>, Option<FileList>> = HashMap::new();
@@ -524,13 +525,13 @@ impl Branches {
     }
 
     /// Whether no branch has files before this run, so that its delete markers hide nothing.
-    pub fn is_oldest_run(&self, files: &[u64]) -> bool {
+    pub fn is_oldest_run(&self, files: &[FileId]) -> bool {
         self.lists()
             .filter_map(|list| find_run(list, files))
             .all(|start| start == 0)
     }
 
-    pub fn has_run(&self, files: &[u64]) -> bool {
+    pub fn has_run(&self, files: &[FileId]) -> bool {
         self.lists().any(|list| find_run(list, files).is_some())
     }
 
@@ -542,7 +543,7 @@ impl Branches {
 
     /// Files of the branch to merge into one. With the position of the newer ones if that is
     /// only worth it if these replace much of the others, see `is_stale`.
-    pub fn pick_merge(&self, branch: u64) -> Option<(Vec<Arc<DataFile>>, Option<usize>)> {
+    pub fn pick_merge(&self, branch: BranchId) -> Option<(Vec<Arc<DataFile>>, Option<usize>)> {
         let files = &self.by_id.get(&branch)?.state.files;
         let sizes: Vec<u64> = files.iter().map(|file| file.table().size()).collect();
         let counts: Vec<u64> = files.iter().map(|file| file.table().count()).collect();
@@ -555,7 +556,7 @@ impl Branches {
         // Most of the time there is nothing to merge, so check that first. It is cheap.
         pick(&vec![false; sizes.len()])?;
 
-        let positions: HashMap<u64, usize> =
+        let positions: HashMap<FileId, usize> =
             files.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
         let mut seen = std::collections::HashSet::new();
         let mut split = vec![false; files.len()];
@@ -697,7 +698,7 @@ impl Branches {
                             last_flush: from.last_flush,
                         })
                     };
-                    needs_main &= id != MAIN;
+                    needs_main &= id != BranchId::MAIN;
                     let (state, base) = (restore(state)?, restore(base)?);
                     branches.insert(BranchData {
                         id,
@@ -724,22 +725,22 @@ impl Branches {
     /// Checks that the counts match the lists, as a test of everything that changes them.
     #[cfg(test)]
     pub fn check_file_uses(&self) {
-        let mut counts: std::collections::BTreeMap<u64, usize> = Default::default();
+        let mut counts: std::collections::BTreeMap<FileId, usize> = Default::default();
         for file in self.lists().flat_map(|list| list.iter()) {
             *counts.entry(file.id).or_default() += 1;
         }
-        let kept: std::collections::BTreeMap<u64, usize> =
+        let kept: std::collections::BTreeMap<FileId, usize> =
             self.files.iter().map(|(id, f)| (*id, f.count)).collect();
         assert_eq!(kept, counts);
     }
 
     #[cfg(test)]
-    pub fn file_ids(&self) -> Vec<u64> {
+    pub fn file_ids(&self) -> Vec<FileId> {
         self.files.keys().copied().collect()
     }
 }
 
-fn find_run(list: &[Arc<DataFile>], run: &[u64]) -> Option<usize> {
+fn find_run(list: &[Arc<DataFile>], run: &[FileId]) -> Option<usize> {
     let start = list.iter().position(|file| Some(&file.id) == run.first())?;
     let found = list.get(start..start + run.len())?;
     found
@@ -827,14 +828,14 @@ struct Saver {
     recents: Vec<Recent>,
     recents_from: Vec<Option<usize>>,
     /// The last saved records for a branch, or its children's bases, and a `last_flush`.
-    near: HashMap<(u64, u64), usize>,
+    near: HashMap<(BranchId, Option<FileId>), usize>,
     /// The same for any branch.
-    any: HashMap<u64, usize>,
+    any: HashMap<Option<FileId>, usize>,
 }
 
 impl Saver {
     /// `owner` is the branch that the state was at some moment the state of.
-    fn state(&mut self, state: &State, owner: u64) -> Result<SavedState> {
+    fn state(&mut self, state: &State, owner: BranchId) -> Result<SavedState> {
         Ok(SavedState {
             files: self.files(&state.files)?,
             recent: self.recent(state, owner)?,
@@ -855,7 +856,7 @@ impl Saver {
         Ok(id)
     }
 
-    fn recent(&mut self, state: &State, owner: u64) -> Result<usize> {
+    fn recent(&mut self, state: &State, owner: BranchId) -> Result<usize> {
         let near = (owner, state.last_flush);
         let from = self
             .near

@@ -4,6 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use super::ids::FileId;
+
 /// The folder of the data files, and the few of them that are open right now.
 ///
 /// Branches with many changes have files of their own, so there can be far more files than
@@ -25,7 +27,7 @@ impl Folder {
         }
     }
 
-    pub fn path_of(&self, id: u64) -> PathBuf {
+    pub fn path_of(&self, id: FileId) -> PathBuf {
         self.path.join(format!("{}.sst", id))
     }
 }
@@ -83,7 +85,7 @@ pub struct OpenFiles {
 #[derive(Default)]
 struct State {
     /// By number, with the time of the last use.
-    files: HashMap<u64, (Arc<File>, u64)>,
+    files: HashMap<FileId, (Arc<File>, u64)>,
     /// Goes up by one with each use.
     now: u64,
 }
@@ -91,7 +93,7 @@ struct State {
 impl OpenFiles {
     /// Opens the file, unless it still is. A read keeps the file open until it drops it, so
     /// the limit can be exceeded by the number of reads going on.
-    pub fn get(&self, id: u64, path: &Path) -> io::Result<Arc<File>> {
+    pub fn get(&self, id: FileId, path: &Path) -> io::Result<Arc<File>> {
         if let Some(file) = self.find(id) {
             return Ok(file);
         }
@@ -111,7 +113,7 @@ impl OpenFiles {
         Ok(file)
     }
 
-    fn find(&self, id: u64) -> Option<Arc<File>> {
+    fn find(&self, id: FileId) -> Option<Arc<File>> {
         let mut state = self.state.lock().unwrap();
         state.now += 1;
         let now = state.now;
@@ -120,7 +122,7 @@ impl OpenFiles {
         Some(file.clone())
     }
 
-    pub fn close(&self, id: u64) {
+    pub fn close(&self, id: FileId) {
         self.state.lock().unwrap().files.remove(&id);
     }
 
@@ -138,22 +140,25 @@ mod tests {
     fn closes_the_file_that_was_used_least_recently() {
         let dir = tempfile::tempdir().unwrap();
         let folder = Folder::new(dir.path(), 2);
-        for id in 1..=3 {
+        for id in (1..=3).map(FileId::new) {
             File::create(folder.path_of(id)).unwrap();
         }
-        let get = |id| folder.open_files.get(id, &folder.path_of(id));
+        let get = |id| {
+            let id = FileId::new(id);
+            folder.open_files.get(id, &folder.path_of(id))
+        };
         for id in [1, 2, 1, 3] {
             get(id).unwrap();
         }
         assert_eq!(folder.open_files.count(), 2);
         // Only a file that is still open can be read once it is gone.
-        for id in 1..=3 {
+        for id in (1..=3).map(FileId::new) {
             std::fs::remove_file(folder.path_of(id)).unwrap();
         }
         assert!(get(1).is_ok());
         assert!(get(2).is_err());
         assert!(get(3).is_ok());
-        folder.open_files.close(3);
+        folder.open_files.close(FileId::new(3));
         assert!(get(3).is_err());
     }
 }
