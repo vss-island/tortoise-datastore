@@ -526,7 +526,8 @@ fn parse_range(arguments: &mut Arguments) -> Result<Action, Failure> {
 }
 
 /// Deletes some of what is left of sets with this name that were dropped, from the key `start` on.
-/// Nothing finds that any more, so it can be done in several steps. Returns where to go on.
+/// Nothing finds that any more, so it can be done in several steps. A set that is made meanwhile
+/// has a generation that no key had before, so nothing of it is deleted. Returns where to go on.
 pub async fn remove_dropped(
     set: &SetName,
     start: Option<String>,
@@ -542,9 +543,7 @@ pub async fn remove_dropped(
         };
         let Definition { generation, shape } = Definition::from_value(&definition)?;
         let is_left_over = |key: &str| match ReservedKey::parse(key) {
-            Some(ReservedKey::Vector { generation: of, .. }) => {
-                of < generation || (of == generation && shape.is_none())
-            }
+            Some(ReservedKey::Vector { generation: of, .. }) => of != generation || shape.is_none(),
             _ => false,
         };
         let (start, end) = key_range(Some(set.all_vectors()), start, None);
