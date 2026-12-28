@@ -10,6 +10,7 @@ mod metrics;
 mod parser;
 mod reply;
 mod session;
+mod vectors;
 
 use std::future::{poll_fn, Future};
 use std::io;
@@ -22,7 +23,7 @@ use std::time::Duration;
 use openssl::ssl::{Ssl, SslAcceptor};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{lookup_host, TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tokio_openssl::SslStream;
@@ -37,6 +38,8 @@ pub use metrics::RespMetrics;
 const MAX_TRANSACTION_BYTES: usize = 128 * 1024 * 1024;
 /// The same for all large commands that are arriving or being answered.
 const MAX_ARRIVING_BYTES: usize = 256 * 1024 * 1024;
+/// Searches that are running or waiting.
+const MAX_SEARCHES_PER_CORE: usize = 64;
 const TLS_TIMEOUT: Duration = Duration::from_secs(10);
 /// A client that has been silent for this long is asked whether it is still there, so that the
 /// connections of machines that vanished don't stay open.
@@ -64,6 +67,30 @@ struct Shared {
     /// One permit for each byte, like `arriving`.
     transactions: Semaphore,
     arriving: Semaphore,
+    searches: Searches,
+}
+
+/// Going through a whole set of vectors keeps a processor core busy. So only as many do so at
+/// once as there are cores, and the others wait, but not too many.
+struct Searches {
+    running: Semaphore,
+    accepted: Semaphore,
+}
+
+impl Searches {
+    fn new() -> Searches {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        Searches {
+            running: Semaphore::new(cores),
+            accepted: Semaphore::new(cores * MAX_SEARCHES_PER_CORE),
+        }
+    }
+
+    /// Waits for its turn. `None` if too many are waiting already.
+    async fn start(&self) -> Option<[SemaphorePermit<'_>; 2]> {
+        let accepted = self.accepted.try_acquire().ok()?;
+        Some([self.running.acquire().await.ok()?, accepted])
+    }
 }
 
 pub struct RespServer {
@@ -112,6 +139,7 @@ impl RespServer {
             backups: store.backups,
             transactions: Semaphore::new(MAX_TRANSACTION_BYTES),
             arriving: Semaphore::new(MAX_ARRIVING_BYTES),
+            searches: Searches::new(),
         });
         let mut clients = JoinSet::new();
         let mut stopped = pin!(async {

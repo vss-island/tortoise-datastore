@@ -13,10 +13,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tortoise_datastore::{Edit, LsmEngine, OnConflict, Options, Update};
+use tortoise_datastore::{
+    Attributes, Definition, Distance, Edit, Element, LsmEngine, Nearest, OnConflict, Options,
+    SetName, Shape, Update, Vector, VectorSet,
+};
 
 fn folder() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats")
@@ -68,7 +72,7 @@ fn copy(from: &Path, to: &Path) {
 
 #[tokio::test]
 async fn reads_the_stores_of_earlier_versions() {
-    let mut stores = 0;
+    let (mut stores, mut with_vectors) = (0, 0);
     for store in fs::read_dir(folder()).unwrap() {
         let store = store.unwrap().path();
         let expected = fs::read_to_string(store.join("expected.json")).unwrap();
@@ -78,6 +82,7 @@ async fn reads_the_stores_of_earlier_versions() {
 
         let engine = LsmEngine::open_with(dir.path(), options()).unwrap();
         assert_eq!(contents(&engine).await, expected, "{}", store.display());
+        with_vectors += usize::from(check_vectors(&engine));
         // Changes enough to write new files and a new log.
         for i in 0..400 {
             let key = format!("new{:03}", i);
@@ -91,9 +96,10 @@ async fn reads_the_stores_of_earlier_versions() {
         drop(engine);
         let engine = LsmEngine::open_with(dir.path(), options()).unwrap();
         assert_eq!(contents(&engine).await, expected, "{}", store.display());
+        check_vectors(&engine);
         stores += 1;
     }
-    assert!(stores >= 14);
+    assert!(stores >= 17 && with_vectors >= 2);
 }
 
 #[tokio::test]
@@ -107,6 +113,57 @@ async fn write_stores() {
     };
     write(&folder().join(format!("{}-long-log", name)), long_log).await;
     write_emptied(&folder().join(format!("{}-emptied", name))).await;
+}
+
+fn vector(i: usize) -> Vector {
+    let angle = i as f32 * 0.03;
+    Vector::new(vec![angle.cos(), angle.sin()]).unwrap()
+}
+
+/// 90 vectors in the second set with this name.
+async fn put_vectors(branch: tortoise_datastore::Branch) {
+    let name: SetName = "set".parse().unwrap();
+    let shape = Shape {
+        dimensions: 2,
+        distance: Distance::Cosine,
+    };
+    let first = Definition::next(None, shape);
+    for definition in [first, first.dropped(), Definition::next(Some(first), shape)] {
+        let value = definition.to_value();
+        branch.put(name.key(), value).await.unwrap();
+        let Some(set) = VectorSet::new(name.clone(), definition) else {
+            continue;
+        };
+        for i in 0..90 {
+            let element = Element {
+                vector: vector(i),
+                attributes: Attributes::new(format!("{{\"i\":{i}}}")).unwrap(),
+            };
+            let key = set.key(&format!("element{i:03}")).unwrap();
+            branch.put(key, element.to_value()).await.unwrap();
+        }
+    }
+}
+
+/// Returns false if the store is from before there were vectors.
+fn check_vectors(engine: &LsmEngine) -> bool {
+    let branch = engine.branch("vectors".parse().unwrap());
+    let Ok(snapshot) = branch.snapshot() else {
+        return false;
+    };
+    let stop = AtomicBool::new(false);
+    let set = snapshot.vector_set("set".parse().unwrap()).unwrap();
+    let set = set.expect("the branch has the set");
+    assert_eq!(snapshot.count_vectors(&set, &stop).unwrap(), 90);
+    let query = Nearest {
+        vector: vector(40),
+        count: 1,
+        min_score: None,
+        filter: Some(".i < 100".parse().unwrap()),
+    };
+    let hits = snapshot.nearest(&set, &query, &stop).unwrap();
+    assert_eq!(hits[0].element, "element040");
+    true
 }
 
 async fn write_emptied(store: &Path) {
@@ -191,6 +248,8 @@ async fn write(store: &Path, options: Options) {
                 .unwrap();
         }
     }
+    let vectors = main.create_branch("vectors".parse().unwrap()).await;
+    put_vectors(vectors.unwrap()).await;
     // The last changes are only in the log.
     put(main.clone(), "last", (100..110).collect()).await;
     main.delete("key001".into()).await.unwrap();

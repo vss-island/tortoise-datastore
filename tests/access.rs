@@ -19,7 +19,7 @@ enum Needs {
 
 /// Every command that uses data, on the branch "mine", and the least that a token has to allow
 /// for it. The last ones are about another branch.
-const COMMANDS: [(&[&str], Needs); 28] = [
+const COMMANDS: [(&[&str], Needs); 41] = [
     (&["GET", "a"], Needs::Read),
     (&["MGET", "a"], Needs::Read),
     (&["EXISTS", "a"], Needs::Read),
@@ -33,6 +33,19 @@ const COMMANDS: [(&[&str], Needs); 28] = [
     (&["KV.SET", "a", "1"], Needs::Write),
     (&["KV.DEL", "a"], Needs::Write),
     (&["KV.UPDATE", "SET", "a", "1"], Needs::Write),
+    (&["VSIM", "s", "ELE", "a"], Needs::Read),
+    (&["VCARD", "s"], Needs::Read),
+    (&["VDIM", "s"], Needs::Read),
+    (&["VEMB", "s", "a"], Needs::Read),
+    (&["VGETATTR", "s", "a"], Needs::Read),
+    (&["VINFO", "s"], Needs::Read),
+    (&["VISMEMBER", "s", "a"], Needs::Read),
+    (&["VRANGE", "s", "-", "+"], Needs::Read),
+    (&["VEC.LIST"], Needs::Read),
+    (&["VADD", "s", "VALUES", "1", "1", "a"], Needs::Write),
+    (&["VSETATTR", "s", "a", "{}"], Needs::Write),
+    (&["VREM", "s", "a"], Needs::Write),
+    (&["VEC.DROP", "s"], Needs::Write),
     (&["BRANCH.USE", "mine"], Needs::Read),
     (&["BRANCH.CHANGES", "mine"], Needs::Read),
     (&["BRANCH.LIST"], Needs::ReadAll),

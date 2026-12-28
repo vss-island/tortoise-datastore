@@ -97,7 +97,8 @@ impl Client {
                 let mut text = vec![0; rest.parse::<usize>().unwrap() + 2];
                 self.0.read_exact(&mut text).await.unwrap();
                 text.truncate(text.len() - 2);
-                String::from_utf8(text).unwrap()
+                // The numbers of vectors, for example, aren't text.
+                String::from_utf8_lossy(&text).into_owned()
             }
             "*" | "%" => {
                 let each = if kind == "%" { 2 } else { 1 };

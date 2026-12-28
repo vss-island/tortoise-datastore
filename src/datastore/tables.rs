@@ -543,7 +543,7 @@ mod tests {
 
     /// So few open files that nearly every read has to open one.
     fn folder(dir: &TempDir) -> Folder {
-        Folder::new(dir.path(), 2)
+        Folder::new(dir.path(), 2, 0)
     }
 
     type Model = BTreeMap<String, Record>;
