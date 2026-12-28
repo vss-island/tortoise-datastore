@@ -1847,7 +1847,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         for i in 0..2000 {
-            engine.put("k".into(), i.to_string().into()).await.unwrap();
+            engine.put(to_key("k"), i.to_string().into()).await.unwrap();
         }
         drop(engine);
         let len = || fs::metadata(dir.path().join("wal.log")).unwrap().len();
