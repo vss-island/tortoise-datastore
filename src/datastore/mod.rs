@@ -16,6 +16,7 @@ pub struct Record {
 mod index;
 mod lsm;
 mod memtable;
+mod wal;
 
 pub use self::index::Index;
 pub use self::lsm::LsmEngine;
