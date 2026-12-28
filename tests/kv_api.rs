@@ -4,9 +4,9 @@ use actix_web::{
     web::Data,
     App,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use tempfile::TempDir;
-use tortoise_datastore::{delete_key, get_key, put_key, scan_keys, LsmEngine};
+use tortoise_datastore::{configure, LsmEngine};
 
 fn new_store() -> (TempDir, LsmEngine) {
     let dir = tempfile::tempdir().unwrap();
@@ -19,10 +19,7 @@ macro_rules! app {
         init_service(
             App::new()
                 .app_data(Data::new($engine.clone()))
-                .service(scan_keys)
-                .service(get_key)
-                .service(put_key)
-                .service(delete_key),
+                .configure(configure),
         )
         .await
     };
@@ -145,6 +142,120 @@ async fn scans_by_range_prefix_and_page() {
     }
 }
 
+/// What an agent does: try something in branches, compare, keep one and drop the rest.
+#[actix_web::test]
+async fn try_changes_in_branches_then_merge_or_drop() {
+    let (_dir, engine) = new_store();
+    let app = app!(engine);
+    for key in ["a", "b", "c"] {
+        send!(app, put, &format!("/kv/{}", key), "old");
+    }
+    let response = send!(app, put, "/branches/try-1");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body: Value = read_body_json(response).await;
+    assert_eq!(body, json!({"name": "try-1", "parent": "main"}));
+    assert_eq!(
+        send!(app, put, "/branches/try-1").status(),
+        StatusCode::CONFLICT
+    );
+    send!(app, put, "/branches/try-2?from=try-1");
+
+    send!(app, put, "/branches/try-1/kv/a", "new");
+    send!(app, delete, "/branches/try-1/kv/b");
+    send!(app, put, "/branches/try-1/kv/x/y%20z", "added");
+    assert_eq!(
+        read_body(send!(app, get, "/branches/try-1/kv/x/y%20z")).await,
+        "added"
+    );
+    // Neither main nor the other branch sees any of it.
+    for uri in ["/kv", "/branches/main/kv", "/branches/try-2/kv"] {
+        assert_eq!(scan!(app, uri).0, ["a", "b", "c"], "{}", uri);
+    }
+    assert_eq!(scan!(app, "/branches/try-1/kv").0, ["a", "c", "x/y z"]);
+
+    let changes: Value = read_body_json(send!(app, get, "/branches/try-1/changes?limit=2")).await;
+    assert_eq!(
+        changes,
+        json!({
+            "items": [
+                {"key": "a", "before": "old", "after": "new"},
+                {"key": "b", "before": "old", "after": null},
+            ],
+            "next": "x/y z",
+        })
+    );
+    let changes: Value =
+        read_body_json(send!(app, get, "/branches/try-1/changes?start=x/y%20z")).await;
+    assert_eq!(changes["items"][0]["after"], "added");
+    assert_eq!(changes["next"], Value::Null);
+
+    // Main changed too. Only the key that both changed is in the way.
+    send!(app, put, "/kv/a", "other");
+    send!(app, put, "/kv/c", "kept");
+    let response = send!(app, post, "/branches/try-1/merge");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value = read_body_json(response).await;
+    assert_eq!(
+        body,
+        json!({"conflicts": [{"key": "a", "base": "old", "branch": "new", "parent": "other"}]})
+    );
+    assert_eq!(scan!(app, "/kv").0, ["a", "b", "c"]);
+
+    let response = send!(app, post, "/branches/try-1/merge?on_conflict=branch");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = read_body_json(response).await;
+    assert_eq!(body, json!({"merged": 3}));
+    assert_eq!(scan!(app, "/kv").0, ["a", "c", "x/y z"]);
+    assert_eq!(read_body(send!(app, get, "/kv/a")).await, "new");
+    assert_eq!(read_body(send!(app, get, "/kv/c")).await, "kept");
+
+    assert_eq!(
+        send!(app, delete, "/branches/try-1").status(),
+        StatusCode::NO_CONTENT
+    );
+    let list: Value = read_body_json(send!(app, get, "/branches")).await;
+    assert_eq!(
+        list["items"],
+        json!([{"name": "main", "parent": null}, {"name": "try-2", "parent": null}])
+    );
+    assert_eq!(scan!(app, "/branches/try-2/kv").0, ["a", "b", "c"]);
+    assert_eq!(
+        send!(app, post, "/branches/try-2/merge").status(),
+        StatusCode::CONFLICT
+    );
+}
+
+#[actix_web::test]
+async fn reports_wrong_uses_of_branches() {
+    let (_dir, engine) = new_store();
+    let app = app!(engine);
+    for uri in [
+        "/branches/no/kv",
+        "/branches/no/kv/a",
+        "/branches/no/changes",
+    ] {
+        let response = send!(app, get, uri);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(read_body(response).await, "There is no branch named no");
+    }
+    for response in [
+        send!(app, put, "/branches/no/kv/a", "v"),
+        send!(app, delete, "/branches/no"),
+        send!(app, post, "/branches/no/merge"),
+        send!(app, put, "/branches/b?from=no"),
+    ] {
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    for response in [
+        send!(app, put, "/branches/a%20b"),
+        send!(app, delete, "/branches/main"),
+        send!(app, post, "/branches/main/merge"),
+        send!(app, post, "/branches/main/merge?on_conflict=x"),
+    ] {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
 #[actix_web::test]
 async fn rejects_keys_that_are_not_text() {
     let (_dir, engine) = new_store();
@@ -152,7 +263,7 @@ async fn rejects_keys_that_are_not_text() {
     // What invalid bytes turn into if they are replaced instead of rejected.
     let replaced = "/kv/a%EF%BF%BD";
     send!(app, put, replaced, "kept");
-    for uri in ["/kv/a%FF", "/kv/a%FE", "/kv/a%C3"] {
+    for uri in ["/kv/a%FF", "/kv/a%FE", "/branches/main/kv/a%C3"] {
         for response in [
             send!(app, put, uri, "v"),
             send!(app, get, uri),

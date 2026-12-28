@@ -1,116 +1,259 @@
-use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
 use std::ops::Bound;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{mpsc, oneshot, Mutex};
-use tracing::{error, info};
+use serde::Serialize;
+use tokio::sync::{mpsc, oneshot};
+use tracing::{error, info, warn};
 
-use super::memtable::MemTable;
-use super::scan::merge;
-use super::wal::{sync_parent_dir, to_lines, Wal};
-use crate::datastore::{Record, TableSet};
+use super::branches::{BranchData, BranchInfo, Branches, Change, State, MAIN_NAME};
+use super::tables::{
+    clear_unused_files, has_guard, merge_files, open_unbranched, remove_temporary_files,
+    write_guard, write_table, DataFile,
+};
+use super::wal::{add_line, sync_parent_dir, Entry, Wal, MAIN};
+use crate::datastore::Record;
 use crate::error::DatastoreError;
 use crate::Result;
 
-/// The memtable is flushed once it holds more records than this.
-const BLOCK_SIZE: usize = 1000;
-/// Overwriting the same few keys grows the log but not the memtable, so the log
-/// size triggers a flush as well.
-const MAX_WAL_BYTES: u64 = 64 * 1024 * 1024;
-/// The most records that share one sync.
+/// The most commands that share one sync.
 const MAX_BATCH: usize = 1024;
 
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// A branch moves its recent records to a data file once it has added more than this.
+    pub max_recent_records: usize,
+    /// The same for the bytes written, because overwriting the same few keys adds none.
+    pub max_recent_bytes: u64,
+    /// The log is rewritten, to hold only the current state, once it has grown by this much
+    /// and by twice that state.
+    pub max_log_growth: u64,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            max_recent_records: 1000,
+            max_recent_bytes: 64 * 1024 * 1024,
+            max_log_growth: 4 * 1024 * 1024,
+        }
+    }
+}
+
+/// A key-value store with branches. Its own `get`, `scan`, `put` and `delete` work on the
+/// main branch, and `branch` gives access to any other.
 #[derive(Clone)]
 pub struct LsmEngine {
     writer: Arc<WriterHandle>,
-    memtable: Arc<Mutex<MemTable>>,
-    tables: Arc<TableSet>,
+    branches: Arc<RwLock<Branches>>,
+}
+
+/// One branch of the store, found by its name each time it is used.
+#[derive(Clone)]
+pub struct Branch {
+    engine: LsmEngine,
+    name: String,
+}
+
+/// What a merge does with a key that both branches changed, to different values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnConflict {
+    /// Merge nothing, and report all such keys.
+    Fail,
+    UseBranch,
+    UseParent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Merged {
+    /// How many keys changed in the parent.
+    Done(usize),
+    /// Nothing was merged, because of these keys.
+    Conflicts(Vec<Conflict>),
+}
+
+/// The values of a key that both branches changed. `None` means that the key doesn't exist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Conflict {
+    pub key: String,
+    /// When the branch was made or last merged.
+    pub base: Option<String>,
+    pub branch: Option<String>,
+    pub parent: Option<String>,
 }
 
 /// Stops the writer thread when the last engine is dropped, and waits for it. Else it
 /// could still be changing files while the same directory is opened again.
 struct WriterHandle {
-    writes: Option<mpsc::UnboundedSender<PendingWrite>>,
-    thread: Option<thread::JoinHandle<()>>,
+    commands: mpsc::UnboundedSender<Command>,
+    thread: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    /// Held so that a second process can't open the same folder.
+    _lock: Option<File>,
 }
 
 impl Drop for WriterHandle {
     fn drop(&mut self) {
-        drop(self.writes.take());
+        self.stop.store(true, SeqCst);
+        let _ = self.commands.send(Command::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-struct PendingWrite {
-    operation: Operation,
-    /// Receives whether anything was written.
-    done: oneshot::Sender<Result<bool>>,
-}
+type Answer<T> = oneshot::Sender<Result<T>>;
 
-enum Operation {
-    /// Replaces whatever the key holds.
-    Put { key: String, value: String },
-    /// Deletes the key, or does nothing if it holds no live value.
-    Delete { key: String },
+enum Command {
+    /// Sets the key, or deletes it if there is no value. Answers whether anything changed:
+    /// deleting does nothing if the key holds no live value.
+    Write {
+        branch: String,
+        key: String,
+        value: Option<String>,
+        answer: Answer<bool>,
+    },
+    Create {
+        name: String,
+        parent: String,
+        answer: Answer<()>,
+    },
+    Merge {
+        name: String,
+        on_conflict: OnConflict,
+        answer: Answer<Merged>,
+    },
+    Drop {
+        name: String,
+        answer: Answer<()>,
+    },
+    /// A merge of data files has ended.
+    Compacted {
+        branch: u64,
+        inputs: Vec<u64>,
+        output: Result<Option<DataFile>>,
+    },
+    Stop,
+    /// Answers once no merge of data files is running or due.
+    #[cfg(test)]
+    Settle(oneshot::Sender<()>),
 }
 
 impl LsmEngine {
     pub fn open(path: impl Into<PathBuf>) -> Result<LsmEngine> {
-        let path = path.into();
-        let sst_dir = path.join("sst");
-        fs::create_dir_all(&sst_dir)?;
-        sync_parent_dir(&sst_dir)?;
-
-        // Takes the lock on the folder, so it must come before anything that reads or
-        // repairs the log. Another engine may still be appending to it.
-        let tables = TableSet::open(sst_dir)?;
-        let (wal, records) = Wal::open(&path.join("wal.log"))?;
-        let mut memtable = MemTable::new(Vec::new(), 0);
-        for record in records {
-            memtable.set(record);
-        }
-        info!("Restored {} records from the log", memtable.len());
-        LsmEngine::start(wal, memtable, tables)
+        LsmEngine::open_with(path, Options::default())
     }
 
-    fn start(wal: Wal, memtable: MemTable, tables: TableSet) -> Result<LsmEngine> {
-        let (writes, queue) = mpsc::unbounded_channel();
-        let memtable = Arc::new(Mutex::new(memtable));
-        let tables = Arc::new(tables);
+    pub fn open_with(path: impl Into<PathBuf>, options: Options) -> Result<LsmEngine> {
+        let path = path.into();
+        let dir = path.join("sst");
+        fs::create_dir_all(&dir)?;
+        sync_parent_dir(&dir)?;
+        let lock = File::create(dir.join("LOCK"))?;
+        lock.try_lock().map_err(std::io::Error::from)?;
+        remove_temporary_files(&dir)?;
+
+        // Takes the lock above first, because this can repair the log, and another engine may
+        // still be appending to it.
+        let log = path.join("wal.log");
+        let (mut wal, contents) = Wal::open(&log)?;
+        let mut branches = if contents.without_branches {
+            if has_guard(&dir) {
+                return Err(DatastoreError::Corrupt(format!(
+                    "{} is lost or empty, and only it says which files belong to which branch",
+                    log.display()
+                )));
+            }
+            let mut branches = Branches::new(&dir);
+            branches.adopt(open_unbranched(&dir)?)?;
+            for entry in contents.entries {
+                branches.apply(entry)?;
+            }
+            branches
+        } else {
+            let mut branches = Branches::load(&dir, contents.entries)?;
+            branches.open_files()?;
+            let highest = clear_unused_files(&dir, |id| branches.uses_file(id), contents.damaged)?;
+            branches.next_file = branches.next_file.max(highest + 1);
+            branches
+        };
+        if contents.without_branches {
+            // Before anything else is logged, because it would be out of place in the old one.
+            let lines = branches.save()?;
+            wal.replace(&lines)?;
+        }
+        if !has_guard(&dir) {
+            write_guard(&dir)?;
+        }
+        info!("Opened {} branches", branches.ids().count());
+        branches.take_unused();
+        LsmEngine::start(dir, wal, branches, options, Some(lock))
+    }
+
+    fn start(
+        dir: PathBuf,
+        wal: Wal,
+        branches: Branches,
+        options: Options,
+        lock: Option<File>,
+    ) -> Result<LsmEngine> {
+        let (commands, queue) = mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(RwLock::new(branches.clone()));
         let writer = Writer {
+            dir,
             wal,
-            memtable: memtable.clone(),
-            tables: tables.clone(),
-            flush_above: BLOCK_SIZE,
-            flush_above_bytes: MAX_WAL_BYTES,
+            check_for_merges: branches.ids().collect(),
+            branches,
+            shared: shared.clone(),
+            options,
+            saved_len: 0,
+            flush_pause: 0,
+            merging: None,
+            commands: commands.clone(),
+            stop: stop.clone(),
+            #[cfg(test)]
+            settling: Vec::new(),
         };
         let thread = thread::Builder::new()
             .name("wal-writer".to_string())
             .spawn(move || writer.run(queue))?;
         Ok(LsmEngine {
             writer: Arc::new(WriterHandle {
-                writes: Some(writes),
+                commands,
                 thread: Some(thread),
+                stop,
+                _lock: lock,
             }),
-            memtable,
-            tables,
+            branches: shared,
         })
+    }
+
+    /// The branch with this name. If there is none, using it returns an error.
+    pub fn branch(&self, name: impl Into<String>) -> Branch {
+        Branch {
+            engine: self.clone(),
+            name: name.into(),
+        }
+    }
+
+    pub fn main(&self) -> Branch {
+        self.branch(MAIN_NAME)
+    }
+
+    /// All branches, in the order of their names.
+    pub fn branches(&self) -> Vec<BranchInfo> {
+        let branches = self.branches.read().unwrap().clone();
+        branches.list()
     }
 
     /// The live record for `key`, or `None` if it was never written or has been deleted.
     pub async fn get(&self, key: String) -> Result<Option<Record>> {
-        // Memory first: a flush makes records visible on disk before it clears them
-        // from memory, so this order can't miss one that is moving.
-        let recent = self.memtable.lock().await.get(key.clone());
-        let tables = self.tables.clone();
-        let older = tokio::task::spawn_blocking(move || tables.get(&key)).await??;
-        Ok(newest(recent, older).filter(|record| !record.is_deleted()))
+        self.main().get(key).await
     }
 
     /// Up to `limit` live records between the bounds, in key order.
@@ -120,38 +263,27 @@ impl LsmEngine {
         end: Bound<String>,
         limit: usize,
     ) -> Result<Vec<Record>> {
-        // Memory first, for the same reason as in `get`.
-        let recent = self.memtable.lock().await.range(&start, &end);
-        let tables = self.tables.clone();
-        tokio::task::spawn_blocking(move || {
-            merge(recent.into_iter().map(Ok), tables.scan(start, end))
-                .filter(|record| !matches!(record, Ok(record) if record.is_deleted()))
-                .take(limit)
-                .collect()
-        })
-        .await?
+        self.main().scan(start, end, limit).await
     }
 
     /// Stores `value`, replacing whatever `key` holds. Returns `Ok` once it is synced to
     /// disk. After an error the write may or may not be there following a restart.
     pub async fn put(&self, key: String, value: String) -> Result<()> {
-        self.write(Operation::Put { key, value }).await.map(|_| ())
+        self.main().put(key, value).await
     }
 
     /// Deletes `key`, and returns once that is synced to disk. Returns false, and writes
     /// nothing, if there was no live record. Errors are the same as for `put`.
     pub async fn delete(&self, key: String) -> Result<bool> {
-        self.write(Operation::Delete { key }).await
+        self.main().delete(key).await
     }
 
-    async fn write(&self, operation: Operation) -> Result<bool> {
+    async fn send<T>(&self, command: impl FnOnce(Answer<T>) -> Command) -> Result<T> {
         let stopped = || DatastoreError::WriteFailed("the log writer has stopped".to_string());
-        let (done, result) = oneshot::channel();
+        let (answer, result) = oneshot::channel();
         self.writer
-            .writes
-            .as_ref()
-            .ok_or_else(stopped)?
-            .send(PendingWrite { operation, done })
+            .commands
+            .send(command(answer))
             .map_err(|_| stopped())?;
         result.await.map_err(|_| stopped())?
     }
@@ -161,146 +293,526 @@ impl LsmEngine {
     pub(crate) fn with_unwritable_log(path: &std::path::Path) -> LsmEngine {
         let wal_path = path.join("wal.log");
         fs::write(&wal_path, "").unwrap();
-        let wal = Wal::from_file(fs::File::open(&wal_path).unwrap()).unwrap();
-        let tables = TableSet::open(path.join("sst")).unwrap();
-        LsmEngine::start(wal, MemTable::new(Vec::new(), 0), tables).unwrap()
+        let wal = Wal::from_file(&wal_path, File::open(&wal_path).unwrap()).unwrap();
+        let dir = path.join("sst");
+        let branches = Branches::new(&dir);
+        LsmEngine::start(dir, wal, branches, Options::default(), None).unwrap()
+    }
+
+    #[cfg(test)]
+    async fn settle(&self) {
+        let (answer, settled) = oneshot::channel();
+        assert!(self.writer.commands.send(Command::Settle(answer)).is_ok());
+        settled.await.unwrap();
     }
 }
 
-/// Does all writing, on one thread, so writes need no further ordering. Writes that
-/// arrive while a sync is running are picked up together and share the next one.
+impl Branch {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The branch at this moment. Later writes don't affect it.
+    fn data(&self) -> Result<Arc<BranchData>> {
+        self.engine
+            .branches
+            .read()
+            .unwrap()
+            .find(&self.name)
+            .cloned()
+    }
+
+    /// The live record for `key`, or `None` if the branch doesn't have one.
+    pub async fn get(&self, key: String) -> Result<Option<Record>> {
+        let data = self.data()?;
+        let record = tokio::task::spawn_blocking(move || data.state.get(&key)).await??;
+        Ok(record.filter(|record| !record.is_deleted()))
+    }
+
+    /// Up to `limit` live records between the bounds, in key order.
+    pub async fn scan(
+        &self,
+        start: Bound<String>,
+        end: Bound<String>,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
+        let data = self.data()?;
+        tokio::task::spawn_blocking(move || {
+            data.state
+                .scan(start, end)
+                .filter(|record| !matches!(record, Ok(record) if record.is_deleted()))
+                .take(limit)
+                .collect()
+        })
+        .await?
+    }
+
+    /// See `LsmEngine::put`.
+    pub async fn put(&self, key: String, value: String) -> Result<()> {
+        self.write(key, Some(value)).await.map(|_| ())
+    }
+
+    /// See `LsmEngine::delete`.
+    pub async fn delete(&self, key: String) -> Result<bool> {
+        self.write(key, None).await
+    }
+
+    async fn write(&self, key: String, value: Option<String>) -> Result<bool> {
+        let branch = self.name.clone();
+        self.engine
+            .send(|answer| Command::Write {
+                branch,
+                key,
+                value,
+                answer,
+            })
+            .await
+    }
+
+    /// Makes a new branch that starts out equal to this one.
+    pub async fn create_branch(&self, name: impl Into<String>) -> Result<Branch> {
+        let name = name.into();
+        let valid = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        // "." and ".." would get lost in a URL.
+        if !(1..=100).contains(&name.len()) || !name.chars().all(valid) || name.starts_with('.') {
+            return Err(DatastoreError::BranchName);
+        }
+        let parent = self.name.clone();
+        let created = self.engine.branch(name.clone());
+        self.engine
+            .send(|answer| Command::Create {
+                name,
+                parent,
+                answer,
+            })
+            .await?;
+        Ok(created)
+    }
+
+    /// Up to `limit` keys that this branch changed since it was made or last merged.
+    pub async fn changes(&self, start: Bound<String>, limit: usize) -> Result<Vec<Change>> {
+        let data = self.data()?;
+        tokio::task::spawn_blocking(move || data.state.changes_since(&data.base, start, limit))
+            .await?
+    }
+
+    /// Makes this branch's changes in the branch it was made from, all at once. Changes made
+    /// there in the meantime are kept, and don't show up in this branch. This branch stays
+    /// usable, and the next merge only looks at what it changes from here on.
+    pub async fn merge(&self, on_conflict: OnConflict) -> Result<Merged> {
+        let name = self.name.clone();
+        self.engine
+            .send(|answer| Command::Merge {
+                name,
+                on_conflict,
+                answer,
+            })
+            .await
+    }
+
+    /// Deletes this branch and its unmerged changes. Branches made from it keep working, but
+    /// can't be merged any more.
+    pub async fn drop_branch(&self) -> Result<()> {
+        let name = self.name.clone();
+        self.engine
+            .send(|answer| Command::Drop { name, answer })
+            .await
+    }
+}
+
+/// Sends an answer, given the reason if the log could not be written.
+type Confirm = Box<dyn FnOnce(Option<&str>)>;
+
+/// Changes that take effect together, once the log has them.
+struct Batch {
+    branches: Branches,
+    lines: Vec<u8>,
+    confirms: Vec<Confirm>,
+    /// Branches that got new records.
+    written: Vec<u64>,
+}
+
+impl Batch {
+    fn add(&mut self, entry: Entry) -> Result<()> {
+        add_line(&mut self.lines, &entry)?;
+        self.branches.apply(entry)
+    }
+
+    /// Adds the change, if there is one, and answers once it is saved.
+    fn answer<T: 'static>(&mut self, answer: Answer<T>, outcome: Result<(T, Option<Entry>)>) {
+        let added = outcome.and_then(|(value, entry)| {
+            entry.map_or(Ok(()), |entry| self.add(entry))?;
+            Ok(value)
+        });
+        // The caller may have gone away, which is fine: the change is saved.
+        match added {
+            Ok(value) => self.confirms.push(Box::new(move |failure| {
+                let _ = answer.send(match failure {
+                    None => Ok(value),
+                    Some(reason) => Err(DatastoreError::WriteFailed(reason.to_string())),
+                });
+            })),
+            Err(e) => drop(answer.send(Err(e))),
+        }
+    }
+}
+
+/// Makes all changes, on one thread, so they need no further ordering. Commands that arrive
+/// while a sync is running are picked up together and share the next one.
 struct Writer {
+    dir: PathBuf,
     wal: Wal,
-    memtable: Arc<Mutex<MemTable>>,
-    tables: Arc<TableSet>,
-    flush_above: usize,
-    flush_above_bytes: u64,
+    branches: Branches,
+    /// What reads see. Always a state that is safe on disk.
+    shared: Arc<RwLock<Branches>>,
+    options: Options,
+    /// How long the log was when it was last rewritten.
+    saved_len: u64,
+    /// How many more writes to wait for until a failed flush is tried again.
+    flush_pause: usize,
+    merging: Option<JoinHandle<()>>,
+    /// Branches whose list of files may have become too long.
+    check_for_merges: Vec<u64>,
+    commands: mpsc::UnboundedSender<Command>,
+    stop: Arc<AtomicBool>,
+    #[cfg(test)]
+    settling: Vec<oneshot::Sender<()>>,
 }
 
 impl Writer {
-    fn run(mut self, mut queue: mpsc::UnboundedReceiver<PendingWrite>) {
-        while let Some(first) = queue.blocking_recv() {
+    fn run(mut self, mut queue: mpsc::UnboundedReceiver<Command>) {
+        self.start_merge();
+        while !self.stop.load(SeqCst) {
+            let Some(first) = queue.blocking_recv() else {
+                break;
+            };
             let mut batch = vec![first];
             while batch.len() < MAX_BATCH {
                 match queue.try_recv() {
-                    Ok(write) => batch.push(write),
+                    Ok(command) => batch.push(command),
                     Err(_) => break,
                 }
             }
-            self.write_batch(batch);
-            self.flush_if_full();
+            self.run_batch(batch);
+        }
+        if let Some(thread) = self.merging.take() {
+            let _ = thread.join();
         }
     }
 
-    fn write_batch(&mut self, batch: Vec<PendingWrite>) {
-        // Later operations in the batch must see the earlier ones, which are not in the
-        // memtable yet.
-        let mut in_batch: HashMap<String, Record> = HashMap::new();
-        let mut records = Vec::with_capacity(batch.len());
-        let mut confirmations = Vec::with_capacity(batch.len());
-        for write in batch {
-            match self.resolve(write.operation, &in_batch) {
-                Ok(record) => {
-                    confirmations.push((write.done, record.is_some()));
-                    if let Some(record) = record {
-                        in_batch.insert(record.key.clone(), record.clone());
-                        records.push(record);
+    fn run_batch(&mut self, commands: Vec<Command>) {
+        let mut batch = self.new_batch();
+        for command in commands {
+            self.run_command(command, &mut batch);
+        }
+        let written = std::mem::take(&mut batch.written);
+        if self.commit(batch).is_ok() {
+            self.flush_full(written);
+            self.start_merge();
+        }
+        self.shorten_log();
+        #[cfg(test)]
+        if self.merging.is_none() {
+            for settled in self.settling.drain(..) {
+                let _ = settled.send(());
+            }
+        }
+    }
+
+    fn new_batch(&self) -> Batch {
+        Batch {
+            branches: self.branches.clone(),
+            lines: Vec::new(),
+            confirms: Vec::new(),
+            written: Vec::new(),
+        }
+    }
+
+    /// Later commands in a batch see the changes of the earlier ones.
+    fn run_command(&mut self, command: Command, batch: &mut Batch) {
+        match command {
+            Command::Write {
+                branch,
+                key,
+                value,
+                answer,
+            } => {
+                let outcome = write(batch, &branch, key, value);
+                batch.answer(answer, outcome);
+            }
+            Command::Create {
+                name,
+                parent,
+                answer,
+            } => {
+                let outcome = create(batch, name, &parent);
+                batch.answer(answer, outcome);
+            }
+            Command::Merge {
+                name,
+                on_conflict,
+                answer,
+            } => {
+                let outcome = merge(batch, &name, on_conflict);
+                batch.answer(answer, outcome);
+            }
+            Command::Drop { name, answer } => {
+                let outcome = match batch.branches.find(&name) {
+                    Ok(branch) if branch.id == MAIN => Err(DatastoreError::MainBranch),
+                    Ok(branch) => Ok(((), Some(Entry::Drop { branch: branch.id }))),
+                    Err(e) => Err(e),
+                };
+                batch.answer(answer, outcome);
+            }
+            Command::Compacted {
+                branch,
+                inputs,
+                output,
+            } => {
+                self.merging = None;
+                match output {
+                    // The branches may have been deleted in the meantime.
+                    Ok(Some(file)) if !batch.branches.has_run(&inputs) => file.delete(),
+                    Ok(Some(file)) => {
+                        let with = file.id;
+                        batch.branches.add_file(Arc::new(file));
+                        let entry = Entry::Replace {
+                            files: inputs,
+                            with,
+                        };
+                        if let Err(e) = batch.add(entry) {
+                            error!("Could not use a merged data file: {}", e);
+                        }
+                        self.check_for_merges.push(branch);
                     }
-                }
-                Err(e) => {
-                    let _ = write.done.send(Err(e));
+                    Ok(None) => {}
+                    // The inputs are untouched, so reads still work. The next flush tries again.
+                    Err(e) => warn!("Could not merge data files: {}", e),
                 }
             }
+            Command::Stop => {}
+            #[cfg(test)]
+            Command::Settle(answer) => self.settling.push(answer),
         }
+    }
 
-        if !records.is_empty() {
-            let logged = to_lines(&records).and_then(|lines| self.wal.append(&lines));
-            if let Err(e) = logged {
-                error!("Could not log {} writes: {}", records.len(), e);
+    /// Logs the batch, then shows it to reads and confirms it.
+    fn commit(&mut self, mut batch: Batch) -> Result<()> {
+        if !batch.lines.is_empty() {
+            if let Err(e) = self.wal.append(&batch.lines) {
+                error!("Could not log {} changes: {}", batch.confirms.len(), e);
+                // New data files stay where they are. The log may mention them after all, and
+                // if not, the next start clears them.
                 let reason = e.to_string();
-                for (done, _) in confirmations {
-                    let _ = done.send(Err(DatastoreError::WriteFailed(reason.clone())));
+                for confirm in batch.confirms {
+                    confirm(Some(&reason));
                 }
-                return;
+                return Err(e);
             }
-            let mut memtable = self.memtable.blocking_lock();
-            for record in records {
-                memtable.set(record);
+            let unused = batch.branches.take_unused();
+            self.branches = batch.branches;
+            let old = std::mem::replace(&mut *self.shared.write().unwrap(), self.branches.clone());
+            drop(old);
+            // The log no longer mentions these, and it is synced.
+            for file in unused {
+                file.delete();
             }
         }
-        for (done, written) in confirmations {
-            // The caller may have gone away, which is fine: the write is saved.
-            let _ = done.send(Ok(written));
+        for confirm in batch.confirms {
+            confirm(None);
         }
+        Ok(())
     }
 
-    /// Turns an operation into the record to write, or `None` if there is nothing to do. This
-    /// runs on the writer thread, so nothing can change the key before the record is written.
-    fn resolve(
-        &self,
-        operation: Operation,
-        in_batch: &HashMap<String, Record>,
-    ) -> Result<Option<Record>> {
-        let (key, value) = match operation {
-            Operation::Put { key, value } => (key, Some(value)),
-            Operation::Delete { key } => (key, None),
-        };
-        // Includes delete markers, because a new record must be newer than those too.
-        let current = match in_batch.get(&key) {
-            Some(record) => Some(record.clone()),
-            None => {
-                let recent = self.memtable.blocking_lock().get(key.clone());
-                newest(recent, self.tables.get(&key)?)
-            }
-        };
-        let is_live = current.as_ref().is_some_and(|record| !record.is_deleted());
-        if value.is_none() && !is_live {
-            return Ok(None);
-        }
-        let timestamp = next_timestamp(current.as_ref());
-        Ok(Some(Record {
-            key,
-            value,
-            timestamp,
-        }))
-    }
-
-    fn flush_if_full(&mut self) {
-        let len = self.memtable.blocking_lock().len();
-        if len <= self.flush_above && self.wal.len() <= self.flush_above_bytes {
+    /// Moves the recent records of large branches to data files.
+    fn flush_full(&mut self, mut written: Vec<u64>) {
+        self.flush_pause = self.flush_pause.saturating_sub(written.len());
+        if self.flush_pause > 0 {
             return;
         }
-        match self.flush_memtable() {
-            Ok(()) => {
-                self.flush_above = BLOCK_SIZE;
-                self.flush_above_bytes = MAX_WAL_BYTES;
+        written.sort_unstable();
+        written.dedup();
+        let mut batch = self.new_batch();
+        for id in written {
+            if let Err(e) = self.flush(id, &mut batch) {
+                // Nothing is lost, the records are still in the log. Wait for more writes
+                // before trying again, rather than failing on each one.
+                error!("Could not write a data file, will retry: {}", e);
+                self.flush_pause = self.options.max_recent_records;
+                break;
             }
-            Err(e) => {
-                // Nothing is lost, the records are still in the log. Wait for more
-                // writes before trying again, rather than failing on each one.
-                error!("Could not flush the memtable, will retry: {}", e);
-                self.flush_above = len + BLOCK_SIZE;
-                self.flush_above_bytes = self.wal.len() + MAX_WAL_BYTES;
+        }
+        if self.commit(batch).is_err() {
+            self.flush_pause = self.options.max_recent_records;
+        }
+    }
+
+    fn flush(&mut self, id: u64, batch: &mut Batch) -> Result<()> {
+        let Some(branch) = batch.branches.by_id(id).cloned() else {
+            return Ok(());
+        };
+        let options = &self.options;
+        if !branch
+            .state
+            .is_full(options.max_recent_records, options.max_recent_bytes)
+        {
+            return Ok(());
+        }
+        let file = self.new_file_id();
+        batch.branches.next_file = file + 1;
+        let table = write_table(&self.dir, file, branch.state.recent_records())?;
+        batch.branches.add_file(Arc::new(table.into()));
+        batch.add(Entry::Flush { branch: id, file })?;
+        self.check_for_merges.push(id);
+        Ok(())
+    }
+
+    /// Numbers are never used again, not even after a failure.
+    fn new_file_id(&mut self) -> u64 {
+        let id = self.branches.next_file;
+        self.branches.next_file += 1;
+        id
+    }
+
+    /// Starts merging data files if that is due and no merge is running.
+    fn start_merge(&mut self) {
+        while self.merging.is_none() && !self.stop.load(SeqCst) {
+            let Some(branch) = self.check_for_merges.pop() else {
+                return;
+            };
+            let Some(inputs) = self.branches.pick_merge(branch) else {
+                continue;
+            };
+            let id = self.new_file_id();
+            let (dir, stop, commands) =
+                (self.dir.clone(), self.stop.clone(), self.commands.clone());
+            let thread = thread::Builder::new()
+                .name("compaction".to_string())
+                .spawn(move || {
+                    let output = merge_files(&dir, id, &inputs, &stop);
+                    let inputs = inputs.iter().map(|file| file.id).collect();
+                    let _ = commands.send(Command::Compacted {
+                        branch,
+                        inputs,
+                        output,
+                    });
+                });
+            match thread {
+                Ok(thread) => self.merging = Some(thread),
+                Err(e) => warn!("Could not start merging data files: {}", e),
             }
         }
     }
 
-    /// Moves the memtable to a data file. The log is emptied last, so a crash at any
-    /// point leaves each record in at least one of the two.
-    fn flush_memtable(&mut self) -> Result<()> {
-        let records = self.memtable.blocking_lock().entries();
-        self.tables.flush(records)?;
-        self.memtable.blocking_lock().clear();
-        self.wal.clear()
+    /// Replaces a long log with one that holds only the current state.
+    fn shorten_log(&mut self) {
+        let len = self.wal.len();
+        if len <= self.saved_len.saturating_mul(3) + self.options.max_log_growth {
+            return;
+        }
+        let replaced = self
+            .branches
+            .save()
+            .and_then(|lines| self.wal.replace(&lines));
+        if let Err(e) = replaced {
+            // The old log is still complete.
+            error!("Could not shorten the log, will retry: {}", e);
+            self.saved_len = len;
+            return;
+        }
+        self.saved_len = self.wal.len();
     }
 }
 
-/// The record with the higher timestamp. `recent` was written later, so it wins a tie.
-fn newest(recent: Option<Record>, older: Option<Record>) -> Option<Record> {
-    match (recent, older) {
-        (Some(recent), Some(older)) if older.timestamp > recent.timestamp => Some(older),
-        (recent, older) => recent.or(older),
+type Outcome<T> = Result<(T, Option<Entry>)>;
+
+fn write(batch: &mut Batch, branch: &str, key: String, value: Option<String>) -> Outcome<bool> {
+    let branch = batch.branches.find(branch)?.clone();
+    let record = next_record(&branch.state, key, value)?;
+    let Some(record) = record else {
+        return Ok((false, None));
+    };
+    batch.written.push(branch.id);
+    let entry = Entry::Write {
+        branch: branch.id,
+        records: vec![record],
+    };
+    Ok((true, Some(entry)))
+}
+
+fn create(batch: &Batch, name: String, parent: &str) -> Outcome<()> {
+    let parent = batch.branches.find(parent)?.id;
+    if batch.branches.find(&name).is_ok() {
+        return Err(DatastoreError::BranchExists(name));
     }
+    let id = batch.branches.next_branch;
+    Ok(((), Some(Entry::Create { id, name, parent })))
+}
+
+fn merge(batch: &mut Batch, name: &str, on_conflict: OnConflict) -> Outcome<Merged> {
+    let branch = batch.branches.find(name)?.clone();
+    if branch.id == MAIN {
+        return Err(DatastoreError::MainBranch);
+    }
+    let parent = batch
+        .branches
+        .by_id(branch.parent)
+        .ok_or_else(|| DatastoreError::NoParent(name.to_string()))?
+        .clone();
+
+    let mut records = Vec::new();
+    let mut conflicts = Vec::new();
+    let changes = branch
+        .state
+        .changes_since(&branch.base, Bound::Unbounded, usize::MAX)?;
+    for change in changes {
+        let current = parent.state.value(&change.key)?;
+        if current == change.after {
+            continue;
+        }
+        if current != change.before {
+            match on_conflict {
+                OnConflict::Fail => {
+                    conflicts.push(Conflict {
+                        key: change.key,
+                        base: change.before,
+                        branch: change.after,
+                        parent: current,
+                    });
+                    continue;
+                }
+                OnConflict::UseParent => continue,
+                OnConflict::UseBranch => {}
+            }
+        }
+        records.extend(next_record(&parent.state, change.key, change.after)?);
+    }
+    if !conflicts.is_empty() {
+        return Ok((Merged::Conflicts(conflicts), None));
+    }
+    let count = records.len();
+    batch.written.push(parent.id);
+    let entry = Entry::Merge {
+        branch: branch.id,
+        records,
+    };
+    Ok((Merged::Done(count), Some(entry)))
+}
+
+/// The record that sets or deletes the key, or `None` if there is nothing to delete.
+fn next_record(state: &State, key: String, value: Option<String>) -> Result<Option<Record>> {
+    // Includes delete markers, because a new record must be newer than those too.
+    let current = state.get(&key)?;
+    let is_live = current.as_ref().is_some_and(|record| !record.is_deleted());
+    if value.is_none() && !is_live {
+        return Ok(None);
+    }
+    let timestamp = next_timestamp(current.as_ref());
+    Ok(Some(Record {
+        key,
+        value,
+        timestamp,
+    }))
 }
 
 fn next_timestamp(current: Option<&Record>) -> u128 {
@@ -319,6 +831,8 @@ fn next_timestamp(current: Option<&Record>) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use std::collections::BTreeMap;
 
     async fn read(engine: &LsmEngine, key: &str) -> Option<String> {
         engine.get(key.to_string()).await.unwrap()?.value
@@ -327,7 +841,23 @@ mod tests {
     /// Adds a record as an earlier version could have left it, with any timestamp.
     fn append_to_log(dir: &std::path::Path, record: &Record) {
         let (mut wal, _) = Wal::open(&dir.join("wal.log")).unwrap();
-        wal.append(&to_lines([record]).unwrap()).unwrap();
+        let mut lines = Vec::new();
+        let entry = Entry::Write {
+            branch: MAIN,
+            records: vec![record.clone()],
+        };
+        add_line(&mut lines, &entry).unwrap();
+        wal.append(&lines).unwrap();
+    }
+
+    fn bare_lines(keys: std::ops::Range<usize>) -> String {
+        keys.map(|i| {
+            format!(
+                "{{\"key\":\"k{}\",\"value\":\"{}\",\"timestamp\":1}}\n",
+                i, i
+            )
+        })
+        .collect()
     }
 
     async fn write_keys(engine: &LsmEngine, count: usize) {
@@ -375,7 +905,7 @@ mod tests {
     async fn the_log_wins_over_data_files_on_equal_timestamps() {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
-        write_keys(&engine, BLOCK_SIZE + 1).await;
+        write_keys(&engine, 1001).await;
         let stored = engine.get("k1".into()).await.unwrap().unwrap();
         drop(engine);
         append_to_log(
@@ -392,20 +922,95 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn survives_a_crash_between_flushing_and_emptying_the_log() {
+    async fn opens_a_store_from_a_version_without_branches() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
-        write_keys(&engine, 500).await;
-        drop(engine);
-        // The same records in both places, and an abandoned temporary file.
-        fs::copy(dir.path().join("wal.log"), dir.path().join("sst/1.log")).unwrap();
-        fs::write(dir.path().join("sst/2.tmp"), "{\"key\":").unwrap();
+        let sst = dir.path().join("sst");
+        fs::create_dir(&sst).unwrap();
+        // Two formats of data files, records that are also in the log because of a crash
+        // before it was emptied, and an abandoned temporary file.
+        fs::write(sst.join("1.log"), bare_lines(0..300)).unwrap();
+        let record = |i: usize| Record {
+            key: format!("k{}", i),
+            value: Some(i.to_string()),
+            timestamp: 1,
+        };
+        write_table(&sst, 2, &[record(300), record(301)]).unwrap();
+        fs::write(sst.join("3.sst.tmp"), "half a file").unwrap();
+        fs::write(dir.path().join("wal.log"), bare_lines(250..500)).unwrap();
 
+        for _ in 0..2 {
+            let engine = LsmEngine::open(dir.path()).unwrap();
+            assert_keys(&engine, 500).await;
+        }
         let engine = LsmEngine::open(dir.path()).unwrap();
-        assert_keys(&engine, 500).await;
+        engine.main().create_branch("b").await.unwrap();
         write_keys(&engine, 1500).await;
+        assert!(engine
+            .branch("b")
+            .get("k600".into())
+            .await
+            .unwrap()
+            .is_none());
         drop(engine);
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
+    }
+
+    #[tokio::test]
+    async fn an_older_record_later_in_an_old_log_loses() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |value: &str, timestamp: u32| {
+            format!("{{\"key\":\"k\",\"value\":\"{value}\",\"timestamp\":{timestamp}}}\n")
+        };
+        let log = [line("newer", 5), line("newest", 5), line("old", 3)].concat();
+        fs::write(dir.path().join("wal.log"), log).unwrap();
+        for _ in 0..2 {
+            let engine = LsmEngine::open(dir.path()).unwrap();
+            assert_eq!(read(&engine, "k").await.as_deref(), Some("newest"));
+        }
+    }
+
+    /// Versions without branches start by opening every numbered file, as `open_unbranched`
+    /// does, so one that can't be opened keeps them out.
+    #[tokio::test]
+    async fn versions_without_branches_can_not_open_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        for count in [0, 1500] {
+            let engine = LsmEngine::open(dir.path()).unwrap();
+            write_keys(&engine, count).await;
+            drop(engine);
+            assert!(open_unbranched(&dir.path().join("sst")).is_err());
+        }
+        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
+    }
+
+    #[tokio::test]
+    async fn refuses_data_files_without_a_log_and_a_folder_that_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        write_keys(&engine, 1500).await;
+        assert!(LsmEngine::open(dir.path()).is_err());
+        drop(engine);
+        fs::rename(dir.path().join("wal.log"), dir.path().join("moved")).unwrap();
+        for _ in 0..2 {
+            assert!(LsmEngine::open(dir.path()).is_err());
+        }
+        fs::rename(dir.path().join("moved"), dir.path().join("wal.log")).unwrap();
+        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
+    }
+
+    #[tokio::test]
+    async fn a_damaged_log_never_gets_data_files_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        write_keys(&engine, 1500).await;
+        drop(engine);
+        let log = dir.path().join("wal.log");
+        let text = fs::read_to_string(&log).unwrap();
+        // Without this line, the log says nothing about the data file.
+        fs::write(&log, text.replace("{\"flush\"", "x\"flush\"")).unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        assert_keys(&engine, 1500).await;
+        assert!(dir.path().join("sst/1.sst.unused").exists());
     }
 
     #[tokio::test]
@@ -458,7 +1063,7 @@ mod tests {
     #[tokio::test]
     async fn writes_and_deletes_win_over_a_timestamp_ahead_of_the_clock() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("wal.log"), "").unwrap();
+        drop(LsmEngine::open(dir.path()).unwrap());
         for key in ["deleted", "replaced"] {
             append_to_log(
                 dir.path(),
@@ -473,7 +1078,7 @@ mod tests {
         assert!(engine.delete("deleted".into()).await.unwrap());
         engine.put("replaced".into(), "new".into()).await.unwrap();
         // Move the old records and what replaced them to disk, and read them from there.
-        write_keys(&engine, BLOCK_SIZE + 1).await;
+        write_keys(&engine, 1001).await;
         drop(engine);
 
         let engine = LsmEngine::open(dir.path()).unwrap();
@@ -485,38 +1090,373 @@ mod tests {
         assert_eq!(read(&engine, "deleted").await.as_deref(), Some("back"));
     }
 
-    /// Hands over operations directly, so that they are sure to share one batch.
-    #[test]
-    fn operations_in_one_batch_see_each_other() {
-        let dir = tempfile::tempdir().unwrap();
-        let (wal, _) = Wal::open(&dir.path().join("wal.log")).unwrap();
-        let mut writer = Writer {
-            wal,
-            memtable: Arc::new(Mutex::new(MemTable::new(Vec::new(), 0))),
-            tables: Arc::new(TableSet::open(dir.path().join("sst")).unwrap()),
-            flush_above: BLOCK_SIZE,
-            flush_above_bytes: MAX_WAL_BYTES,
-        };
-        let put = |value: &str| Operation::Put {
-            key: "k".into(),
-            value: value.into(),
-        };
-        let delete = || Operation::Delete { key: "k".into() };
-        let (batch, results): (Vec<_>, Vec<_>) = [delete(), put("a"), delete(), delete(), put("b")]
-            .into_iter()
-            .map(|operation| {
-                let (done, result) = oneshot::channel();
-                (PendingWrite { operation, done }, result)
-            })
-            .unzip();
-        writer.write_batch(batch);
+    const SMALL: Options = Options {
+        max_recent_records: 20,
+        max_recent_bytes: 2_000,
+        max_log_growth: 3_000,
+    };
 
-        let written: Vec<bool> = results
-            .into_iter()
-            .map(|result| result.blocking_recv().unwrap().unwrap())
-            .collect();
-        assert_eq!(written, [false, true, true, false, true]);
-        let record = writer.memtable.blocking_lock().get("k".into()).unwrap();
-        assert_eq!(record.value.as_deref(), Some("b"));
+    type Values = BTreeMap<String, String>;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct ModelBranch {
+        parent: Option<u64>,
+        values: Values,
+        base: Values,
+        /// Tells apart branches that had the same name one after the other.
+        id: u64,
+    }
+
+    /// What the store should hold, by the name of the branch.
+    type Model = BTreeMap<String, ModelBranch>;
+
+    fn changed(from: &Values, to: &Values) -> Vec<Change> {
+        let keys: std::collections::BTreeSet<&String> = from.keys().chain(to.keys()).collect();
+        keys.into_iter()
+            .filter(|key| from.get(*key) != to.get(*key))
+            .map(|key| Change {
+                key: key.clone(),
+                before: from.get(key).cloned(),
+                after: to.get(key).cloned(),
+            })
+            .collect()
+    }
+
+    async fn check(engine: &LsmEngine, model: &Model) {
+        let infos = engine.branches();
+        assert_eq!(infos.len(), model.len());
+        for (info, (name, expected)) in infos.iter().zip(model) {
+            assert_eq!(&info.name, name);
+            let parent = model.iter().find(|(_, b)| Some(b.id) == expected.parent);
+            assert_eq!(info.parent.as_ref(), parent.map(|(name, _)| name));
+
+            let branch = engine.branch(name);
+            let found: Values = branch
+                .scan(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|record| (record.key, record.value.unwrap()))
+                .collect();
+            assert_eq!(found, expected.values, "{}", name);
+            for i in 0..60 {
+                let key = format!("k{:02}", i);
+                let found = branch.get(key.clone()).await.unwrap();
+                let found = found.and_then(|record| record.value);
+                assert_eq!(found.as_ref(), expected.values.get(&key));
+            }
+            if name != MAIN_NAME {
+                let changes = branch.changes(Bound::Unbounded, usize::MAX).await.unwrap();
+                assert_eq!(changes, changed(&expected.base, &expected.values));
+            }
+        }
+        engine.branches.read().unwrap().check_file_uses();
+    }
+
+    /// Does the same random thing to the store and to the model.
+    async fn random_step(engine: &LsmEngine, model: &mut Model, rng: &mut StdRng, step: u64) {
+        let names: Vec<String> = model.keys().cloned().collect();
+        let name = names[rng.gen_range(0..names.len())].clone();
+        let branch = engine.branch(&name);
+        let values = &mut model.get_mut(&name).unwrap().values;
+        match rng.gen_range(0..100) {
+            0..=69 => {
+                let key = format!("k{:02}", rng.gen_range(0..60));
+                if rng.gen_bool(0.25) {
+                    let existed = values.remove(&key).is_some();
+                    assert_eq!(branch.delete(key).await.unwrap(), existed);
+                } else {
+                    // Few different values, so that branches sometimes agree.
+                    let value = "v".repeat(rng.gen_range(0..4));
+                    values.insert(key.clone(), value.clone());
+                    branch.put(key, value).await.unwrap();
+                }
+            }
+            70..=81 => {
+                let new = format!("b{}", rng.gen_range(0..12));
+                let created = branch.create_branch(&new).await;
+                if model.contains_key(&new) {
+                    assert!(matches!(created, Err(DatastoreError::BranchExists(_))));
+                    return;
+                }
+                created.unwrap();
+                let parent = &model[&name];
+                let created = ModelBranch {
+                    parent: Some(parent.id),
+                    values: parent.values.clone(),
+                    base: parent.values.clone(),
+                    id: step,
+                };
+                model.insert(new, created);
+            }
+            82..=93 => {
+                let policy = [
+                    OnConflict::Fail,
+                    OnConflict::UseBranch,
+                    OnConflict::UseParent,
+                ][rng.gen_range(0..3)];
+                let merged = branch.merge(policy).await;
+                let child = model[&name].clone();
+                if name == MAIN_NAME {
+                    assert!(matches!(merged, Err(DatastoreError::MainBranch)));
+                    return;
+                }
+                let parent = model.values_mut().find(|b| Some(b.id) == child.parent);
+                let Some(parent) = parent else {
+                    assert!(matches!(merged, Err(DatastoreError::NoParent(_))));
+                    return;
+                };
+                let mut result = parent.values.clone();
+                let mut conflicts = Vec::new();
+                for change in changed(&child.base, &child.values) {
+                    let current = parent.values.get(&change.key).cloned();
+                    let conflict = current != change.before && current != change.after;
+                    if conflict && policy != OnConflict::UseBranch {
+                        conflicts.push(Conflict {
+                            key: change.key,
+                            base: change.before,
+                            branch: change.after,
+                            parent: current,
+                        });
+                        continue;
+                    }
+                    match change.after {
+                        Some(value) => result.insert(change.key, value),
+                        None => result.remove(&change.key),
+                    };
+                }
+                if policy == OnConflict::Fail && !conflicts.is_empty() {
+                    assert_eq!(merged.unwrap(), Merged::Conflicts(conflicts));
+                    return;
+                }
+                let count = changed(&parent.values, &result).len();
+                assert_eq!(merged.unwrap(), Merged::Done(count));
+                parent.values = result;
+                let child = model.get_mut(&name).unwrap();
+                child.base = child.values.clone();
+            }
+            _ => {
+                let dropped = branch.drop_branch().await;
+                if name == MAIN_NAME {
+                    assert!(matches!(dropped, Err(DatastoreError::MainBranch)));
+                } else {
+                    dropped.unwrap();
+                    model.remove(&name);
+                    assert!(matches!(
+                        branch.get("k00".into()).await,
+                        Err(DatastoreError::NoBranch(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    fn empty_model() -> Model {
+        let main = ModelBranch {
+            parent: None,
+            values: Values::new(),
+            base: Values::new(),
+            id: u64::MAX,
+        };
+        Model::from([(MAIN_NAME.to_string(), main)])
+    }
+
+    fn data_files(dir: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+        files_ending_in(dir, "sst")
+    }
+
+    /// The contents of these files, by the name of the data file.
+    fn files_ending_in(dir: &std::path::Path, ending: &str) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir.join("sst"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == ending))
+            .filter(|path| !path.ends_with("00.sst"))
+            .map(|path| {
+                let name = path.with_extension("sst");
+                let name = name.file_name().unwrap().to_str().unwrap().to_string();
+                (name, fs::read(path).unwrap())
+            })
+            .collect()
+    }
+
+    /// Only files that a branch needs are left once merging is done.
+    async fn check_files(engine: &LsmEngine, dir: &std::path::Path) {
+        engine.settle().await;
+        let mut ids = engine.branches.read().unwrap().file_ids();
+        ids.sort_by_key(|id| format!("{}.sst", id));
+        let expected: Vec<String> = ids.iter().map(|id| format!("{}.sst", id)).collect();
+        assert_eq!(data_files(dir).into_keys().collect::<Vec<_>>(), expected);
+    }
+
+    #[tokio::test]
+    async fn branches_match_a_model_across_restarts() {
+        for seed in 0..12 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut model = empty_model();
+            for round in 0..6 {
+                let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+                check(&engine, &model).await;
+                for step in 0..400 {
+                    random_step(&engine, &mut model, &mut rng, round * 400 + step).await;
+                    if step % 40 == 0 {
+                        check(&engine, &model).await;
+                    }
+                }
+                check(&engine, &model).await;
+                check_files(&engine, dir.path()).await;
+                check(&engine, &model).await;
+            }
+        }
+    }
+
+    /// Rebuilds what a crash at any point of a step can leave on disk: the log up to some
+    /// byte, with the data files from before and after the step.
+    #[tokio::test]
+    async fn a_crash_at_any_point_leaves_the_state_before_or_after() {
+        let tiny = Options {
+            max_recent_records: 5,
+            ..SMALL
+        };
+        let mut replaced_logs = 0;
+        let mut changed_files = 0;
+        for seed in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("wal.log");
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut model = empty_model();
+            let engine = LsmEngine::open_with(dir.path(), tiny.clone()).unwrap();
+            for step in 0..600 {
+                let before = model.clone();
+                let old_log = fs::read(&log).unwrap();
+                let mut files = data_files(dir.path());
+                random_step(&engine, &mut model, &mut rng, step).await;
+                engine.settle().await;
+                let new_log = fs::read(&log).unwrap();
+                let new_files = data_files(dir.path());
+                let interesting = files != new_files || !new_log.starts_with(&old_log);
+                changed_files += usize::from(files != new_files);
+                if !interesting && rng.gen_bool(0.97) {
+                    continue;
+                }
+                files.extend(new_files);
+                files.extend(files_ending_in(dir.path(), "deleted"));
+
+                let mut logs = vec![old_log.clone(), new_log.clone()];
+                if new_log.starts_with(&old_log) {
+                    let added = old_log.len()..new_log.len();
+                    let line_ends = added.clone().filter(|i| new_log[*i] == b'\n');
+                    logs.extend(line_ends.map(|i| new_log[..=i].to_vec()));
+                    if !added.is_empty() {
+                        logs.push(new_log[..rng.gen_range(added)].to_vec());
+                    }
+                } else {
+                    replaced_logs += 1;
+                }
+                for log in logs {
+                    let crashed = tempfile::tempdir().unwrap();
+                    fs::create_dir(crashed.path().join("sst")).unwrap();
+                    fs::write(crashed.path().join("wal.log"), &log).unwrap();
+                    for (name, bytes) in &files {
+                        fs::write(crashed.path().join("sst").join(name), bytes).unwrap();
+                    }
+                    let engine = LsmEngine::open_with(crashed.path(), SMALL).unwrap();
+                    let is_old = log.len() <= old_log.len() && old_log.starts_with(&log);
+                    // The change itself is the first line that a step adds.
+                    let is_new = !is_old
+                        && (!log.starts_with(&old_log)
+                            || log[old_log.len()..].contains(&b'\n')
+                            || new_log.get(log.len()) == Some(&b'\n'));
+                    check(&engine, if is_new { &model } else { &before }).await;
+                    check_files(&engine, crashed.path()).await;
+                }
+            }
+        }
+        println!(
+            "{} rewritten logs, {} changes of files",
+            replaced_logs, changed_files
+        );
+        assert!(replaced_logs > 5 && changed_files > 40, "too few cases");
+    }
+
+    #[tokio::test]
+    async fn old_branches_do_not_keep_a_copy_of_the_data_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(
+            dir.path(),
+            Options {
+                max_recent_records: 200,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut needed: std::collections::HashSet<(String, u128)> = Default::default();
+        for round in 0..30 {
+            for _ in 0..1000 {
+                let key = format!("k{:04}", rng.gen_range(0..5000));
+                engine.put(key, "v".repeat(100)).await.unwrap();
+            }
+            let name = format!("b{}", round);
+            let branch = engine.main().create_branch(name).await.unwrap();
+            let records = branch
+                .scan(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+                .await
+                .unwrap();
+            needed.extend(records.into_iter().map(|r| (r.key, r.timestamp)));
+        }
+        engine.settle().await;
+        let used: usize = data_files(dir.path()).values().map(Vec::len).sum();
+        let needed = needed.len() * 140;
+        assert!(used < 3 * needed, "{} bytes used, {} needed", used, needed);
+    }
+
+    /// Hands over commands directly, so that they are sure to share one batch.
+    #[tokio::test]
+    async fn commands_in_one_batch_see_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        let write = |branch: &str, value: Option<&str>| {
+            let branch = engine.branch(branch);
+            let value = value.map(str::to_string);
+            async move { branch.write("k".into(), value).await }
+        };
+        let main = engine.main();
+        let results = tokio::join!(
+            write("main", None),
+            write("main", Some("a")),
+            main.create_branch("b"),
+            write("b", None),
+            write("b", None),
+            write("main", None),
+            write("main", Some("a")),
+            async { engine.branch("b").merge(OnConflict::Fail).await },
+            write("main", None),
+        );
+        assert!(!results.0.unwrap());
+        assert!(results.1.unwrap());
+        results.2.unwrap();
+        assert!(results.3.unwrap());
+        assert!(!results.4.unwrap());
+        assert!(results.5.unwrap());
+        assert!(results.6.unwrap());
+        assert_eq!(results.7.unwrap(), Merged::Done(1));
+        assert!(!results.8.unwrap());
+        assert_eq!(read(&engine, "k").await, None);
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = LsmEngine::open(dir.path()).unwrap().main();
+        for name in ["", ".", "..", "a/b", "a b", "é", &"x".repeat(101)] {
+            let created = main.create_branch(name).await;
+            assert!(matches!(created, Err(DatastoreError::BranchName)));
+        }
+        assert!(matches!(
+            main.create_branch("main").await,
+            Err(DatastoreError::BranchExists(_))
+        ));
     }
 }

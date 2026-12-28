@@ -1,0 +1,700 @@
+//! The state of all branches, and how each log entry changes it.
+//!
+//! A branch consists of a list of data files and a map of recent records that are not in a
+//! file yet. Both are shared between branches rather than copied: making a branch takes a
+//! pointer to each, and a write copies only the few map nodes on the way to its key. So
+//! making a branch costs the same however much data it holds, and reading from it costs the
+//! same however many branches there are and however deeply they nest.
+//!
+//! A branch also keeps the state it was made from, its base. The difference between the two
+//! is what the branch changed, and a merge compares the parent with the base to find
+//! conflicts.
+
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Bound;
+use std::path::Path;
+use std::sync::Arc;
+
+use imbl::ordmap::DiffItem;
+use imbl::OrdMap;
+use serde::Serialize;
+
+use super::scan::merge;
+use super::tables::{get_from, pick_merge, DataFile, FileList, Scan};
+use super::wal::{add_line, Entry, SavedState, MAIN};
+use super::Record;
+use crate::error::DatastoreError;
+use crate::Result;
+
+pub const MAIN_NAME: &str = "main";
+
+type Recent = OrdMap<Arc<str>, Arc<Record>>;
+
+/// Everything in a branch at one moment. Cloning it takes constant time.
+#[derive(Clone, Default)]
+pub struct State {
+    files: FileList,
+    /// Newer than the files.
+    recent: Recent,
+    /// How many recent records were there when the branch was made.
+    inherited: usize,
+    /// Bytes written since the branch was made or last moved its records to a file.
+    written: u64,
+    /// The file that `recent` was last emptied into, 0 for none. States with the same number
+    /// have most of their recent records in common.
+    last_flush: u64,
+}
+
+impl State {
+    /// The record for `key`, delete markers included.
+    pub fn get(&self, key: &str) -> Result<Option<Record>> {
+        let recent = self.recent.get(key).map(|record| (**record).clone());
+        get_from(&self.files, key, recent)
+    }
+
+    pub fn value(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.get(key)?.and_then(|record| record.value))
+    }
+
+    /// The records in the range in key order, delete markers included.
+    pub fn scan(
+        &self,
+        start: Bound<String>,
+        end: Bound<String>,
+    ) -> impl Iterator<Item = Result<Record>> + '_ {
+        let after_end = end.clone();
+        let recent = self
+            .recent
+            .range::<_, str>((start.as_ref().map(String::as_str), Bound::Unbounded))
+            .take_while(move |(key, _)| match &after_end {
+                Bound::Included(end) => ***key <= **end,
+                Bound::Excluded(end) => ***key < **end,
+                Bound::Unbounded => true,
+            })
+            .map(|(_, record)| Ok((**record).clone()));
+        merge(recent, Scan::new(&self.files, start, end))
+    }
+
+    /// The keys from `start` on whose value differs from the one in `base`, in key order.
+    /// Reads only what the two states don't share.
+    pub fn changes_since(
+        &self,
+        base: &State,
+        start: Bound<String>,
+        limit: usize,
+    ) -> Result<Vec<Change>> {
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        for (one, other) in [(self, base), (base, self)] {
+            let unshared: Vec<Arc<DataFile>> = one
+                .files
+                .iter()
+                .filter(|file| !other.files.iter().any(|shared| shared.id == file.id))
+                .cloned()
+                .collect();
+            for record in Scan::new(&unshared, start.clone(), Bound::Unbounded) {
+                candidates.insert(record?.key);
+            }
+        }
+        for item in base.recent.diff(&self.recent) {
+            let (DiffItem::Add(key, _)
+            | DiffItem::Remove(key, _)
+            | DiffItem::Update { new: (key, _), .. }) = item;
+            let before_start = match &start {
+                Bound::Included(start) => **key < **start,
+                Bound::Excluded(start) => **key <= **start,
+                Bound::Unbounded => false,
+            };
+            if !before_start {
+                candidates.insert(key.to_string());
+            }
+        }
+        let mut changes = Vec::new();
+        for key in candidates {
+            if changes.len() == limit {
+                break;
+            }
+            let (before, after) = (base.value(&key)?, self.value(&key)?);
+            if before != after {
+                changes.push(Change { key, before, after });
+            }
+        }
+        Ok(changes)
+    }
+
+    fn add(&mut self, records: Vec<Record>) {
+        for record in records {
+            // Earlier versions could log an older record after a newer one.
+            let superseded = self
+                .recent
+                .get(record.key.as_str())
+                .is_some_and(|current| current.timestamp > record.timestamp);
+            if superseded {
+                continue;
+            }
+            self.written +=
+                (record.key.len() + record.value.as_ref().map_or(0, String::len)) as u64;
+            self.recent
+                .insert(record.key.as_str().into(), Arc::new(record));
+        }
+    }
+
+    pub fn recent_records(&self) -> Vec<&Record> {
+        self.recent.values().map(|record| &**record).collect()
+    }
+
+    /// Whether to move the recent records to a file. A branch waits until it has as many of
+    /// its own as it inherited, because the inherited ones are written again for it.
+    pub fn is_full(&self, max_records: usize, max_bytes: u64) -> bool {
+        let own = self.recent.len().saturating_sub(self.inherited);
+        (own > max_records && own >= self.inherited) || self.written > max_bytes
+    }
+}
+
+/// A key whose value differs between a branch and what it was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Change {
+    pub key: String,
+    /// `None` if the key did not exist.
+    pub before: Option<String>,
+    /// `None` if the branch deleted the key.
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BranchInfo {
+    pub name: String,
+    /// `None` for the main branch, and once the parent has been deleted.
+    pub parent: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct BranchData {
+    pub id: u64,
+    pub name: Arc<str>,
+    pub parent: u64,
+    pub state: State,
+    pub base: State,
+}
+
+/// All branches at one moment. Cloning it takes constant time.
+#[derive(Clone)]
+pub struct Branches {
+    dir: Arc<Path>,
+    by_id: OrdMap<u64, Arc<BranchData>>,
+    by_name: OrdMap<Arc<str>, u64>,
+    files: OrdMap<u64, FileUse>,
+    /// Files that no branch has used since the last call to `take_unused`.
+    unused: Vec<Arc<DataFile>>,
+    pub next_branch: u64,
+    pub next_file: u64,
+}
+
+#[derive(Clone)]
+struct FileUse {
+    file: Arc<DataFile>,
+    /// How many states of branches, bases included, list the file.
+    count: usize,
+}
+
+impl Branches {
+    /// Only an empty main branch. `dir` is the folder of the data files.
+    pub fn new(dir: &Path) -> Branches {
+        let main = BranchData {
+            id: MAIN,
+            name: MAIN_NAME.into(),
+            parent: MAIN,
+            state: State::default(),
+            base: State::default(),
+        };
+        Branches {
+            dir: dir.into(),
+            by_name: OrdMap::unit(main.name.clone(), MAIN),
+            by_id: OrdMap::unit(MAIN, Arc::new(main)),
+            files: OrdMap::new(),
+            unused: Vec::new(),
+            next_branch: 1,
+            next_file: 1,
+        }
+    }
+
+    /// Gives the main branch the files of a store from a version without branches.
+    pub fn adopt(&mut self, files: Vec<Arc<DataFile>>) -> Result<()> {
+        self.next_file = files.last().map_or(1, |file| file.id + 1);
+        let files = Arc::new(files);
+        self.hold(&files);
+        self.branch_mut(MAIN)?.state.files = files;
+        Ok(())
+    }
+
+    pub fn find(&self, name: &str) -> Result<&Arc<BranchData>> {
+        self.by_name
+            .get(name)
+            .and_then(|id| self.by_id.get(id))
+            .ok_or_else(|| DatastoreError::NoBranch(name.to_string()))
+    }
+
+    pub fn by_id(&self, id: u64) -> Option<&Arc<BranchData>> {
+        self.by_id.get(&id)
+    }
+
+    /// In the order of their names.
+    pub fn list(&self) -> Vec<BranchInfo> {
+        let parent = |branch: &BranchData| {
+            let parent = self.by_id.get(&branch.parent)?;
+            (branch.id != MAIN).then(|| parent.name.to_string())
+        };
+        self.by_name
+            .values()
+            .filter_map(|id| self.by_id.get(id))
+            .map(|branch| BranchInfo {
+                name: branch.name.to_string(),
+                parent: parent(branch),
+            })
+            .collect()
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.by_id.keys().copied()
+    }
+
+    pub fn uses_file(&self, id: u64) -> bool {
+        self.files.contains_key(&id)
+    }
+
+    pub fn open_files(&self) -> Result<()> {
+        self.files.values().try_for_each(|used| used.file.open())
+    }
+
+    /// Announces a new file, before the entry that puts it in a branch is applied.
+    pub fn add_file(&mut self, file: Arc<DataFile>) {
+        self.files.insert(file.id, FileUse { file, count: 0 });
+    }
+
+    /// Files that no branch uses any more. Delete them only once the log is synced, else a
+    /// crash could bring back a branch without its files.
+    pub fn take_unused(&mut self) -> Vec<Arc<DataFile>> {
+        std::mem::take(&mut self.unused)
+    }
+
+    fn branch_mut(&mut self, id: u64) -> Result<&mut BranchData> {
+        self.by_id
+            .get_mut(&id)
+            .map(Arc::make_mut)
+            .ok_or_else(|| inconsistent(format!("branch {} is missing", id)))
+    }
+
+    /// Finds a file by number. While the log is read, the file is opened later.
+    fn file(&mut self, id: u64) -> Arc<DataFile> {
+        self.next_file = self.next_file.max(id + 1);
+        match self.files.get(&id) {
+            Some(used) => used.file.clone(),
+            None => Arc::new(DataFile::unopened(&self.dir, id)),
+        }
+    }
+
+    fn hold(&mut self, files: &[Arc<DataFile>]) {
+        for file in files {
+            match self.files.get_mut(&file.id) {
+                Some(used) => used.count += 1,
+                None => {
+                    let file = file.clone();
+                    self.files.insert(file.id, FileUse { file, count: 1 });
+                }
+            }
+        }
+    }
+
+    fn release(&mut self, files: &[Arc<DataFile>]) {
+        for file in files {
+            if let Some(used) = self.files.get_mut(&file.id) {
+                used.count -= 1;
+                if used.count == 0 {
+                    self.files.remove(&file.id);
+                    self.unused.push(file.clone());
+                }
+            }
+        }
+    }
+
+    /// Makes the change that the entry describes. Repeating the log from its start gives
+    /// every branch the same state again.
+    pub fn apply(&mut self, entry: Entry) -> Result<()> {
+        match entry {
+            Entry::Create { id, name, parent } => {
+                let mut state = self.branch_mut(parent)?.state.clone();
+                state.inherited = state.recent.len();
+                state.written = 0;
+                self.next_branch = self.next_branch.max(id + 1);
+                self.insert(BranchData {
+                    id,
+                    name: name.into(),
+                    parent,
+                    base: state.clone(),
+                    state,
+                });
+            }
+            Entry::Write { branch, records } => self.branch_mut(branch)?.state.add(records),
+            Entry::Merge { branch, records } => {
+                let child = self.branch_mut(branch)?;
+                let parent = child.parent;
+                let old_base = std::mem::replace(&mut child.base, child.state.clone());
+                let new_files = child.state.files.clone();
+                self.hold(&new_files);
+                self.release(&old_base.files);
+                self.branch_mut(parent)?.state.add(records);
+            }
+            Entry::Drop { branch } => {
+                let dropped = self
+                    .by_id
+                    .remove(&branch)
+                    .ok_or_else(|| inconsistent(format!("branch {} is missing", branch)))?;
+                self.by_name.remove(&dropped.name);
+                self.release(&dropped.state.files);
+                self.release(&dropped.base.files);
+            }
+            Entry::Flush { branch, file } => {
+                let file = self.file(file);
+                self.hold(std::slice::from_ref(&file));
+                let state = &mut self.branch_mut(branch)?.state;
+                let mut files = state.files.to_vec();
+                *state = State {
+                    last_flush: file.id,
+                    files: {
+                        files.push(file);
+                        Arc::new(files)
+                    },
+                    ..State::default()
+                };
+            }
+            Entry::Replace { files, with } => self.replace(&files, with)?,
+            Entry::Start { .. }
+            | Entry::Files { .. }
+            | Entry::Recent { .. }
+            | Entry::Branch { .. } => {
+                return Err(inconsistent("saved state in the middle".to_string()))
+            }
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, branch: BranchData) {
+        self.hold(&branch.state.files);
+        self.hold(&branch.base.files);
+        self.by_name.insert(branch.name.clone(), branch.id);
+        self.by_id.insert(branch.id, Arc::new(branch));
+    }
+
+    /// Puts the file `with` in the place of `old` wherever these are listed next to each
+    /// other. A branch that has only some of them keeps those.
+    fn replace(&mut self, old: &[u64], with: u64) -> Result<()> {
+        let with = self.file(with);
+        // Lists are shared, so replace each only once and keep sharing the result.
+        let mut replaced: HashMap<*const Vec<Arc<DataFile>>, Option<FileList>> = HashMap::new();
+        let mut update = |files: &FileList| {
+            let updated = replaced.entry(Arc::as_ptr(files)).or_insert_with(|| {
+                let start = find_run(files, old)?;
+                let mut files = files.to_vec();
+                files.splice(start..start + old.len(), [with.clone()]);
+                Some(Arc::new(files))
+            });
+            updated.clone()
+        };
+        let updates: Vec<_> = self
+            .by_id
+            .iter()
+            .map(|(id, branch)| (*id, update(&branch.state.files), update(&branch.base.files)))
+            .filter(|(_, state, base)| state.is_some() || base.is_some())
+            .collect();
+        if updates.is_empty() {
+            return Err(inconsistent(format!("no branch lists the files {:?}", old)));
+        }
+        for (id, state, base) in updates {
+            let branch = self.branch_mut(id)?;
+            let mut released = Vec::new();
+            let mut held = Vec::new();
+            for (files, updated) in [
+                (&mut branch.state.files, state),
+                (&mut branch.base.files, base),
+            ] {
+                if let Some(updated) = updated {
+                    released.extend(files.iter().filter(|f| old.contains(&f.id)).cloned());
+                    held.push(with.clone());
+                    *files = updated;
+                }
+            }
+            self.hold(&held);
+            self.release(&released);
+        }
+        Ok(())
+    }
+
+    pub fn has_run(&self, files: &[u64]) -> bool {
+        self.lists().any(|list| find_run(list, files).is_some())
+    }
+
+    fn lists(&self) -> impl Iterator<Item = &FileList> {
+        self.by_id
+            .values()
+            .flat_map(|branch| [&branch.state.files, &branch.base.files])
+    }
+
+    /// Files of the branch that are worth merging into one.
+    pub fn pick_merge(&self, branch: u64) -> Option<Vec<Arc<DataFile>>> {
+        let files = &self.by_id.get(&branch)?.state.files;
+        let sizes: Vec<u64> = files.iter().map(|file| file.table().size()).collect();
+        // Most of the time there is nothing to merge, so check that first. It is cheap.
+        pick_merge(&sizes, &vec![false; sizes.len()])?;
+
+        let positions: HashMap<u64, usize> =
+            files.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut split = vec![false; files.len()];
+        for list in self.lists() {
+            if !seen.insert(Arc::as_ptr(list)) {
+                continue;
+            }
+            let mut listed = vec![false; files.len()];
+            for file in list.iter() {
+                if let Some(i) = positions.get(&file.id) {
+                    listed[*i] = true;
+                }
+            }
+            for i in 1..listed.len() {
+                split[i - 1] |= listed[i - 1] != listed[i];
+            }
+        }
+        Some(files[pick_merge(&sizes, &split)?].to_vec())
+    }
+
+    /// The whole state as the first lines of a new log. Branches share most of their files
+    /// and records, and the lines keep it that way, so the size follows what differs.
+    pub fn save(&self) -> Result<Vec<u8>> {
+        let mut saver = Saver::default();
+        add_line(
+            &mut saver.lines,
+            &Entry::Start {
+                version: 1,
+                next_branch: self.next_branch,
+                next_file: self.next_file,
+            },
+        )?;
+        // A parent has a lower number than its children, so it is always saved first.
+        for branch in self.by_id.values() {
+            let base = saver.state(&branch.base, branch.parent)?;
+            let state = saver.state(&branch.state, branch.id)?;
+            add_line(
+                &mut saver.lines,
+                &Entry::Branch {
+                    id: branch.id,
+                    name: branch.name.to_string(),
+                    parent: branch.parent,
+                    state,
+                    base,
+                },
+            )?;
+        }
+        Ok(saver.lines)
+    }
+
+    /// Rebuilds the state from a log.
+    pub fn load(dir: &Path, entries: Vec<Entry>) -> Result<Branches> {
+        let mut branches = Branches::new(dir);
+        let mut lists: Vec<FileList> = Vec::new();
+        let mut recents: Vec<Recent> = Vec::new();
+        for entry in entries {
+            match entry {
+                Entry::Start {
+                    next_branch,
+                    next_file,
+                    ..
+                } => {
+                    branches.next_branch = next_branch;
+                    branches.next_file = next_file;
+                }
+                Entry::Files { id, files } => {
+                    in_order(id, lists.len())?;
+                    let files: Vec<_> = files.into_iter().map(|id| branches.file(id)).collect();
+                    // Not counted, but lets later lists find the same file.
+                    for file in &files {
+                        if !branches.uses_file(file.id) {
+                            branches.add_file(file.clone());
+                        }
+                    }
+                    lists.push(Arc::new(files));
+                }
+                Entry::Recent {
+                    id,
+                    from,
+                    records,
+                    removed,
+                } => {
+                    in_order(id, recents.len())?;
+                    let mut recent = match from {
+                        Some(from) => saved(&recents, from)?,
+                        None => Recent::new(),
+                    };
+                    for key in removed {
+                        recent.remove(key.as_str());
+                    }
+                    for record in records {
+                        recent.insert(record.key.as_str().into(), Arc::new(record));
+                    }
+                    recents.push(recent);
+                }
+                Entry::Branch {
+                    id,
+                    name,
+                    parent,
+                    state,
+                    base,
+                } => {
+                    let restore = |from: SavedState| -> Result<State> {
+                        Ok(State {
+                            files: saved(&lists, from.files)?,
+                            recent: saved(&recents, from.recent)?,
+                            inherited: from.inherited,
+                            written: from.written,
+                            last_flush: from.last_flush,
+                        })
+                    };
+                    let (state, base) = (restore(state)?, restore(base)?);
+                    branches.insert(BranchData {
+                        id,
+                        name: name.into(),
+                        parent,
+                        state,
+                        base,
+                    });
+                }
+                entry => branches.apply(entry)?,
+            }
+        }
+        // These may be long gone already. What is left is cleared by folder listing.
+        branches.unused.clear();
+        Ok(branches)
+    }
+
+    /// Checks that the counts match the lists, as a test of everything that changes them.
+    #[cfg(test)]
+    pub fn check_file_uses(&self) {
+        let mut counts: std::collections::BTreeMap<u64, usize> = Default::default();
+        for file in self.lists().flat_map(|list| list.iter()) {
+            *counts.entry(file.id).or_default() += 1;
+        }
+        let kept: std::collections::BTreeMap<u64, usize> =
+            self.files.iter().map(|(id, f)| (*id, f.count)).collect();
+        assert_eq!(kept, counts);
+    }
+
+    #[cfg(test)]
+    pub fn file_ids(&self) -> Vec<u64> {
+        self.files.keys().copied().collect()
+    }
+}
+
+fn find_run(list: &[Arc<DataFile>], run: &[u64]) -> Option<usize> {
+    let start = list.iter().position(|file| Some(&file.id) == run.first())?;
+    let found = list.get(start..start + run.len())?;
+    found
+        .iter()
+        .map(|file| file.id)
+        .eq(run.iter().copied())
+        .then_some(start)
+}
+
+fn inconsistent(reason: String) -> DatastoreError {
+    DatastoreError::Corrupt(format!("wal.log: {}", reason))
+}
+
+fn in_order(id: usize, expected: usize) -> Result<()> {
+    if id != expected {
+        return Err(inconsistent(format!("saved state {} is missing", expected)));
+    }
+    Ok(())
+}
+
+fn saved<T: Clone>(saved: &[T], id: usize) -> Result<T> {
+    saved
+        .get(id)
+        .cloned()
+        .ok_or_else(|| inconsistent(format!("saved state {} is missing", id)))
+}
+
+#[derive(Default)]
+struct Saver {
+    lines: Vec<u8>,
+    lists: HashMap<*const Vec<Arc<DataFile>>, usize>,
+    recents: Vec<Recent>,
+    /// The last saved records for a branch, or its children's bases, and a `last_flush`.
+    near: HashMap<(u64, u64), usize>,
+    /// The same for any branch.
+    any: HashMap<u64, usize>,
+}
+
+impl Saver {
+    /// `owner` is the branch that the state was at some moment the state of.
+    fn state(&mut self, state: &State, owner: u64) -> Result<SavedState> {
+        Ok(SavedState {
+            files: self.files(&state.files)?,
+            recent: self.recent(state, owner)?,
+            inherited: state.inherited,
+            written: state.written,
+            last_flush: state.last_flush,
+        })
+    }
+
+    fn files(&mut self, files: &FileList) -> Result<usize> {
+        if let Some(id) = self.lists.get(&Arc::as_ptr(files)) {
+            return Ok(*id);
+        }
+        let id = self.lists.len();
+        self.lists.insert(Arc::as_ptr(files), id);
+        let files = files.iter().map(|file| file.id).collect();
+        add_line(&mut self.lines, &Entry::Files { id, files })?;
+        Ok(id)
+    }
+
+    fn recent(&mut self, state: &State, owner: u64) -> Result<usize> {
+        let near = (owner, state.last_flush);
+        let from = self
+            .near
+            .get(&near)
+            .or_else(|| self.any.get(&state.last_flush))
+            .copied();
+        let id = match from {
+            Some(from) if self.recents[from].ptr_eq(&state.recent) => from,
+            _ => {
+                let empty = Recent::new();
+                let mut records = Vec::new();
+                let mut removed = Vec::new();
+                for item in from
+                    .map_or(&empty, |id| &self.recents[id])
+                    .diff(&state.recent)
+                {
+                    match item {
+                        DiffItem::Add(_, record)
+                        | DiffItem::Update {
+                            new: (_, record), ..
+                        } => records.push((**record).clone()),
+                        DiffItem::Remove(key, _) => removed.push(key.to_string()),
+                    }
+                }
+                let id = self.recents.len();
+                self.recents.push(state.recent.clone());
+                add_line(
+                    &mut self.lines,
+                    &Entry::Recent {
+                        id,
+                        from,
+                        records,
+                        removed,
+                    },
+                )?;
+                id
+            }
+        };
+        self.near.insert(near, id);
+        self.any.insert(state.last_flush, id);
+        Ok(id)
+    }
+}

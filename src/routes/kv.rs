@@ -1,8 +1,6 @@
 use actix_web::{
-    delete,
     dev::Payload,
     error::ErrorBadRequest,
-    get, put,
     web::{self, Bytes},
     FromRequest, HttpRequest, HttpResponse, Responder,
 };
@@ -10,13 +8,50 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use std::future::{ready, Ready};
 use std::ops::Bound;
-use tracing::error;
 
-use crate::error::DatastoreError;
+use super::error_response;
 use crate::LsmEngine;
 
 const DEFAULT_SCAN_LIMIT: usize = 100;
 const MAX_SCAN_LIMIT: usize = 1000;
+
+fn main_branch() -> String {
+    "main".to_string()
+}
+
+#[derive(Deserialize)]
+pub struct BranchPath {
+    #[serde(default = "main_branch")]
+    pub branch: String,
+}
+
+/// The branch and key in the request path. `web::Path` replaces bytes that aren't UTF-8, which
+/// would make different keys the same, so this decodes the original path and rejects them.
+pub struct KeyPath {
+    branch: String,
+    key: String,
+}
+
+impl FromRequest for KeyPath {
+    type Error = actix_web::Error;
+    type Future = Ready<Result<Self, Self::Error>>;
+
+    fn from_request(request: &HttpRequest, _: &mut Payload) -> Self::Future {
+        let decode = |part: &str| Some(percent_decode_str(part).decode_utf8().ok()?.into_owned());
+        let path = request.uri().path();
+        let parts = match path.strip_prefix("/branches/") {
+            Some(rest) => rest.split_once("/kv/"),
+            None => path.strip_prefix("/kv/").map(|key| ("main", key)),
+        };
+        let parsed = parts.and_then(|(branch, key)| {
+            Some(KeyPath {
+                branch: decode(branch)?,
+                key: decode(key)?,
+            })
+        });
+        ready(parsed.ok_or_else(|| ErrorBadRequest("The key must be UTF-8 text")))
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ScanQuery {
@@ -39,68 +74,51 @@ struct ScanResponse {
     next: Option<String>,
 }
 
-/// The key in the request path. `web::Path` replaces bytes that aren't UTF-8, which would make
-/// different keys the same, so this decodes the original path and rejects them.
-pub struct Key(String);
-
-impl FromRequest for Key {
-    type Error = actix_web::Error;
-    type Future = Ready<Result<Self, Self::Error>>;
-
-    fn from_request(request: &HttpRequest, _: &mut Payload) -> Self::Future {
-        let key = percent_decode_str(request.uri().path())
-            .decode_utf8()
-            .ok()
-            .and_then(|path| path.strip_prefix("/kv/").map(|key| Key(key.to_string())));
-        ready(key.ok_or_else(|| ErrorBadRequest("The key must be UTF-8 text")))
-    }
-}
-
-#[get("/kv/{key:.+}")]
-pub async fn get_key(key: Key, engine: web::Data<LsmEngine>) -> impl Responder {
-    match engine.get(key.0).await {
+pub async fn get_key(path: KeyPath, engine: web::Data<LsmEngine>) -> impl Responder {
+    let KeyPath { branch, key } = path;
+    match engine.branch(branch).get(key).await {
         Ok(record) => match record.and_then(|record| record.value) {
             Some(value) => HttpResponse::Ok()
                 .content_type("text/plain; charset=utf-8")
                 .body(value),
             None => HttpResponse::NotFound().body("Key not found"),
         },
-        Err(e) => internal_error(e),
+        Err(e) => error_response(e),
     }
 }
 
-#[put("/kv/{key:.+}")]
-pub async fn put_key(key: Key, body: Bytes, engine: web::Data<LsmEngine>) -> impl Responder {
+pub async fn put_key(path: KeyPath, body: Bytes, engine: web::Data<LsmEngine>) -> impl Responder {
     let value = match String::from_utf8(body.to_vec()) {
         Ok(value) => value,
         Err(_) => return HttpResponse::BadRequest().body("The value must be UTF-8 text"),
     };
-    match engine.put(key.0, value).await {
+    let KeyPath { branch, key } = path;
+    match engine.branch(branch).put(key, value).await {
         Ok(()) => HttpResponse::NoContent().finish(),
-        Err(e) => internal_error(e),
+        Err(e) => error_response(e),
     }
 }
 
-#[delete("/kv/{key:.+}")]
-pub async fn delete_key(key: Key, engine: web::Data<LsmEngine>) -> impl Responder {
-    match engine.delete(key.0).await {
+pub async fn delete_key(path: KeyPath, engine: web::Data<LsmEngine>) -> impl Responder {
+    let KeyPath { branch, key } = path;
+    match engine.branch(branch).delete(key).await {
         Ok(true) => HttpResponse::NoContent().finish(),
         Ok(false) => HttpResponse::NotFound().body("Key not found"),
-        Err(e) => internal_error(e),
+        Err(e) => error_response(e),
     }
 }
 
-#[get("/kv")]
 pub async fn scan_keys(
+    path: web::Path<BranchPath>,
     query: web::Query<ScanQuery>,
     engine: web::Data<LsmEngine>,
 ) -> impl Responder {
     let query = query.into_inner();
-    let limit = query.limit.unwrap_or(DEFAULT_SCAN_LIMIT);
-    if limit == 0 || limit > MAX_SCAN_LIMIT {
-        return HttpResponse::BadRequest()
-            .body(format!("limit must be between 1 and {}", MAX_SCAN_LIMIT));
-    }
+    let limit = match page_size(query.limit) {
+        Ok(limit) => limit,
+        Err(response) => return response,
+    };
+    let branch = engine.branch(&path.branch);
 
     let prefix = query.prefix.unwrap_or_default();
     // A prefix is the range from the prefix itself up to the first key past it, so it combines
@@ -119,7 +137,7 @@ pub async fn scan_keys(
 
     let end = end.map_or(Bound::Unbounded, Bound::Excluded);
     // One extra record tells us whether there is another page, and where it starts.
-    match engine.scan(Bound::Included(start), end, limit + 1).await {
+    match branch.scan(Bound::Included(start), end, limit + 1).await {
         Ok(mut records) => {
             let next = if records.len() > limit {
                 records.pop().map(|record| record.key)
@@ -137,8 +155,17 @@ pub async fn scan_keys(
                 .collect();
             HttpResponse::Ok().json(ScanResponse { items, next })
         }
-        Err(e) => internal_error(e),
+        Err(e) => error_response(e),
     }
+}
+
+pub fn page_size(limit: Option<usize>) -> Result<usize, HttpResponse> {
+    let limit = limit.unwrap_or(DEFAULT_SCAN_LIMIT);
+    if limit == 0 || limit > MAX_SCAN_LIMIT {
+        return Err(HttpResponse::BadRequest()
+            .body(format!("limit must be between 1 and {}", MAX_SCAN_LIMIT)));
+    }
+    Ok(limit)
 }
 
 /// The smallest string greater than every string that starts with `prefix`, if there is one.
@@ -152,11 +179,6 @@ fn prefix_end(prefix: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn internal_error(e: DatastoreError) -> HttpResponse {
-    error!("Datastore error: {}", e);
-    HttpResponse::InternalServerError().body("Datastore error")
 }
 
 #[cfg(test)]
@@ -175,7 +197,7 @@ mod tests {
         let app = init_service(
             App::new()
                 .app_data(web::Data::new(engine.clone()))
-                .service(put_key),
+                .configure(crate::configure),
         )
         .await;
         let request = TestRequest::put()

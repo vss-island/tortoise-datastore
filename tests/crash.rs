@@ -2,13 +2,14 @@
 //! confirmed is still there. This covers a crash of the server, not a power loss.
 #![cfg(unix)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
+use std::ops::Bound;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tortoise_datastore::LsmEngine;
+use tortoise_datastore::{LsmEngine, Merged, OnConflict, Options};
 
 const DIR_VARIABLE: &str = "TORTOISE_CRASH_TEST_DIR";
 const ROUND_VARIABLE: &str = "TORTOISE_CRASH_TEST_ROUND";
@@ -42,10 +43,10 @@ async fn crash_test_writer() {
     }
 }
 
-/// Runs the writer, kills it after `run_for`, and returns the keys it confirmed.
-fn write_until_killed(dir: &Path, round: usize, run_for: Duration) -> Vec<String> {
+/// Runs the writer, kills it after `run_for`, and returns what it confirmed.
+fn write_until_killed(writer: &str, dir: &Path, round: usize, run_for: Duration) -> Vec<String> {
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "crash_test_writer", "--nocapture"])
+        .args(["--ignored", "--exact", writer, "--nocapture"])
         .env(DIR_VARIABLE, dir)
         .env(ROUND_VARIABLE, round.to_string())
         .stdout(Stdio::null())
@@ -85,7 +86,7 @@ async fn confirmed_writes_survive_a_kill() {
     for round in 0..ROUNDS {
         // Different lengths, so the kills land at different points.
         let run_for = Duration::from_millis(100 + 37 * round as u64);
-        let keys = write_until_killed(dir.path(), round, run_for);
+        let keys = write_until_killed("crash_test_writer", dir.path(), round, run_for);
         assert!(!keys.is_empty(), "round {} confirmed nothing", round);
 
         let engine = LsmEngine::open(dir.path()).unwrap();
@@ -98,4 +99,113 @@ async fn confirmed_writes_survive_a_kill() {
     // Enough to have crossed many flushes, or the test proves little.
     assert!(confirmed.len() > 5000, "only {} writes", confirmed.len());
     println!("{} confirmed writes, none lost", confirmed.len());
+}
+
+const KEYS_PER_BRANCH: usize = 5;
+
+/// Small limits, so that kills also land in flushes, merges of files and log rewrites.
+fn open_small(dir: impl AsRef<Path>) -> LsmEngine {
+    let options = Options {
+        max_recent_records: 50,
+        max_recent_bytes: 1024 * 1024,
+        max_log_growth: 20_000,
+    };
+    LsmEngine::open_with(dir.as_ref(), options).unwrap()
+}
+
+fn confirm(what: String) {
+    let line = format!("confirmed {}\n", what);
+    std::io::stderr().write_all(line.as_bytes()).unwrap();
+}
+
+/// Not a test by itself: `branches_survive_a_kill` runs it in a new process.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs as the child process of the crash test"]
+async fn crash_test_brancher() {
+    let dir = std::env::var(DIR_VARIABLE).expect("started by the crash test");
+    let round = std::env::var(ROUND_VARIABLE).unwrap();
+    let engine = open_small(dir);
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let main = engine.main();
+            let round = round.clone();
+            tokio::spawn(async move {
+                for i in 0.. {
+                    let name = format!("{}-{}-{}", round, writer, i);
+                    let branch = main.create_branch(&name).await.unwrap();
+                    for k in 0..KEYS_PER_BRANCH {
+                        let key = format!("{}/{}", name, k);
+                        branch.put(key, name.clone()).await.unwrap();
+                    }
+                    confirm(format!("written {}", name));
+                    // One in ten stays, unmerged.
+                    if i % 10 == 0 {
+                        continue;
+                    }
+                    let merged = branch.merge(OnConflict::Fail).await.unwrap();
+                    assert_eq!(merged, Merged::Done(KEYS_PER_BRANCH));
+                    confirm(format!("merged {}", name));
+                    branch.drop_branch().await.unwrap();
+                    confirm(format!("dropped {}", name));
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn branches_survive_a_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut confirmed: Vec<(String, String)> = Vec::new();
+    for round in 0..ROUNDS / 2 {
+        let run_for = Duration::from_millis(100 + 37 * round as u64);
+        let lines = write_until_killed("crash_test_brancher", dir.path(), round, run_for);
+        assert!(!lines.is_empty(), "round {} confirmed nothing", round);
+        confirmed.extend(lines.iter().map(|line| {
+            let (what, name) = line.split_once(' ').unwrap();
+            (what.to_string(), name.to_string())
+        }));
+
+        let engine = open_small(dir.path());
+        let merged = count_keys(&engine, "main").await;
+        let branches: HashSet<String> = engine.branches().into_iter().map(|b| b.name).collect();
+        for (name, count) in &merged {
+            assert_eq!(*count, KEYS_PER_BRANCH, "half of {} was merged", name);
+        }
+        for (what, name) in &confirmed {
+            match what.as_str() {
+                "merged" => assert!(merged.contains_key(name), "lost the merge of {}", name),
+                "dropped" => assert!(!branches.contains(name), "{} is back", name),
+                _ => assert!(
+                    merged.contains_key(name)
+                        || count_keys(&engine, name).await.get(name) == Some(&KEYS_PER_BRANCH),
+                    "lost writes to {}",
+                    name
+                ),
+            }
+        }
+    }
+    let merged = confirmed.iter().filter(|(what, _)| what == "merged");
+    let merged = merged.count();
+    assert!(merged > 500, "only {} merges", merged);
+    println!("{} confirmed merges, none lost", merged);
+}
+
+/// How many keys the branch has for each name in the first part of the key.
+async fn count_keys(engine: &LsmEngine, branch: &str) -> HashMap<String, usize> {
+    let records = engine
+        .branch(branch)
+        .scan(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+        .await
+        .unwrap();
+    let mut counts = HashMap::new();
+    for record in records {
+        let name = record.key.split('/').next().unwrap().to_string();
+        assert_eq!(record.value.as_deref(), Some(name.as_str()));
+        *counts.entry(name).or_default() += 1;
+    }
+    counts
 }

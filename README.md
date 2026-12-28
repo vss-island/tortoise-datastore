@@ -1,6 +1,6 @@
 # Tortoise data store
 
-A small key-value store with an HTTP API, built on a log-structured merge tree.
+A key-value store with cheap branches and an HTTP API, built on a log-structured merge tree. An AI agent, or anyone else, can try changes in a branch, compare them, and then merge or drop the branch.
 
 ## Run it
 
@@ -50,6 +50,39 @@ Keys and values are UTF-8 text, and anything else gets a 400. Percent-encode spe
 
 `next` is null on the last page. Otherwise, send it as `start` to get the next page.
 
+## Branches
+
+A branch starts out equal to the branch it is made from, and later changes on either side don't show up on the other. Making one takes the same short time however much data there is, because it copies nothing.
+
+```sh
+curl -X PUT http://127.0.0.1:8088/branches/try-1
+curl -X PUT http://127.0.0.1:8088/branches/try-1/kv/user:1 -d 'Ada Lovelace'
+curl http://127.0.0.1:8088/branches/try-1/changes
+curl -X POST http://127.0.0.1:8088/branches/try-1/merge
+curl -X DELETE http://127.0.0.1:8088/branches/try-1
+```
+
+| Request | Result |
+| --- | --- |
+| `PUT /branches/{name}` | Makes a branch of `main`, or of another branch with `?from=`. Returns 201, or 409 if the name is taken. |
+| `GET /branches` | Lists the branches and what each was made from. |
+| `/branches/{name}/kv` | The key-value API above, for this branch. `/kv` is the branch `main`. |
+| `GET /branches/{name}/changes` | Lists the keys that the branch changed, with the values before and after. Accepts `start` and `limit`. |
+| `POST /branches/{name}/merge` | Makes the branch's changes in the branch it was made from, all at once. |
+| `DELETE /branches/{name}` | Deletes the branch and its unmerged changes. |
+
+To keep an agent away from `main`, give it `http://127.0.0.1:8088/branches/try-1` as the address of its store. This prevents mistakes, not attacks.
+
+If both sides set a key to different values, a merge changes nothing and returns 409 with each such key and its values:
+
+```json
+{"conflicts": [{"key": "user:1", "base": "Ada", "branch": "Ada Lovelace", "parent": "Ada King"}]}
+```
+
+Merge with `?on_conflict=branch` or `?on_conflict=parent` to pick a side for all of them. After a merge the branch stays, and the next merge only looks at later changes. It doesn't pick up what others changed in `main`, so make a new branch for that.
+
+Names have up to 100 letters, digits, dots, dashes and underscores, and can't start with a dot.
+
 ## Configure it
 
 Settings are environment variables, and all of them are optional.
@@ -92,10 +125,12 @@ TORTOISE_ADDR=0.0.0.0:8088 TORTOISE_DATA_DIR=. \
   TORTOISE_TLS_CERT=cert.pem TORTOISE_TLS_KEY=key.pem cargo run --bin server
 ```
 
-The first start converts existing data files to a new format and then removes the old ones. Earlier versions can't read the new files, so back up the data folder first if you may want to go back.
+The first start converts existing data files to a new format and then removes the old ones. Data files and the log, `wal.log`, both change, and the log now records which files belong to which branch, so never delete it. Earlier versions can't read either, so back up the data folder first if you may want to go back.
 
 ## Test it
 
 ```sh
 cargo test
 ```
+
+To measure what branches cost, run `cargo bench --bench branches`.
