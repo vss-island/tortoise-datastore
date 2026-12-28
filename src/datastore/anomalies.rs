@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,6 +17,7 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use tempfile::{tempdir, TempDir};
 
 use super::disk::{Disk, Failures};
+use super::table;
 use super::{BranchName, Expected, LsmEngine, Merged, OnConflict, Options, Update, Updated, Value};
 use crate::error::DatastoreError;
 use crate::Result;
@@ -549,6 +551,61 @@ async fn soak_anomalies() {
         }
         seed += 1;
     }
+}
+
+/// The same script has to end the same, whichever ways there are to save time, and without any.
+/// SQLite does this by switching off its query optimizations.
+#[tokio::test]
+async fn no_shortcut_changes_what_the_store_holds() {
+    const NEVER: usize = usize::MAX / 1024;
+    let nothing_moves = Options {
+        max_recent_records: NEVER,
+        max_recent_bytes: u64::MAX / 1024,
+        max_log_growth: u64::MAX / 1024,
+        ..TINY
+    };
+    let all_at_once = Options {
+        max_quick_merge: NEVER,
+        ..TINY
+    };
+    let all_planned = Options {
+        max_quick_merge: 0,
+        ..TINY
+    };
+    let _in_use = table::SHORTCUTS_IN_USE.lock().await;
+    let mut wrong = Vec::new();
+    for (name, options, shortcuts) in [
+        ("as usual", TINY, true),
+        ("without shortcuts", TINY, false),
+        ("without data files", nothing_moves, true),
+        ("merges at once", all_at_once, true),
+        ("planned merges", all_planned, true),
+    ] {
+        table::NO_SHORTCUTS.store(!shortcuts, SeqCst);
+        for seed in 0..6 {
+            let dir = tempdir().unwrap();
+            let _disk = Disk::watch(dir.path());
+            let (steps, models) = script(seed, 250, first_model());
+            let mut engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
+            for (step, model) in steps.iter().zip(&models[1..]) {
+                if let Step::Reopen = step {
+                    drop(engine);
+                    engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
+                } else {
+                    step.run(&engine).await.unwrap();
+                }
+                if rand::random::<u8>() < 10 && read_all(&engine).await.unwrap() != *model {
+                    wrong.push((name, seed));
+                    break;
+                }
+            }
+            if read_all(&engine).await.unwrap() != models[steps.len()] {
+                wrong.push((name, seed));
+            }
+        }
+    }
+    table::NO_SHORTCUTS.store(false, SeqCst);
+    assert_eq!(wrong, []);
 }
 
 /// Many clients at once, whose changes share syncs and overlap with work in the background.

@@ -24,7 +24,7 @@ use tracing::{error, info, warn};
 use super::disk as fs;
 use super::folder::Folder;
 use super::ids::FileId;
-use super::table::{sync_dir, Table, TableBuilder, TableIter};
+use super::table::{sync_dir, takes_shortcuts, Table, TableBuilder, TableIter};
 use super::Record;
 use crate::error::DatastoreError;
 use crate::Result;
@@ -106,9 +106,10 @@ pub fn get_from(
     let mut best = recent;
     for file in files.iter().rev() {
         let table = file.table();
-        if best
-            .as_ref()
-            .is_some_and(|best| best.timestamp >= table.max_timestamp())
+        if takes_shortcuts()
+            && best
+                .as_ref()
+                .is_some_and(|best| best.timestamp >= table.max_timestamp())
         {
             continue;
         }

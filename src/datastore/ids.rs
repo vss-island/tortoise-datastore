@@ -61,6 +61,7 @@ pub struct FileId(u64);
 impl FileId {
     pub const FIRST: FileId = FileId(1);
 
+    #[cfg(any(test, fuzzing))]
     pub const fn new(number: u64) -> FileId {
         FileId(number)
     }

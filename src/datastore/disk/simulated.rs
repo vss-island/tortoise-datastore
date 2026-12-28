@@ -171,6 +171,11 @@ impl Disk {
         state.failed
     }
 
+    /// How many operations there were, reads included.
+    pub fn operations(&self) -> usize {
+        self.state().operations
+    }
+
     pub fn failed(&self) -> usize {
         self.state().failed
     }

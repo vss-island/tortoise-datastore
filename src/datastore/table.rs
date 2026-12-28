@@ -67,6 +67,24 @@ fn bloom_hash(key: &[u8]) -> u64 {
     hash ^ (hash >> 31)
 }
 
+/// Whether reads take the shortcuts that must never change what they find. Always, except in tests
+/// that compare the two.
+#[cfg(not(test))]
+pub const fn takes_shortcuts() -> bool {
+    true
+}
+
+#[cfg(test)]
+pub static NO_SHORTCUTS: AtomicBool = AtomicBool::new(false);
+/// Held by tests that depend on `NO_SHORTCUTS`.
+#[cfg(test)]
+pub static SHORTCUTS_IN_USE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub fn takes_shortcuts() -> bool {
+    !NO_SHORTCUTS.load(SeqCst)
+}
+
 /// Answers "could this file hold the key?" without touching the disk.
 struct Bloom {
     hashes: u32,
@@ -507,7 +525,7 @@ impl Table {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
-        if key > self.last_key.as_str() || !self.bloom.may_contain(key) {
+        if takes_shortcuts() && (key > self.last_key.as_str() || !self.bloom.may_contain(key)) {
             return Ok(None);
         }
         let Some(block) = self.block_for(key) else {
@@ -582,5 +600,99 @@ impl Iterator for TableIter {
             }
             self.next_block += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datastore::disk::Disk;
+    use crate::datastore::folder::Folder;
+    use crate::datastore::tables::write_table;
+
+    fn record(key: String, value: Option<Vec<u8>>) -> Record {
+        Record {
+            key,
+            value: value.map(Value::from),
+            timestamp: u128::MAX,
+        }
+    }
+
+    /// Sizes at which a block, or a part that is synced, is just full or just not.
+    #[test]
+    fn records_of_all_sizes_around_the_limits_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let _disk = Disk::watch(dir.path());
+        let folder = Folder::new(dir.path(), 2);
+        // What a record with a key of one byte takes up besides its value.
+        let overhead = 4 + 4 + 16 + 1 + 1;
+        let block = BLOCK_SIZE - overhead;
+        let sizes = [0, 1, block / 2, block - 1, block, block + 1, 2 * block];
+        let large = [SYNC_EVERY - overhead - 1, SYNC_EVERY - overhead, SYNC_EVERY];
+        let mut id = FileId::FIRST;
+        let mut write = |records: &[Record]| {
+            id = id.next();
+            let table = write_table(&folder, id, records).unwrap();
+            table.check().unwrap();
+            let table = Arc::new(table);
+            let found: Result<Vec<Record>> = table.iter_from(Bound::Unbounded).collect();
+            assert!(found.unwrap() == records);
+            for record in records {
+                assert!(table.get(&record.key).unwrap().as_ref() == Some(record));
+            }
+            table
+        };
+        assert_eq!(write(&[]).get("a").unwrap(), None);
+        write(&[record(String::new(), None)]);
+        write(&[record("\u{10ffff}".repeat(5000), Some(Vec::new()))]);
+        for size in sizes.into_iter().chain(large) {
+            let value = vec![b'v'; size];
+            write(&[record("a".into(), Some(value.clone()))]);
+            write(&["a", "b", "c"].map(|key| record(key.into(), Some(value.clone()))));
+            write(&[
+                record("a".into(), Some(value)),
+                record("b".into(), None),
+                record("c".into(), Some(b"v".to_vec())),
+            ]);
+        }
+    }
+
+    /// Without this, a filter that lets everything through would only make reads slow.
+    #[test]
+    fn looking_for_a_missing_key_hardly_ever_reads_the_disk() {
+        let _in_use = SHORTCUTS_IN_USE.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Disk::watch(dir.path());
+        let folder = Folder::new(dir.path(), 2);
+        let records: Vec<Record> = (0..2000)
+            .map(|i| record(format!("k{i:05}"), Some(vec![b'v'; 20])))
+            .collect();
+        let table = write_table(&folder, FileId::FIRST, &records).unwrap();
+        let before = disk.operations();
+        for i in 0..2000 {
+            assert!(table.get(&format!("k{i:05}x")).unwrap().is_none());
+        }
+        let reads = disk.operations() - before;
+        assert!(reads < 60, "{reads} reads for 2000 missing keys");
+        for i in 0..2000 {
+            assert!(table.get(&format!("k{i:05}")).unwrap().is_some());
+        }
+        let reads = disk.operations() - before - reads;
+        assert_eq!(reads, 2000, "one block for each key");
+    }
+
+    /// The filter is stored, so other bits would hide the keys of existing files.
+    #[test]
+    fn the_filter_of_existing_files_keeps_working() {
+        let mut bloom = Bloom::new(10);
+        for key in ["", "a", "user:1", "\u{e9}"] {
+            bloom.insert(key);
+        }
+        let bits: String = bloom
+            .bits
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(bits, "241009c0300a58804211810621");
     }
 }
