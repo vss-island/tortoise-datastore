@@ -7,10 +7,10 @@ mod routes;
 
 pub use auth::{require_token, Access, AccessControl, AccessError, Caller};
 pub use datastore::{
-    Branch, BranchInfo, Change, Conflict, LsmEngine, Merged, OnConflict, Operations, Options, Page,
-    PageLimit,
+    check_store, Branch, BranchInfo, Change, Checked, Conflict, LsmEngine, Merged, OnConflict,
+    Operations, Options, Page, PageLimit,
 };
 pub use error::Result;
 pub use limits::{limit_requests, Limits};
 pub use metrics::{record_requests, HttpMetrics};
-pub use routes::configure;
+pub use routes::{configure, BackupFolder};

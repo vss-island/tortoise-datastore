@@ -266,10 +266,13 @@ impl Branches {
         self.files.contains_key(&id)
     }
 
+    /// Every file that some branch uses.
+    pub fn files(&self) -> impl Iterator<Item = &Arc<DataFile>> {
+        self.files.values().map(|used| &used.file)
+    }
+
     pub fn open_files(&self) -> Result<()> {
-        self.files
-            .values()
-            .try_for_each(|used| used.file.open(&self.folder))
+        self.files().try_for_each(|file| file.open(&self.folder))
     }
 
     /// Announces a new file, before the entry that puts it in a branch is applied.
