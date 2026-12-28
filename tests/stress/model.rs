@@ -170,6 +170,7 @@ impl Model {
         (self.list(), self.transfers).hash(&mut hasher);
         for branch in self.branches.values() {
             (branch.values.hash, branch.base.hash).hash(&mut hasher);
+            (&branch.shared, branch.transfers).hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -193,7 +194,8 @@ impl Model {
         self.branches.insert(name.to_string(), branch);
     }
 
-    pub fn merge(&mut self, name: &str, on_conflict: OnConflict) -> Merge {
+    /// Merges the branch into its parent, or takes in the changes of the parent.
+    pub fn merge(&mut self, name: &str, on_conflict: OnConflict, refresh: bool) -> Merge {
         let branch = self.branches[name].clone();
         let mut parents = self.branches.iter();
         let Some((parent, _)) = parents.find(|(_, other)| Some(other.id) == branch.parent) else {
@@ -236,8 +238,16 @@ impl Model {
             let listed = listed.map(|(_, conflict)| conflict).collect();
             return Merge::Conflicts(listed, total);
         }
-        self.branches[&parent].values = values;
-        self.branches[name].base = branch.values;
+        if refresh {
+            // As if it had been made just now.
+            self.create(name, &parent);
+            let refreshed = &mut self.branches[name];
+            refreshed.id = branch.id;
+            refreshed.values = values;
+        } else {
+            self.branches[&parent].values = values;
+            self.branches[name].base = branch.values;
+        }
         Merge::Done(count)
     }
 }

@@ -62,6 +62,8 @@ pub enum Ask {
     Merge {
         name: String,
         on_conflict: OnConflict,
+        /// Takes in the changes of the parent, instead of changing it.
+        refresh: bool,
     },
     Drop {
         name: String,
@@ -96,6 +98,7 @@ pub enum Answer {
     /// A condition doesn't hold. Names those keys only for updates of several.
     Refused(Vec<KeyVersion>),
     Created,
+    /// How many keys changed in the parent, or how many changes are left after a refresh.
     Merged(usize),
     /// The first conflicts, and how many there are.
     Conflicts(Vec<Conflict>, usize),

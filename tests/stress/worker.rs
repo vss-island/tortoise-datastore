@@ -524,10 +524,11 @@ impl Worker {
 
     fn merge(&mut self) -> Checked {
         let name = self.branch();
-        let on_conflict = self.policy();
+        let (on_conflict, refresh) = (self.policy(), self.rng.gen_bool(0.4));
         let ask = Ask::Merge {
             name: name.clone(),
             on_conflict,
+            refresh,
         };
         if name == MAIN {
             return self.expect(ask, Answer::IsMain);
@@ -536,11 +537,15 @@ impl Worker {
             return self.expect(ask, Answer::NoBranch);
         }
         let mut after = self.model.clone();
-        match after.merge(&name, on_conflict) {
+        match after.merge(&name, on_conflict, refresh) {
             Merge::NoParent => self.expect(ask, Answer::NoParent),
             Merge::Conflicts(listed, total) => self.expect(ask, Answer::Conflicts(listed, total)),
             Merge::Done(count) => {
                 self.shared.merges.fetch_add(1, SeqCst);
+                if refresh {
+                    // It can bring back a version that the branch had before.
+                    self.old_versions.retain(|(branch, _, _)| *branch != name);
+                }
                 self.change(ask, after, Answer::Merged(count))
             }
         }
@@ -686,6 +691,7 @@ impl Worker {
         Ask::Merge {
             name: name.to_string(),
             on_conflict: self.policy(),
+            refresh: self.rng.gen_bool(0.4),
         }
     }
 
@@ -810,6 +816,7 @@ impl Worker {
         let ask = Ask::Merge {
             name: name.clone(),
             on_conflict: OnConflict::Fail,
+            refresh: false,
         };
         self.write(ask, after, |_, _, answer| match answer {
             Answer::Merged(3) => Ok(true),

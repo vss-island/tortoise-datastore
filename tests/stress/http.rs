@@ -218,13 +218,18 @@ fn to_request(ask: &Ask) -> Request {
             Request::new("POST", keys_path(branch)).body(body.to_string())
         }
         Ask::Create { name, from } => Request::new("PUT", format!("/branches/{name}?from={from}")),
-        Ask::Merge { name, on_conflict } => {
+        Ask::Merge {
+            name,
+            on_conflict,
+            refresh,
+        } => {
+            let what = if *refresh { "refresh" } else { "merge" };
             let on_conflict = match on_conflict {
                 OnConflict::Fail => "fail",
                 OnConflict::Branch => "branch",
                 OnConflict::Parent => "parent",
             };
-            let path = format!("/branches/{name}/merge?on_conflict={on_conflict}");
+            let path = format!("/branches/{name}/{what}?on_conflict={on_conflict}");
             Request::new("POST", path)
         }
         Ask::Drop { name } => Request::new("DELETE", format!("/branches/{name}")),
@@ -291,8 +296,9 @@ fn to_answer(ask: &Ask, response: &Response) -> Answer {
         (Ask::Create { name, from }, 201) => body()
             .filter(|body| *body == json!({ "name": name, "parent": from }))
             .map(|_| Answer::Created),
-        (Ask::Merge { .. }, 200) => {
-            body().and_then(|body| Some(Answer::Merged(body["merged"].as_u64()? as usize)))
+        (Ask::Merge { refresh, .. }, 200) => {
+            let field = if *refresh { "changes" } else { "merged" };
+            body().and_then(|body| Some(Answer::Merged(body[field].as_u64()? as usize)))
         }
         (Ask::Merge { .. }, 409) if response.body.starts_with('{') => body().and_then(|body| {
             let conflicts = list(&body["conflicts"], |item| {

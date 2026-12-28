@@ -37,7 +37,11 @@ fn apply(ask: &Ask, model: &mut Model) -> Answer {
         }
         Ask::Merge { name, .. } | Ask::Drop { name } if name == MAIN => Answer::IsMain,
         Ask::Merge { name, .. } if !model.branches.contains_key(name) => Answer::NoBranch,
-        Ask::Merge { name, on_conflict } => match model.merge(name, *on_conflict) {
+        Ask::Merge {
+            name,
+            on_conflict,
+            refresh,
+        } => match model.merge(name, *on_conflict, *refresh) {
             Merge::Done(count) => Answer::Merged(count),
             Merge::Conflicts(listed, total) => Answer::Conflicts(listed, total),
             Merge::NoParent => Answer::NoParent,
