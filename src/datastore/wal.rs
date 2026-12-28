@@ -150,42 +150,30 @@ impl Wal {
     /// An incomplete last batch is dropped. Other damage is an error, unless `recover` is
     /// set. Then this keeps a copy of the log and returns what is readable.
     pub fn open(path: &Path, recover: bool) -> Result<(Wal, Contents)> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e.into()),
+        let Read {
+            len,
+            has_batches,
+            without_branches,
+            parsed,
+        } = match read(path) {
+            Err(DatastoreError::IO(e)) if e.kind() == io::ErrorKind::NotFound => Read {
+                len: 0,
+                has_batches: false,
+                without_branches: true,
+                parsed: Parsed::default(),
+            },
+            found => found?,
         };
-        let corrupt =
-            |reason: String| DatastoreError::Corrupt(format!("{}: {}", path.display(), reason));
-
-        let has_batches = bytes.contains(&BATCH_START);
-        let parsed = if has_batches {
-            parse_batches(&bytes).map_err(corrupt)?
-        } else {
-            parse_without_batches(&bytes)
-        };
-        let without_branches = parsed.bare_records == parsed.entries.len();
-        let version = if has_batches {
-            VERSION
-        } else {
-            VERSION_WITHOUT_BATCHES
-        };
-        let starts_well = match parsed.entries.first() {
-            Some(Entry::Start { version: found, .. }) => *found == version,
-            _ => without_branches && !has_batches,
-        };
-        if !starts_well {
-            return Err(corrupt(
-                "the start of the log is missing or from a newer version".to_string(),
-            ));
-        }
         if let Some(offset) = parsed.damaged_at {
             if !recover {
-                return Err(corrupt(format!(
-                    "the log is damaged at byte {}, so confirmed changes are missing. Restore \
+                return Err(corrupt(
+                    path,
+                    format!(
+                        "the log is damaged at byte {}, so confirmed changes are missing. Restore \
                      a backup, or set TORTOISE_RECOVER=1 to go on with what is readable",
-                    offset
-                )));
+                        offset
+                    ),
+                ));
             }
             let copy = keep_copy(path)?;
             error!(
@@ -198,7 +186,7 @@ impl Wal {
 
         let file = OpenOptions::new().append(true).create(true).open(path)?;
         let damaged = parsed.damaged_at.is_some();
-        if has_batches && !damaged && parsed.complete_len < bytes.len() {
+        if has_batches && !damaged && parsed.complete_len < len {
             if parsed.is_cut_off {
                 info!("{} ends in an interrupted write", path.display());
             } else {
@@ -222,6 +210,14 @@ impl Wal {
             damaged,
         };
         Ok((Wal::from_file(path, file, parsed.next_batch)?, contents))
+    }
+
+    /// Makes a log that holds only these lines, for a store that isn't open yet.
+    pub fn create(path: &Path, lines: &[u8]) -> Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        file.write_all(&to_batch(0, lines))?;
+        file.sync_all()?;
+        sync_parent_dir(path)
     }
 
     pub(super) fn from_file(path: &Path, file: File, next_batch: u64) -> Result<Wal> {
@@ -433,6 +429,74 @@ fn parse_without_batches(bytes: &[u8]) -> Parsed {
         offset += line.len();
     }
     parsed
+}
+
+fn corrupt(path: &Path, reason: String) -> DatastoreError {
+    DatastoreError::Corrupt(format!("{}: {}", path.display(), reason))
+}
+
+struct Read {
+    len: usize,
+    has_batches: bool,
+    without_branches: bool,
+    parsed: Parsed,
+}
+
+/// Reads the log and checks that its start is there and of a version that this one knows.
+fn read(path: &Path) -> Result<Read> {
+    let bytes = fs::read(path)?;
+    let has_batches = bytes.contains(&BATCH_START);
+    let parsed = if has_batches {
+        parse_batches(&bytes).map_err(|reason| corrupt(path, reason))?
+    } else {
+        parse_without_batches(&bytes)
+    };
+    let without_branches = parsed.bare_records == parsed.entries.len();
+    let version = if has_batches {
+        VERSION
+    } else {
+        VERSION_WITHOUT_BATCHES
+    };
+    let starts_well = match parsed.entries.first() {
+        Some(Entry::Start { version: found, .. }) => *found == version,
+        _ => without_branches && !has_batches,
+    };
+    if !starts_well {
+        return Err(corrupt(
+            path,
+            "the start of the log is missing or from a newer version".to_string(),
+        ));
+    }
+    Ok(Read {
+        len: bytes.len(),
+        has_batches,
+        without_branches,
+        parsed,
+    })
+}
+
+/// The entries of an undamaged log, without changing it. An interrupted write at the end is
+/// fine, because it was never confirmed.
+pub fn check(path: &Path) -> Result<Vec<Entry>> {
+    let found = read(path)?;
+    if !found.has_batches {
+        return Err(corrupt(
+            path,
+            "the log is empty or from an earlier version, which can't be checked".to_string(),
+        ));
+    }
+    let parsed = &found.parsed;
+    let unclear_end = parsed.complete_len < found.len && !parsed.is_cut_off;
+    match parsed
+        .damaged_at
+        .or(unclear_end.then_some(parsed.complete_len))
+    {
+        Some(offset) => Err(corrupt(
+            path,
+            format!("the log is damaged at byte {}", offset),
+        )),
+        None => Ok(found.parsed.entries),
+    }
 }
 
 /// Copies the log before damaged parts are dropped from it.

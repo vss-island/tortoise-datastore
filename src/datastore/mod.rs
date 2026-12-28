@@ -30,6 +30,7 @@ where
     Option::deserialize(deserializer)
 }
 
+mod backup;
 mod branches;
 mod folder;
 mod lsm;
@@ -38,6 +39,7 @@ mod table;
 mod tables;
 mod wal;
 
+pub use self::backup::{check_store, Checked};
 pub use self::branches::{BranchInfo, Change};
 pub use self::lsm::{Branch, Conflict, LsmEngine, Merged, OnConflict, Options};
 

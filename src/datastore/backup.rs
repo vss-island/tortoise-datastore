@@ -1,0 +1,110 @@
+//! Backups of a running store, and checking a store that isn't running.
+//!
+//! A backup is the store at one moment, with all branches, as a data folder of its own. So
+//! restoring one means starting the server on it, or on a copy of it.
+//!
+//! Data files never change, and what reads see is always safe on disk. So a backup takes a
+//! snapshot as a read does, copies the files that it lists, and writes a log that holds only
+//! that state. Writes go on meanwhile, and the files stay until the copy is done.
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use super::branches::Branches;
+use super::folder::Folder;
+use super::table::sync_dir;
+use super::tables::write_guard;
+use super::wal::{self, sync_parent_dir, Wal};
+use crate::error::DatastoreError;
+use crate::Result;
+
+/// How many data files a check keeps open. It reads one after the other.
+const OPEN_FILES: usize = 4;
+
+/// What a backup or a checked store holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Checked {
+    pub branches: usize,
+    pub data_files: usize,
+    /// The size of the data files and the log.
+    pub bytes: u64,
+}
+
+/// Writes the state to the new folder `to`, and reads all of it back to check it. The folder
+/// has another name until it is complete.
+pub fn write(state: &Branches, to: &Path) -> Result<Checked> {
+    if to.exists() {
+        return Err(already_exists(to));
+    }
+    let mut partial = to.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    // Fails if it is there already, so what is removed below is always our own.
+    fs::create_dir(&partial).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => already_exists(&partial),
+        _ => e.into(),
+    })?;
+    let written = fill(state, &partial)
+        .and_then(|_| check_store(&partial))
+        .and_then(|checked| {
+            fs::rename(&partial, to)?;
+            sync_parent_dir(to)?;
+            Ok(checked)
+        });
+    if written.is_err() {
+        let _ = fs::remove_dir_all(&partial);
+    }
+    written
+}
+
+fn already_exists(path: &Path) -> DatastoreError {
+    let reason = format!("{} already exists", path.display());
+    std::io::Error::new(std::io::ErrorKind::AlreadyExists, reason).into()
+}
+
+fn fill(state: &Branches, to: &Path) -> Result<()> {
+    let sst = to.join("sst");
+    fs::create_dir(&sst)?;
+    for file in state.files() {
+        let table = file.table();
+        let copy = sst.join(format!("{}.sst", file.id));
+        fs::copy(table.path(), &copy)?;
+        File::open(&copy)?.sync_all()?;
+    }
+    write_guard(&sst)?;
+    sync_dir(&sst)?;
+    Wal::create(&to.join("wal.log"), &state.save()?)?;
+    sync_dir(to)
+}
+
+/// Reads everything in a store that isn't running, and changes nothing. Fails if anything in
+/// it is damaged or missing.
+pub fn check_store(path: &Path) -> Result<Checked> {
+    let sst = path.join("sst");
+    // A backup has no lock file until it is opened.
+    let _lock = match File::open(sst.join("LOCK")) {
+        Ok(lock) => {
+            lock.try_lock().map_err(std::io::Error::from)?;
+            Some(lock)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let log = path.join("wal.log");
+    let folder = Folder::new(&sst, OPEN_FILES);
+    let state = Branches::load(&folder, wal::check(&log)?, false)?;
+    let mut checked = Checked {
+        branches: state.ids().count(),
+        data_files: 0,
+        bytes: fs::metadata(&log)?.len(),
+    };
+    for file in state.files() {
+        file.open(&folder)?;
+        file.table().check()?;
+        checked.data_files += 1;
+        checked.bytes += file.table().size();
+    }
+    Ok(checked)
+}
