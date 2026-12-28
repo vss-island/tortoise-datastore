@@ -302,6 +302,14 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Leaves out a command that only reads. An EXEC still ends its transaction, so that writes
+    /// after it are not queued in there and lost.
+    pub fn skip(&mut self, name: &str) {
+        if name == "EXEC" {
+            self.take_transaction();
+        }
+    }
+
     /// Does anything but a write.
     pub async fn run(&mut self, name: &'static str, task: Task) -> Reply {
         let place = self.shared.limits.try_start();

@@ -402,11 +402,12 @@ fn random_vector(rng: &mut StdRng) -> Vector {
     Vector::new((0..20).map(|_| rng.gen_range(-3.0..3.0)).collect()).unwrap()
 }
 
-async fn random_changes(seed: u64, max_vector_bytes: usize) {
+async fn random_changes(seed: u64, max_vector_bytes: usize, max_recent_memory: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     let options = Options {
         max_recent_records: 20,
         max_recent_bytes: 4_000,
+        max_recent_memory,
         max_log_growth: 20_000,
         max_open_files: 3,
         max_vector_bytes,
@@ -483,10 +484,12 @@ async fn random_changes(seed: u64, max_vector_bytes: usize) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_search_finds_what_comparing_everything_finds() {
-    // No room for vectors, some, and enough.
+    // No room for vectors that were searched, some, and enough. The same for recent changes,
+    // which then move to files early, also those that several branches share.
     let runs = (0..9).map(|seed| {
         let room = [0, 10_000, 10_000_000][seed as usize % 3];
-        tokio::spawn(random_changes(seed, room))
+        let recent = [1_000, 10_000, 10_000_000][seed as usize / 3];
+        tokio::spawn(random_changes(seed, room, recent))
     });
     for run in runs.collect::<Vec<_>>() {
         run.await.unwrap();
@@ -573,6 +576,17 @@ async fn searches_stop_when_their_client_leaves() {
     let mut leaving = server.connect().await;
     leaving.send(&(client::command(&search) + &change)).await;
     drop(leaving);
+    // Also after a transaction that was left out, because the client was known to have left.
+    let commands = [
+        client::command(&search).repeat(3),
+        client::command(&["MULTI"]),
+        client::command(&["GET", "changed"]),
+        client::command(&["EXEC"]),
+        client::command(&["SET", "changed-after", "1"]),
+    ];
+    let mut leaving = server.connect().await;
+    leaving.send(&commands.concat()).await;
+    drop(leaving);
     let started = Instant::now();
     loop {
         let answer = client.call(&["VSIM", "s", "ELE", "0", "COUNT", "1"]).await;
@@ -583,9 +597,11 @@ async fn searches_stop_when_their_client_leaves() {
         assert!(started.elapsed() < Duration::from_secs(60));
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    while client.call(&["GET", "changed"]).await != "1" {
-        assert!(started.elapsed() < Duration::from_secs(60));
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    for key in ["changed", "changed-after"] {
+        while client.call(&["GET", key]).await != "1" {
+            assert!(started.elapsed() < Duration::from_secs(60), "{key}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
     // Together they are 300, so they would have taken 9 times as long as one even with 32 cores.
     let took = started.elapsed();

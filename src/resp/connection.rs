@@ -214,6 +214,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                 () = self.stream.left() => self.left = true,
             }
         }
+        self.session.skip(name);
         Failure::with_code(
             "CLOSED",
             "The connection was closed before the answer was there",
