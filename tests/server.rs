@@ -13,6 +13,18 @@ use client::command;
 use openssl::ssl::{SslConnector, SslMethod};
 use tempfile::TempDir;
 
+fn server_command(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
+    command
+        .env("TORTOISE_ADDR", "127.0.0.1:0")
+        .env("TORTOISE_RESP_ADDR", "127.0.0.1:0")
+        .env("TORTOISE_DATA_DIR", dir)
+        .env("NO_COLOR", "1")
+        .env_remove("RUST_LOG")
+        .stdout(Stdio::piped());
+    command
+}
+
 struct Server {
     process: Child,
     address: String,
@@ -26,14 +38,8 @@ impl Server {
     }
 
     fn start_in(dir: TempDir, settings: &[(&str, &str)]) -> Server {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_server"))
-            .env("TORTOISE_ADDR", "127.0.0.1:0")
-            .env("TORTOISE_RESP_ADDR", "127.0.0.1:0")
-            .env("TORTOISE_DATA_DIR", dir.path())
-            .env("NO_COLOR", "1")
-            .env_remove("RUST_LOG")
+        let mut process = server_command(dir.path())
             .envs(settings.iter().copied())
-            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let mut log = BufReader::new(process.stdout.take().unwrap()).lines();
@@ -154,6 +160,22 @@ fn metrics_describe_commands_without_naming_keys_or_branches() {
 }
 
 #[test]
+fn silent_clients_do_not_hold_up_the_health_check() {
+    rlimit::increase_nofile_limit(4096).unwrap();
+    let server = Server::start(&[]);
+    // More than the server lets in at once.
+    let silent: Vec<_> = (0..1100)
+        .map(|i| server.send(if i % 2 == 0 { "" } else { "GET /hea" }))
+        .collect();
+    let started = Instant::now();
+    assert!(server.get("/health").starts_with("HTTP/1.1 200"));
+    // The health check of the container image waits for 3 seconds.
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(2500), "{took:?}");
+    drop(silent);
+}
+
+#[test]
 fn http_only_serves_monitoring() {
     let admin = "an-admin-token-for-tests";
     let server = Server::start(&[("TORTOISE_ADMIN_TOKEN", admin)]);
@@ -202,6 +224,29 @@ fn stopping_finishes_a_command_and_does_not_wait_for_idle_clients() {
         assert!(server.wait());
         assert!(answered.elapsed() < Duration::from_secs(3));
     }
+}
+
+/// As with `server 2>&1 | tee log`, once `tee` is gone.
+#[test]
+fn stops_even_if_nobody_reads_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut process = server_command(dir.path())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = BufReader::new(process.stdout.take().unwrap()).lines();
+    let listening = log.filter(|line| line.as_ref().unwrap().contains("://"));
+    assert_eq!(listening.take(2).count(), 2);
+    drop(process.stderr.take());
+
+    let mut server = Server {
+        process,
+        address: String::new(),
+        resp_address: String::new(),
+        dir,
+    };
+    server.signal("-TERM");
+    assert!(server.wait());
 }
 
 #[test]
