@@ -331,12 +331,8 @@ impl FromRequest for Caller {
             error!("The app needs an LsmEngine and an AccessControl as app data");
             return ready(Err(AccessError::NotSetUp));
         };
-        let token = bearer_token(request);
-        ready(access.role(token).map(|_| Caller {
-            token: token.map(str::to_string),
-            access: access.get_ref().clone(),
-            engine: engine.get_ref().clone(),
-        }))
+        let token = bearer_token(request).map(str::to_string);
+        ready(Caller::new(access, engine, token))
     }
 }
 
@@ -362,6 +358,31 @@ pub async fn require_token(
 }
 
 impl Caller {
+    /// Whoever sent `token`, if that is valid.
+    pub(crate) fn new(
+        access: &AccessControl,
+        engine: &LsmEngine,
+        token: Option<String>,
+    ) -> std::result::Result<Caller, AccessError> {
+        access.role(token.as_deref())?;
+        Ok(Caller {
+            token,
+            access: access.clone(),
+            engine: engine.clone(),
+        })
+    }
+
+    /// The branch that the caller's token is limited to, if it is.
+    pub(crate) fn only_branch(&self) -> std::result::Result<Option<BranchName>, AccessError> {
+        Ok(match self.access.role(self.token.as_deref())? {
+            Role::Limited {
+                scope: Scope::Branch(name),
+                ..
+            } => Some(name),
+            _ => None,
+        })
+    }
+
     /// One branch, if the caller has this access to it.
     pub fn branch(
         &self,
@@ -451,10 +472,10 @@ impl Caller {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewToken {
-    branch: String,
-    access: Access,
+    pub branch: String,
+    pub access: Access,
     /// In seconds. Without it the token works until it is revoked.
-    expires_in: Option<u64>,
+    pub expires_in: Option<u64>,
 }
 
 /// Makes, lists and revokes tokens. Without an admin token there are none.

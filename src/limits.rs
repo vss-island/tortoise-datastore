@@ -6,12 +6,20 @@ use actix_web::http::header::RETRY_AFTER;
 use actix_web::middleware::Next;
 use actix_web::web::{Bytes, Data};
 use actix_web::{Error, HttpResponse};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::auth::is_open;
 
 /// How long a client may take to send the body of a request.
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many conditions, and how many changes, one update can have. The writer thread looks up
+/// each of their keys while other writes wait.
+pub(crate) const MAX_KEYS: usize = 1000;
+/// Longer keys might not fit into a URL, so other requests couldn't use them.
+pub(crate) const MAX_KEY_LEN: usize = 16 * 1024;
+/// Requests over HTTP are limited to less, as that is what actix accepts.
+pub(crate) const MAX_VALUE_LEN: usize = 4 * 1024 * 1024;
 
 /// How much work the server takes on at once. All workers must share one.
 pub struct Limits {
@@ -26,6 +34,24 @@ impl Limits {
             body_timeout: BODY_TIMEOUT,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_timeout(max_requests: usize, body_timeout: Duration) -> Limits {
+        Limits {
+            body_timeout,
+            ..Limits::new(max_requests)
+        }
+    }
+
+    /// How long a client may take to send a request.
+    pub(crate) fn body_timeout(&self) -> Duration {
+        self.body_timeout
+    }
+
+    /// The place of one request, until it is dropped. `None` if all are taken.
+    pub(crate) fn try_start(&self) -> Option<SemaphorePermit<'_>> {
+        self.requests.try_acquire().ok()
+    }
 }
 
 /// Middleware that refuses requests above the `Limits` of the app. Refusing at once keeps
@@ -39,7 +65,7 @@ pub async fn limit_requests(
     if is_open(request.path()) || request.path() == "/metrics" {
         return Ok(next.call(request).await?.map_into_boxed_body());
     }
-    let Ok(_permit) = limits.requests.try_acquire() else {
+    let Some(_permit) = limits.try_start() else {
         let response = HttpResponse::ServiceUnavailable()
             .insert_header((RETRY_AFTER, "1"))
             .body("Too many requests at once, try again later");

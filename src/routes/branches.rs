@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::error_response;
-use super::kv::{page_size, BranchPath, MAX_PAGE};
+use super::kv::{page_size, BranchPath};
 use crate::auth::{Access, AccessError, Caller};
 use crate::error::DatastoreError;
-use crate::{first_page, BranchName, Change, Conflict, Merged, OnConflict};
+use crate::{first_page, BranchName, Change, Conflict, Merged, OnConflict, PageLimit};
 
 #[derive(Deserialize)]
 pub struct CreateQuery {
@@ -144,7 +144,7 @@ pub async fn refresh(
 fn conflict_response(conflicts: Vec<Conflict>) -> HttpResponse {
     let total = conflicts.len();
     // Only the first ones, because there can be as many as the branch has changes.
-    match first_page(conflicts.into_iter().map(Ok), MAX_PAGE) {
+    match first_page(conflicts.into_iter().map(Ok), PageLimit::MAX) {
         Ok(page) => {
             HttpResponse::Conflict().json(json!({ "conflicts": page.items, "total": total }))
         }

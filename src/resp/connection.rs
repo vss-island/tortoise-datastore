@@ -1,0 +1,455 @@
+//! Reads the commands of one client, and sends the answers in the same order.
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use bytes::{BufMut, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{watch, SemaphorePermit};
+use tokio::time::timeout;
+
+use super::parser::{Command, Invalid, Parser, Reason};
+use super::reply::{Failure, Reply};
+use super::session::{Session, Step};
+use super::Shared;
+
+/// How much is read at once.
+const READ_SIZE: usize = 16 * 1024;
+/// The same for clients that only need to send a token.
+const READ_SIZE_BEFORE_AUTH: usize = 1024;
+/// The room for larger commands is limited for all clients together. Otherwise they could fill up
+/// the memory with commands that never end.
+const MAX_UNCOUNTED_BYTES: usize = 16 * 1024;
+/// How much room for input a client keeps between commands.
+const MAX_IDLE_INPUT: usize = 64 * 1024;
+/// Answers are sent when there are this many bytes, even if more commands are waiting.
+const MAX_UNSENT: usize = 64 * 1024;
+/// How many writes that a client has sent one after the other are saved together.
+const MAX_WRITES: usize = 128;
+/// How long a client gets to read the last answer before the connection is closed.
+const LAST_ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub struct Connection<'a, S> {
+    stream: S,
+    shared: &'a Shared,
+    session: Session<'a>,
+    stop: watch::Receiver<bool>,
+    parser: Parser,
+    input: BytesMut,
+    output: Vec<u8>,
+    /// When the client started to send the current command.
+    command_since: Option<Instant>,
+    /// For a large command, how much of the room is taken by it.
+    reserved: Option<SemaphorePermit<'a>>,
+    /// The server is stopping, but the client was in the middle of a command.
+    stopping: bool,
+    /// That command has arrived, and no more are read.
+    last: bool,
+}
+
+/// Why there is no next command.
+enum End {
+    /// The client has left, or the server is stopping.
+    Closed,
+    Invalid(Failure),
+}
+
+impl From<Invalid> for End {
+    fn from(Invalid(reason): Invalid) -> End {
+        End::Invalid(Failure::new(format!("Protocol error: {reason}")))
+    }
+}
+
+impl From<io::Error> for End {
+    fn from(_: io::Error) -> End {
+        End::Closed
+    }
+}
+
+impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
+    pub fn new(stream: S, shared: &'a Shared, id: u64, stop: watch::Receiver<bool>) -> Self {
+        Connection {
+            stream,
+            shared,
+            session: Session::new(shared, id),
+            stop,
+            parser: Parser::default(),
+            input: BytesMut::new(),
+            output: Vec::new(),
+            command_since: None,
+            reserved: None,
+            stopping: false,
+            last: false,
+        }
+    }
+
+    /// Answers commands until the client leaves or the server stops. Ends with an error if an
+    /// answer can't be sent.
+    pub async fn run(mut self) -> io::Result<()> {
+        let failure = loop {
+            let command = match self.next_command().await {
+                Ok(command) => command,
+                Err(End::Closed) => break None,
+                Err(End::Invalid(failure)) => break Some(failure),
+            };
+            if let Err(Invalid(reason)) = self.answer(command).await {
+                break Some(Failure::new(format!("Protocol error: {reason}")));
+            }
+            if self.session.quit {
+                break None;
+            }
+            if self.output.len() > MAX_UNSENT {
+                self.flush().await?;
+            }
+        };
+        if let Some(failure) = failure {
+            self.reply(&failure.into());
+        }
+        let unread = self.is_inside_command();
+        self.flush().await?;
+        self.stream.shutdown().await?;
+        if unread {
+            // Closing a connection with unread data can destroy an answer on its way.
+            let _ = timeout(LAST_ANSWER_TIMEOUT, async {
+                while self.stream.read_buf(&mut self.input).await? > 0 {
+                    self.input.clear();
+                }
+                io::Result::Ok(())
+            })
+            .await;
+        }
+        Ok(())
+    }
+
+    fn reply(&mut self, reply: &Reply) {
+        reply.write(self.session.protocol, &mut self.output);
+    }
+
+    /// Answers the command, and with it those right behind it if they are all writes. The writes
+    /// then share the time that it takes to save them.
+    async fn answer(&mut self, command: Command) -> Result<(), Invalid> {
+        let mut writes = Vec::new();
+        let mut labels = Vec::new();
+        let mut request = self.session.interpret(command);
+        let after = loop {
+            match request.step {
+                Step::Write(write) => {
+                    writes.push(write);
+                    labels.push((request.name, request.started));
+                }
+                Step::Other(task) => break Ok(Some((request.name, request.started, task))),
+            }
+            if writes.len() == MAX_WRITES {
+                break Ok(None);
+            }
+            // Only clients with access get as far as a write.
+            match self.parser.next(&mut self.input, true) {
+                Ok(Some(command)) => request = self.session.interpret(command),
+                Ok(None) => break Ok(None),
+                Err(invalid) => break Err(invalid),
+            }
+        };
+
+        // Until the answer is there, the command still takes up its room.
+        let _reserved = self.reserved.take();
+        if !writes.is_empty() {
+            let replies = self.session.write(writes).await;
+            for ((name, started), reply) in labels.into_iter().zip(replies) {
+                self.shared.metrics.record(name, started, &reply);
+                self.reply(&reply);
+            }
+        }
+        if let Some((name, started, task)) = after? {
+            let reply = self.session.run(name, task).await;
+            self.shared.metrics.record(name, started, &reply);
+            self.reply(&reply);
+        }
+        Ok(())
+    }
+
+    /// Waits for the next command. Before it does, it sends the answers so far.
+    async fn next_command(&mut self) -> Result<Command, End> {
+        loop {
+            let authenticated = self.session.is_authenticated();
+            if let Some(command) = self.parser.next(&mut self.input, authenticated)? {
+                self.command_since = None;
+                self.last = self.stopping;
+                return Ok(command);
+            }
+            if self.last {
+                return Err(End::Closed);
+            }
+            self.flush().await?;
+            self.manage_room();
+
+            let inside = self.is_inside_command();
+            if inside && self.command_since.is_none() {
+                self.command_since = Some(Instant::now());
+            }
+            let (since, reason) = match authenticated {
+                true => (self.command_since, "The command took too long to arrive"),
+                false => (
+                    Some(self.session.anonymous_since),
+                    "It took too long to send a token",
+                ),
+            };
+            let deadline = since.map(|since| since + self.shared.limits.body_timeout());
+            let read_size = match authenticated {
+                true => READ_SIZE,
+                false => READ_SIZE_BEFORE_AUTH,
+            };
+            self.input.reserve(read_size);
+            let mut input = (&mut self.input).limit(read_size);
+            tokio::select! {
+                biased;
+                _ = self.stop.wait_for(|stop| *stop), if !self.stopping => {
+                    // A client that is in the middle of a command still gets its answer.
+                    if !inside || !authenticated {
+                        return Err(End::Closed);
+                    }
+                    self.stopping = true;
+                }
+                () = until(deadline) => return Err(End::Invalid(Failure::new(reason))),
+                more = self.stream.read_buf(&mut input) => {
+                    if more? == 0 {
+                        return Err(End::Closed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Before reading more, takes room for the current command, or gives it up if there is none.
+    fn manage_room(&mut self) {
+        let needed = self.parser.command_bytes();
+        let reserved = self
+            .reserved
+            .as_ref()
+            .map_or(0, SemaphorePermit::num_permits);
+        if needed > MAX_UNCOUNTED_BYTES && needed > reserved {
+            let more = (needed - reserved) as u32;
+            match (
+                self.shared.arriving.try_acquire_many(more),
+                &mut self.reserved,
+            ) {
+                (Ok(more), Some(reserved)) => reserved.merge(more),
+                (Ok(more), None) => self.reserved = Some(more),
+                (Err(_), _) => self.parser.skip(Reason::NoRoom),
+            }
+        }
+        if self.parser.command_bytes() == 0 {
+            self.reserved = None;
+            if self.input.capacity() > MAX_IDLE_INPUT {
+                self.input = BytesMut::from(&self.input[..]);
+            }
+        }
+    }
+
+    fn is_inside_command(&self) -> bool {
+        self.parser.is_inside_command() || !self.input.is_empty()
+    }
+
+    /// Fails if the client doesn't take any of the answers for too long.
+    async fn flush(&mut self) -> io::Result<()> {
+        let wait = self.shared.limits.body_timeout();
+        let mut unsent = &self.output[..];
+        while !unsent.is_empty() {
+            match timeout(wait, self.stream.write(unsent)).await?? {
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                sent => unsent = &unsent[sent..],
+            }
+        }
+        timeout(wait, self.stream.flush()).await??;
+        self.output.clear();
+        // One large answer must not take up room for as long as the client is connected.
+        self.output.shrink_to(MAX_UNSENT);
+        Ok(())
+    }
+}
+
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AccessControl, LsmEngine};
+    use std::sync::Arc;
+    use tokio::io::DuplexStream;
+    use tokio::sync::Semaphore;
+
+    const ADMIN: &str = "an-admin-token-for-tests";
+    const GET: &str = "*2\r\n$3\r\nGET\r\n$1\r\na\r\n";
+    const PING: &str = "*1\r\n$4\r\nPING\r\n";
+
+    /// Everything that a client can meet a limit of, with only little room.
+    struct Server {
+        shared: Arc<Shared>,
+        stop: watch::Sender<bool>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Server {
+        fn new(admin_token: Option<&str>, body_timeout: Duration) -> Server {
+            let dir = tempfile::tempdir().unwrap();
+            let shared = Arc::new(Shared {
+                engine: LsmEngine::open(dir.path()).unwrap(),
+                access: AccessControl::open(dir.path(), admin_token).unwrap(),
+                limits: Arc::new(crate::Limits::with_timeout(1, body_timeout)),
+                metrics: Arc::default(),
+                backups: None,
+                transactions: Semaphore::new(1000),
+                arriving: Semaphore::new(100_000),
+            });
+            Server {
+                shared,
+                stop: watch::Sender::new(false),
+                _dir: dir,
+            }
+        }
+
+        fn connect(&self) -> DuplexStream {
+            let (client, server) = tokio::io::duplex(1024 * 1024);
+            let (shared, stop) = (self.shared.clone(), self.stop.subscribe());
+            tokio::spawn(async move { Connection::new(server, &shared, 1, stop).run().await });
+            client
+        }
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+    const SHORT: Duration = Duration::from_millis(100);
+
+    async fn send(client: &mut DuplexStream, text: &str) {
+        client.write_all(text.as_bytes()).await.unwrap();
+    }
+
+    /// Sends commands and returns the start of the answer.
+    async fn call(client: &mut DuplexStream, text: &str) -> String {
+        send(client, text).await;
+        let mut buffer = [0; 1000];
+        let count = timeout(LONG, client.read(&mut buffer)).await;
+        String::from_utf8_lossy(&buffer[..count.unwrap().unwrap()]).into_owned()
+    }
+
+    async fn rest(client: &mut DuplexStream) -> String {
+        let mut text = String::new();
+        let read = timeout(LONG, client.read_to_string(&mut text)).await;
+        read.expect("the connection stays open").unwrap();
+        text
+    }
+
+    fn set(len: usize) -> String {
+        let value = "v".repeat(len);
+        format!("*3\r\n$3\r\nSET\r\n$1\r\na\r\n${len}\r\n{value}\r\n")
+    }
+
+    #[tokio::test]
+    async fn refuses_work_while_the_server_is_busy() {
+        let server = Server::new(None, LONG);
+        let mut client = server.connect();
+        let place = server.shared.limits.try_start().unwrap();
+        for work in [GET, &set(1)] {
+            assert!(call(&mut client, work).await.starts_with("-BUSY"));
+        }
+        assert_eq!(call(&mut client, PING).await, "+PONG\r\n");
+        drop(place);
+        assert_eq!(call(&mut client, &set(1)).await, "+OK\r\n");
+    }
+
+    #[tokio::test]
+    async fn large_commands_share_a_limited_room() {
+        let server = Server::new(None, LONG);
+        let mut first = server.connect();
+        let command = set(90_000);
+        let (start, end) = command.split_at(50_000);
+        send(&mut first, start).await;
+        while server.shared.arriving.available_permits() == 100_000 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let mut second = server.connect();
+        assert!(call(&mut second, &command).await.starts_with("-BUSY"));
+        assert_eq!(call(&mut second, &set(1)).await, "+OK\r\n");
+
+        assert_eq!(call(&mut first, end).await, "+OK\r\n");
+        assert_eq!(call(&mut second, &command).await, "+OK\r\n");
+        // Idle clients don't keep any of it.
+        assert_eq!(call(&mut first, PING).await, "+PONG\r\n");
+        assert_eq!(server.shared.arriving.available_permits(), 100_000);
+    }
+
+    #[tokio::test]
+    async fn unfinished_transactions_share_a_limited_room() {
+        let server = Server::new(None, LONG);
+        let multi = "*1\r\n$5\r\nMULTI\r\n";
+        let mut first = server.connect();
+        call(&mut first, multi).await;
+        assert_eq!(call(&mut first, &set(800)).await, "+QUEUED\r\n");
+        let mut second = server.connect();
+        call(&mut second, multi).await;
+        assert!(call(&mut second, &set(800)).await.starts_with("-BUSY"));
+        let exec = "*1\r\n$4\r\nEXEC\r\n";
+        assert!(call(&mut second, exec).await.starts_with("-EXECABORT"));
+
+        assert_eq!(call(&mut first, exec).await, "*1\r\n+OK\r\n");
+        assert_eq!(server.shared.transactions.available_permits(), 1000);
+        // Leaving gives up the room as well.
+        call(&mut first, multi).await;
+        call(&mut first, &set(800)).await;
+        drop(first);
+        while server.shared.transactions.available_permits() < 1000 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn gives_up_on_commands_and_tokens_that_do_not_arrive() {
+        let server = Server::new(None, SHORT);
+        let mut idle = server.connect();
+        let mut slow = server.connect();
+        send(&mut slow, "*1\r\n$4\r\nPI").await;
+        assert!(rest(&mut slow).await.contains("too long to arrive"));
+        tokio::time::sleep(SHORT * 2).await;
+        assert_eq!(call(&mut idle, PING).await, "+PONG\r\n");
+
+        let server = Server::new(Some(ADMIN), SHORT);
+        let mut silent = server.connect();
+        assert!(rest(&mut silent).await.contains("too long to send a token"));
+        // Other commands don't win any time.
+        let mut busy = server.connect();
+        let started = Instant::now();
+        while timeout(SHORT, busy.write_all(PING.as_bytes()))
+            .await
+            .is_ok_and(|sent| sent.is_ok())
+        {
+            assert!(started.elapsed() < LONG);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut known = server.connect();
+        let auth = format!("*2\r\n$4\r\nAUTH\r\n${}\r\n{ADMIN}\r\n", ADMIN.len());
+        assert_eq!(call(&mut known, &auth).await, "+OK\r\n");
+        tokio::time::sleep(SHORT * 2).await;
+        assert_eq!(call(&mut known, PING).await, "+PONG\r\n");
+    }
+
+    #[tokio::test]
+    async fn stopping_finishes_the_command_that_is_arriving() {
+        let server = Server::new(None, LONG);
+        let mut idle = server.connect();
+        assert_eq!(call(&mut idle, PING).await, "+PONG\r\n");
+        let mut slow = server.connect();
+        let (start, end) = PING.split_at(8);
+        assert_eq!(
+            call(&mut slow, &(PING.to_string() + start)).await,
+            "+PONG\r\n"
+        );
+        server.stop.send_replace(true);
+        assert_eq!(rest(&mut idle).await, "");
+        send(&mut slow, &(end.to_string() + start)).await;
+        assert_eq!(rest(&mut slow).await, "+PONG\r\n");
+    }
+}
