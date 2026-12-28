@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::ops::Bound;
 use std::panic::{self, AssertUnwindSafe};
@@ -239,6 +239,7 @@ impl LsmEngine {
             folder,
             wal,
             check_for_merges: branches.ids().collect(),
+            not_worth_merging: HashSet::new(),
             branches,
             shared: shared.clone(),
             options,
@@ -572,9 +573,24 @@ struct Batch {
     touched: Vec<(u64, String)>,
     /// Branches that started again from their parent.
     refreshed: Vec<u64>,
+    /// Parents of branches that let go of files. Only these branches may have kept them apart.
+    released: Vec<u64>,
 }
 
 impl Batch {
+    /// The branch lets go of the files in these states. If the parent has the same ones, they
+    /// didn't keep any of its files apart.
+    fn note_released(&mut self, branch: &BranchData, states: &[&State]) {
+        let parent = self.branches.by_id(branch.parent);
+        if parent.is_some_and(|parent| {
+            states
+                .iter()
+                .any(|state| !state.shares_files(&parent.state))
+        }) {
+            self.released.push(branch.parent);
+        }
+    }
+
     fn add(&mut self, entry: Entry) -> Result<()> {
         self.note_touched(&entry);
         add_line(&mut self.lines, &entry)?;
@@ -638,7 +654,10 @@ struct Writer {
     planning: Vec<Planning>,
     waiting: VecDeque<Queued>,
     /// Branches whose list of files may have become too long.
-    check_for_merges: Vec<u64>,
+    check_for_merges: BTreeSet<u64>,
+    /// Runs of files that were not worth merging. The answer stays the same, and samples of
+    /// large files take long.
+    not_worth_merging: HashSet<Vec<u64>>,
     commands: mpsc::UnboundedSender<Command>,
     stop: Arc<AtomicBool>,
     #[cfg(test)]
@@ -738,9 +757,11 @@ impl Writer {
         }
         let written = std::mem::take(&mut batch.written);
         let refreshed = std::mem::take(&mut batch.refreshed);
+        let released = std::mem::take(&mut batch.released);
         let committed = self.commit(batch).is_ok();
         if committed {
             self.note_due(written);
+            self.check_for_merges.extend(released);
             if let Some(flushing) = &mut self.flushing {
                 flushing.is_obsolete |= refreshed.contains(&flushing.branch);
             }
@@ -788,6 +809,7 @@ impl Writer {
                 .collect(),
             touched: Vec::new(),
             refreshed: Vec::new(),
+            released: Vec::new(),
         }
     }
 
@@ -842,11 +864,10 @@ impl Writer {
                 }
             }
             Command::Drop { name, answer } => {
-                let outcome = match batch.branches.find(&name) {
+                let outcome = match batch.branches.find(&name).cloned() {
                     Ok(branch) if branch.id == MAIN => Err(DatastoreError::MainBranch),
                     Ok(branch) => {
-                        // Files that only this one shared with it may be worth merging now.
-                        self.check_for_merges.push(branch.parent);
+                        batch.note_released(&branch, &[&branch.state, &branch.base]);
                         Ok(((), Some(Entry::Drop { branch: branch.id })))
                     }
                     Err(e) => Err(e),
@@ -873,9 +894,14 @@ impl Writer {
                             error!("Could not use a merged data file: {}", e);
                         }
                         self.metrics.merges.inc();
-                        self.check_for_merges.push(branch);
+                        self.check_for_merges.insert(branch);
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        let branches = &batch.branches;
+                        self.not_worth_merging
+                            .retain(|files| files.iter().all(|file| branches.has_file(*file)));
+                        self.not_worth_merging.insert(inputs);
+                    }
                     // The inputs are untouched, so reads still work. The next flush tries again.
                     Err(e) => {
                         self.metrics.data_file_failures.inc();
@@ -1093,7 +1119,7 @@ impl Writer {
         if let Err(e) = batch.add(entry).and_then(|_| self.commit(batch)) {
             return self.flush_failed(id, e);
         }
-        self.check_for_merges.push(id);
+        self.check_for_merges.insert(id);
         if self.is_due(id, 1) {
             self.due.insert(id);
         }
@@ -1118,13 +1144,16 @@ impl Writer {
     /// Starts merging data files if that is due and no merge is running.
     fn start_merge(&mut self) {
         while self.merging.is_none() && !self.stop.load(SeqCst) {
-            let Some(branch) = self.check_for_merges.pop() else {
+            let Some(branch) = self.check_for_merges.pop_first() else {
                 return;
             };
             let Some((inputs, newer)) = self.branches.pick_merge(branch) else {
                 continue;
             };
             let numbers: Vec<u64> = inputs.iter().map(|file| file.id).collect();
+            if self.not_worth_merging.contains(&numbers) {
+                continue;
+            }
             // Stays true, because branches only ever get files after those that they have.
             let drop_deleted = self.branches.is_oldest_run(&numbers);
             let id = self.new_file_id();
@@ -1331,12 +1360,14 @@ fn to_entry(
     let entry = if refresh {
         batch.written.push(id);
         batch.refreshed.push(id);
+        batch.note_released(branch, &[&branch.state, &branch.base]);
         Entry::Refresh {
             branch: id,
             records,
         }
     } else {
         batch.written.push(branch.parent);
+        batch.note_released(branch, &[&branch.base]);
         Entry::Merge {
             branch: id,
             records,
@@ -2636,6 +2667,37 @@ mod tests {
         }
     }
 
+    /// The branch was made between the first file and the others, so these can't be merged
+    /// until it no longer needs the first one by itself.
+    #[tokio::test]
+    async fn files_are_merged_once_no_branch_keeps_them_apart() {
+        for refresh in [false, true] {
+            let options = Options {
+                max_recent_records: 100,
+                ..Options::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+            let main = engine.main();
+            let count_files = || engine.branches.read().unwrap().files().count();
+            put_many(&main, "0-", 101).await;
+            engine.settle().await;
+            let child = main.create_branch(named("child")).await.unwrap();
+            for i in 1..4 {
+                put_many(&main, &format!("{}-", i), 101).await;
+                engine.settle().await;
+            }
+            assert_eq!(count_files(), 4);
+            if refresh {
+                child.refresh(OnConflict::Fail).await.unwrap();
+            } else {
+                child.drop_branch().await.unwrap();
+            }
+            engine.settle().await;
+            assert_eq!(count_files(), 1, "refresh: {}", refresh);
+        }
+    }
+
     #[tokio::test]
     async fn deleting_data_frees_its_space() {
         let options = Options {
@@ -2670,6 +2732,61 @@ mod tests {
         let main = engine.main();
         let all = main.scan(Bound::Unbounded, Bound::Unbounded, 9999).await;
         assert_eq!(all.unwrap().len(), 1);
+    }
+
+    /// Each check of the same files would read samples of them again.
+    #[tokio::test]
+    async fn files_that_are_not_worth_merging_are_checked_once() {
+        let options = Options {
+            max_recent_records: 100,
+            ..Options::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+        let main = engine.main();
+        for i in 0..101 {
+            let value = "v".repeat(10_000);
+            main.put(format!("large{}", i), value).await.unwrap();
+        }
+        engine.settle().await;
+        put_many(&main, "small", 101).await;
+        engine.settle().await;
+        let mut old = Vec::new();
+        for i in 0..10 {
+            old.push(
+                main.create_branch(named(&format!("old{}", i)))
+                    .await
+                    .unwrap(),
+            );
+        }
+        put_many(&main, "small", 101).await;
+        engine.settle().await;
+
+        // Each check takes a number for the file that it may write. The write shows the number.
+        let next_file = || async {
+            main.put("small0".into(), "v".into()).await.unwrap();
+            engine.branches.read().unwrap().next_file
+        };
+        let before = next_file().await;
+        for branch in &old[1..] {
+            branch.drop_branch().await.unwrap();
+            engine.settle().await;
+        }
+        for i in 0..50 {
+            let branch = main
+                .create_branch(named(&format!("short{}", i)))
+                .await
+                .unwrap();
+            branch.put("small0".into(), i.to_string()).await.unwrap();
+            branch.merge(OnConflict::Fail).await.unwrap();
+            branch.drop_branch().await.unwrap();
+            engine.settle().await;
+        }
+        assert_eq!(next_file().await, before);
+        // Now there is a longer run of files, so that is a new question.
+        old[0].drop_branch().await.unwrap();
+        engine.settle().await;
+        assert_eq!(next_file().await, before + 1);
     }
 
     #[tokio::test]
