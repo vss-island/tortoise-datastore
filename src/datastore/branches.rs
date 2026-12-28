@@ -21,7 +21,7 @@ use tracing::error;
 
 use super::folder::Folder;
 use super::scan::merge;
-use super::tables::{get_from, pick_merge, DataFile, FileList, Scan};
+use super::tables::{get_from, pick_merge, pick_stale, DataFile, FileList, Scan};
 use super::wal::{add_line, Entry, SavedState, MAIN, VERSION};
 use super::Record;
 use crate::error::DatastoreError;
@@ -495,6 +495,13 @@ impl Branches {
         Ok(())
     }
 
+    /// Whether no branch has files before this run, so that its delete markers hide nothing.
+    pub fn is_oldest_run(&self, files: &[u64]) -> bool {
+        self.lists()
+            .filter_map(|list| find_run(list, files))
+            .all(|start| start == 0)
+    }
+
     pub fn has_run(&self, files: &[u64]) -> bool {
         self.lists().any(|list| find_run(list, files).is_some())
     }
@@ -505,12 +512,20 @@ impl Branches {
             .flat_map(|branch| [&branch.state.files, &branch.base.files])
     }
 
-    /// Files of the branch that are worth merging into one.
-    pub fn pick_merge(&self, branch: u64) -> Option<Vec<Arc<DataFile>>> {
+    /// Files of the branch to merge into one. With the position of the newer ones if that is
+    /// only worth it if these replace much of the others, see `is_stale`.
+    pub fn pick_merge(&self, branch: u64) -> Option<(Vec<Arc<DataFile>>, Option<usize>)> {
         let files = &self.by_id.get(&branch)?.state.files;
         let sizes: Vec<u64> = files.iter().map(|file| file.table().size()).collect();
+        let counts: Vec<u64> = files.iter().map(|file| file.table().count()).collect();
+        let pick = |split: &[bool]| {
+            let stale = || pick_stale(&sizes, &counts, split).map(|(run, at)| (run, Some(at)));
+            pick_merge(&sizes, split)
+                .map(|run| (run, None))
+                .or_else(stale)
+        };
         // Most of the time there is nothing to merge, so check that first. It is cheap.
-        pick_merge(&sizes, &vec![false; sizes.len()])?;
+        pick(&vec![false; sizes.len()])?;
 
         let positions: HashMap<u64, usize> =
             files.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
@@ -530,7 +545,8 @@ impl Branches {
                 split[i - 1] |= listed[i - 1] != listed[i];
             }
         }
-        Some(files[pick_merge(&sizes, &split)?].to_vec())
+        let (run, newer) = pick(&split)?;
+        Some((files[run].to_vec(), newer))
     }
 
     /// The whole state as the first lines of a new log. Branches share most of their files
