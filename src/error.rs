@@ -13,6 +13,9 @@ pub enum DatastoreError {
 
     #[error("Damaged data file {0}")]
     Corrupt(String),
+
+    #[error("Write failed: {0}")]
+    WriteFailed(String),
 }
 
 pub type Result<T> = std::result::Result<T, DatastoreError>;

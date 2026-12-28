@@ -36,12 +36,10 @@ pub async fn update_probe(
     match serialized_value {
         Ok(value) => {
             let id = probe_id.clone();
-            tokio::spawn(async move {
-                engine
-                    .set(probe_id.clone(), value, event_transmission_time)
-                    .await
-                    .unwrap();
-            });
+            if let Err(e) = engine.set(probe_id, value, event_transmission_time).await {
+                error!("Could not save event {} for probe {}: {}", event_id, id, e);
+                return HttpResponse::InternalServerError().body("Could not save the event");
+            }
             let probe_response = ProbeResponse {
                 probeId: id,
                 eventId: event_id,
@@ -66,9 +64,11 @@ pub async fn get_probe(
 ) -> impl Responder {
     let probe_id = probe_id.into_inner();
     match engine.get(probe_id.clone()).await {
-        Ok(Some(record)) => {
-            HttpResponse::Ok().json(get_probe_response(probe_id, record.value, record.timestamp))
-        }
+        Ok(Some(record)) => HttpResponse::Ok().json(get_probe_response(
+            probe_id,
+            record.value,
+            record.timestamp,
+        )),
         Ok(None) => HttpResponse::NotFound().body("Required probe not found"),
         Err(e) => {
             error!("Could not read {}: {}", probe_id, e);
@@ -150,4 +150,42 @@ struct ProbeValue {
     messageType: String,
     messageData: Vec<Message>,
     eventReceivedTime: u128,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{http::StatusCode, test, App};
+
+    async fn put_status(engine: LsmEngine) -> StatusCode {
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(engine))
+                .service(update_probe),
+        )
+        .await;
+        let request = test::TestRequest::put()
+            .uri("/probe/p/event/e")
+            .set_json(ProbePayload {
+                probeId: "p".to_string(),
+                eventId: "e".to_string(),
+                messageType: "m".to_string(),
+                eventTransmissionTime: 1,
+                messageData: Vec::new(),
+            })
+            .to_request();
+        test::call_service(&app, request).await.status()
+    }
+
+    #[actix_web::test]
+    async fn confirms_only_saved_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        assert_eq!(put_status(engine.clone()).await, StatusCode::OK);
+        assert!(engine.get("p".to_string()).await.unwrap().is_some());
+
+        let unwritable = tempfile::tempdir().unwrap();
+        let broken = LsmEngine::with_unwritable_log(unwritable.path());
+        assert_eq!(put_status(broken).await, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }

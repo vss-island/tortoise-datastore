@@ -17,6 +17,7 @@ mod lsm;
 mod memtable;
 mod table;
 mod tables;
+mod wal;
 
 pub use self::lsm::LsmEngine;
 pub use self::memtable::MemTable;
