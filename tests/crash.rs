@@ -109,6 +109,7 @@ fn open_small(dir: impl AsRef<Path>) -> LsmEngine {
         max_recent_records: 50,
         max_recent_bytes: 1024 * 1024,
         max_log_growth: 20_000,
+        ..Options::default()
     };
     LsmEngine::open_with(dir.as_ref(), options).unwrap()
 }

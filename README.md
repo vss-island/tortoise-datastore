@@ -93,6 +93,7 @@ Settings are environment variables, and all of them are optional.
 | `TORTOISE_DATA_DIR` | `data` | Folder for the data files. Created if it is missing. |
 | `TORTOISE_TLS_CERT` | not set | Certificate chain file, in PEM format. Set it together with the key to serve HTTPS. |
 | `TORTOISE_TLS_KEY` | not set | Private key file, in PEM format. |
+| `TORTOISE_RECOVER` | `0` | Set to `1` to open a store with a damaged log. See [Damaged files](#damaged-files). |
 | `RUST_LOG` | `warn,server=info` | Log filter. For example, `info` also logs how data files are merged. |
 
 For example:
@@ -115,6 +116,14 @@ curl --cacert cert.pem https://localhost:8088/
 ```
 
 Run the last command in a second terminal.
+
+## Damaged files
+
+The log, `wal.log`, and the data files have checksums, so damage is reported and never returned as data.
+
+- **Interrupted write:** after a crash or a power loss, the end of the log can hold a write that was never confirmed. The server drops it and starts normally. If it can't rule out damage to a confirmed write, it logs a warning and keeps a copy of the log as `wal.damaged.1`.
+- **Damaged log:** if anything before the last write is damaged, the server doesn't start, because confirmed changes are missing. Restore a backup if you have one. Otherwise start the server once with `TORTOISE_RECOVER=1`. It skips the damaged parts, logs what it skipped, and keeps the original log as `wal.damaged.1` and data files that it can't place as `sst/N.sst.unused`. If the start of the log is damaged, or a data file is missing, only a backup helps.
+- **Damaged data file:** the server doesn't start if it can't open a file. If only some records in it are damaged, reading those returns a 500.
 
 ## Upgrade from an earlier version
 

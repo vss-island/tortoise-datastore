@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use actix_web::{get, web::Data, App, HttpResponse, HttpServer, Responder};
 use anyhow::{bail, Context, Result};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod};
-use tortoise_datastore::{configure, LsmEngine};
+use tortoise_datastore::{configure, LsmEngine, Options};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -24,6 +24,7 @@ struct Config {
     addr: String,
     data_dir: PathBuf,
     tls: Option<TlsConfig>,
+    recover: bool,
 }
 
 impl Config {
@@ -44,6 +45,11 @@ impl Config {
                 .unwrap_or_else(|| DEFAULT_DATA_DIR.to_string())
                 .into(),
             tls,
+            recover: match var("TORTOISE_RECOVER").as_deref() {
+                None | Some("0") => false,
+                Some("1") => true,
+                Some(other) => bail!("TORTOISE_RECOVER must be 0 or 1, not {other}"),
+            },
         })
     }
 }
@@ -106,7 +112,16 @@ async fn main() -> Result<()> {
     let data_dir = config.data_dir.canonicalize()?;
     // The storage engine opens some of its files relative to the current directory.
     env::set_current_dir(&data_dir)?;
-    let engine = LsmEngine::open(&data_dir)
+    if config.recover {
+        warn!(
+            "TORTOISE_RECOVER is set, so damage to the log is skipped. Unset it after this start"
+        );
+    }
+    let options = Options {
+        recover: config.recover,
+        ..Options::default()
+    };
+    let engine = LsmEngine::open_with(&data_dir, options)
         .with_context(|| format!("could not open data in {}", data_dir.display()))?;
 
     let server = HttpServer::new(move || {
@@ -146,6 +161,7 @@ mod tests {
             addr: "127.0.0.1:8088".to_string(),
             data_dir: "data".into(),
             tls: None,
+            recover: false,
         };
         assert_eq!(load(&[]).unwrap(), expected);
         assert_eq!(load(&[("TORTOISE_ADDR", "")]).unwrap(), expected);
@@ -158,6 +174,7 @@ mod tests {
             ("TORTOISE_DATA_DIR", "/var/lib/tortoise"),
             ("TORTOISE_TLS_CERT", "cert.pem"),
             ("TORTOISE_TLS_KEY", "key.pem"),
+            ("TORTOISE_RECOVER", "1"),
         ])
         .unwrap();
         assert_eq!(
@@ -169,6 +186,7 @@ mod tests {
                     cert: "cert.pem".into(),
                     key: "key.pem".into(),
                 }),
+                recover: true,
             }
         );
     }
@@ -177,5 +195,6 @@ mod tests {
     fn rejects_half_configured_tls() {
         assert!(load(&[("TORTOISE_TLS_CERT", "cert.pem")]).is_err());
         assert!(load(&[("TORTOISE_TLS_KEY", "key.pem")]).is_err());
+        assert!(load(&[("TORTOISE_RECOVER", "yes")]).is_err());
     }
 }
