@@ -453,3 +453,67 @@ async fn rejects_updates_that_are_not_clear() {
     let response = send!(app, post, "/kv", too_large.to_string());
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[actix_web::test]
+async fn pages_of_large_values_end_early_and_lose_nothing() {
+    let (_dir, engine) = new_store();
+    let app = app!(engine);
+    let expected: Vec<String> = (10..50).map(|i| format!("k{i}")).collect();
+    let put_all = |branch: &'static str, letter: &'static str| {
+        let (app, expected) = (&app, &expected);
+        async move {
+            for key in expected {
+                let uri = format!("/branches/{branch}/kv/{key}");
+                let response = send!(app, put, &uri, letter.repeat(256 * 1024));
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            }
+        }
+    };
+    put_all("main", "a").await;
+    send!(app, put, "/branches/b");
+    put_all("b", "b").await;
+
+    // 4 MiB is 16 of these values, less the size of the keys. A change has two values.
+    for (uri, page_len) in [("/kv", 15), ("/branches/b/changes", 7)] {
+        let mut found = Vec::new();
+        let mut start = Some(String::new());
+        while let Some(from) = start {
+            let (keys, next) = scan!(app, &format!("{uri}?limit=1000&start={from}"));
+            assert!(keys.len() == page_len || next.is_none());
+            found.extend(keys);
+            start = next;
+        }
+        assert_eq!(found, expected);
+    }
+}
+
+#[actix_web::test]
+async fn every_listed_item_has_its_version_however_a_page_ends() {
+    let (_dir, engine) = new_store();
+    let app = app!(engine);
+    send!(app, put, "/branches/b");
+    for i in 10..30 {
+        let uri = format!("/branches/b/kv/k{i}");
+        send!(app, put, &uri, "v".repeat(256 * 1024));
+    }
+    // The first ends by the number of items, the second by their size.
+    for (limit, page_len) in [(3, 3), (1000, 15)] {
+        let mut count = 0;
+        let mut start = Some(String::new());
+        while let Some(from) = start {
+            let uri = format!("/branches/b/kv?limit={limit}&start={from}");
+            let page: Value = read_body_json(send!(app, get, &uri)).await;
+            let items = page["items"].as_array().unwrap();
+            start = page["next"].as_str().map(str::to_string);
+            assert!(items.len() == page_len || start.is_none());
+            for item in items {
+                let uri = format!("/branches/b/kv/{}", item["key"].as_str().unwrap());
+                let (_, etag) = send_if!(app, get, &uri, NO_HEADERS);
+                let version = item["version"].as_str().unwrap();
+                assert_eq!(etag.unwrap(), format!("\"{version}\""));
+            }
+            count += items.len();
+        }
+        assert_eq!(count, 20);
+    }
+}
