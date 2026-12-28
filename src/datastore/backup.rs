@@ -84,6 +84,7 @@ fn fill(state: &Branches, to: &Path, cancelled: &AtomicBool) -> Result<()> {
         fs::copy(table.path(), &copy)?;
         File::open(&copy)?.sync_all()?;
     }
+    go_on(cancelled)?;
     write_guard(&sst)?;
     sync_dir(&sst)?;
     Wal::create(&to.join("wal.log"), &state.save(u64::MAX)?)?;
@@ -97,6 +98,7 @@ pub fn check_store(path: &Path) -> Result<Checked> {
 }
 
 fn check(path: &Path, cancelled: &AtomicBool) -> Result<Checked> {
+    go_on(cancelled)?;
     let sst = path.join("sst");
     // A backup has no lock file until it is opened.
     let _lock = match File::open(sst.join("LOCK")) {
