@@ -87,15 +87,11 @@ pub async fn changes(
         Err(response) => return Ok(response),
     };
     let start = Bound::Included(query.start.unwrap_or_default());
-    // One extra change tells us whether there is another page, and where it starts.
-    Ok(match branch.changes(start, limit + 1).await {
-        Ok(mut items) => {
-            let next = (items.len() > limit)
-                .then(|| items.pop())
-                .flatten()
-                .map(|change| change.key);
-            HttpResponse::Ok().json(ChangesResponse { items, next })
-        }
+    Ok(match branch.changes_page(start, limit).await {
+        Ok(page) => HttpResponse::Ok().json(ChangesResponse {
+            items: page.items,
+            next: page.next,
+        }),
         Err(e) => error_response(e),
     })
 }
