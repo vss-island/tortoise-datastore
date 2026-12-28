@@ -15,6 +15,7 @@ use super::backup::{self, Checked};
 use super::branches::{size, BranchData, BranchInfo, Branches, Change, Flushed, State};
 use super::folder::Folder;
 use super::ids::{BranchId, FileId};
+use super::key::Key;
 use super::merge::MergePlan;
 use super::metrics::EngineMetrics;
 use super::name::BranchName;
@@ -24,7 +25,7 @@ use super::tables::{
     clear_unused_files, has_guard, is_stale, merge_files, open_unbranched, remove_temporary_files,
     write_guard, write_table, DataFile,
 };
-use super::update::{KeyVersion, Update, Updated};
+use super::update::{Edit, KeyVersion, Update, Updated};
 use super::wal::{add_line, sync_parent_dir, Entry, Wal, WrittenLog};
 use crate::datastore::{Record, Value};
 use crate::error::DatastoreError;
@@ -374,7 +375,7 @@ impl LsmEngine {
 
     /// Stores `value`, replacing whatever `key` holds. Returns `Ok` once it is synced to
     /// disk. After an error the write may or may not be there following a restart.
-    pub async fn put(&self, key: String, value: Value) -> Result<()> {
+    pub async fn put(&self, key: Key, value: Value) -> Result<()> {
         self.main().put(key, value).await
     }
 
@@ -467,18 +468,18 @@ impl Branch {
     }
 
     /// See `LsmEngine::put`.
-    pub async fn put(&self, key: String, value: Value) -> Result<()> {
-        self.write(key, Some(value)).await.map(|_| ())
+    pub async fn put(&self, key: Key, value: Value) -> Result<()> {
+        self.write(Edit::Set(key, value)).await.map(|_| ())
     }
 
     /// See `LsmEngine::delete`.
     pub async fn delete(&self, key: String) -> Result<bool> {
-        self.write(key, None).await
+        self.write(Edit::Delete(key)).await
     }
 
     /// Whether anything changed: deleting does nothing if the key holds no live value.
-    async fn write(&self, key: String, value: Option<Value>) -> Result<bool> {
-        let updated = self.update(Update::single(key, value, None)).await?;
+    async fn write(&self, change: Edit) -> Result<bool> {
+        let updated = self.update(Update::single(change, None)).await?;
         Ok(matches!(updated, Updated::Done { written: 1.., .. }))
     }
 
@@ -1417,7 +1418,8 @@ fn apply_update(batch: &mut Batch, branch: &BranchName, update: Update) -> Outco
 
     let mut versions = Vec::with_capacity(changes.len());
     let mut records = Vec::with_capacity(changes.len());
-    for (key, value) in changes {
+    for change in changes {
+        let (key, value) = change.into_parts();
         let record = next_record(&branch.state, key.clone(), value)?;
         let version = record.as_ref().and_then(Record::version);
         versions.push(KeyVersion { key, version });
@@ -1604,10 +1606,14 @@ mod tests {
         .collect()
     }
 
+    fn to_key(text: impl Into<String>) -> Key {
+        text.into().try_into().unwrap()
+    }
+
     async fn write_keys(engine: &LsmEngine, count: usize) {
         for i in 0..count {
             engine
-                .put(format!("k{}", i), i.to_string().into())
+                .put(to_key(format!("k{}", i)), i.to_string().into())
                 .await
                 .unwrap();
         }
@@ -1638,7 +1644,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         for (key, value) in [("c", "1"), ("a", "1"), ("b", "1"), ("c", "2"), ("a", "2")] {
-            engine.put(key.into(), value.into()).await.unwrap();
+            engine.put(to_key(key), value.into()).await.unwrap();
         }
         drop(engine);
 
@@ -1790,7 +1796,7 @@ mod tests {
             for chunk in range.collect::<Vec<_>>().chunks(1000) {
                 let changes = chunk
                     .iter()
-                    .map(|i| (format!("key{:05}", i), Some(value.repeat(100).into())))
+                    .map(|i| Edit::Set(to_key(format!("key{:05}", i)), value.repeat(100).into()))
                     .collect();
                 let update = Update::new(Vec::new(), changes).unwrap();
                 branch.update(update).await.unwrap();
@@ -1856,7 +1862,7 @@ mod tests {
         let engine = LsmEngine::open(dir.path()).unwrap();
         write_keys(&engine, 10).await;
         let lost = engine.main().create_branch(named("lost")).await.unwrap();
-        lost.put("x".into(), "y".into()).await.unwrap();
+        lost.put(to_key("x"), "y".into()).await.unwrap();
         lost.merge(OnConflict::Fail).await.unwrap();
         engine.main().create_branch(named("kept")).await.unwrap();
         drop((engine, lost));
@@ -1878,7 +1884,7 @@ mod tests {
         let engine = LsmEngine::open(dir.path()).unwrap();
         write_keys(&engine, 1500).await;
         let branch = engine.main().create_branch(named("b")).await.unwrap();
-        branch.put("only".into(), "here".into()).await.unwrap();
+        branch.put(to_key("only"), "here".into()).await.unwrap();
         drop((engine, branch));
         let log = dir.path().join("wal.log");
         let text = fs::read_to_string(&log).unwrap();
@@ -1910,7 +1916,7 @@ mod tests {
         let engine = LsmEngine::open(dir.path()).unwrap();
         assert_keys(&engine, 2500).await;
         // Flushing works again once the folder is back.
-        engine.put("one more".into(), "v".into()).await.unwrap();
+        engine.put(to_key("one more"), "v".into()).await.unwrap();
         assert_keys(&engine, 2500).await;
         drop(engine);
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 2500).await;
@@ -1931,7 +1937,7 @@ mod tests {
         assert!(LsmEngine::open(dir.path()).is_err());
 
         fs::write(&wal_path, &complete).unwrap();
-        engine.put("k10".into(), "10".into()).await.unwrap();
+        engine.put(to_key("k10"), "10".into()).await.unwrap();
         drop(engine);
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 11).await;
     }
@@ -1940,7 +1946,7 @@ mod tests {
     async fn reports_writes_that_could_not_be_logged() {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::with_unwritable_log(dir.path());
-        assert!(engine.put("k".into(), "v".into()).await.is_err());
+        assert!(engine.put(to_key("k"), "v".into()).await.is_err());
         assert_eq!(read(&engine, "k").await, None);
     }
 
@@ -1962,7 +1968,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         for i in 0..2000 {
-            engine.put("k".into(), i.to_string().into()).await.unwrap();
+            engine.put(to_key("k"), i.to_string().into()).await.unwrap();
         }
         drop(engine);
         let len = || fs::metadata(dir.path().join("wal.log")).unwrap().len();
@@ -1995,7 +2001,7 @@ mod tests {
         }
         let engine = LsmEngine::open(dir.path()).unwrap();
         assert!(engine.delete("deleted".into()).await.unwrap());
-        engine.put("replaced".into(), "new".into()).await.unwrap();
+        engine.put(to_key("replaced"), "new".into()).await.unwrap();
         // Move the old records and what replaced them to disk, and read them from there.
         write_keys(&engine, 1001).await;
         drop(engine);
@@ -2005,7 +2011,7 @@ mod tests {
         assert!(!engine.delete("deleted".into()).await.unwrap());
         assert_eq!(read(&engine, "replaced").await.as_deref(), Some("new"));
         // A new write must also land after a delete marker that is only on disk.
-        engine.put("deleted".into(), "back".into()).await.unwrap();
+        engine.put(to_key("deleted"), "back".into()).await.unwrap();
         assert_eq!(read(&engine, "deleted").await.as_deref(), Some("back"));
     }
 
@@ -2096,7 +2102,7 @@ mod tests {
                 } else {
                     let value = random_value(rng);
                     values.insert(key.clone(), value.clone());
-                    branch.put(key, value).await.unwrap();
+                    branch.put(to_key(key), value).await.unwrap();
                 }
             }
             50..=69 => {
@@ -2128,7 +2134,10 @@ mod tests {
                         None => result.remove(&key),
                     };
                     written += usize::from(value.is_some() || old.is_some());
-                    changes.push((key, value));
+                    changes.push(match value {
+                        Some(value) => Edit::Set(to_key(key), value),
+                        None => Edit::Delete(key),
+                    });
                 }
                 let update = Update::new(conditions, changes).unwrap();
                 match branch.update(update).await.unwrap() {
@@ -2288,7 +2297,7 @@ mod tests {
             for j in 0..7 {
                 let key = format!("k{:02}", (i * 7 + j) % 60);
                 let value = Value::from(format!("{} {}", i, j).as_str());
-                main.put(key.clone(), value.clone()).await.unwrap();
+                main.put(to_key(key.clone()), value.clone()).await.unwrap();
                 let main = model.get_mut(&BranchName::main()).unwrap();
                 main.values.insert(key, value);
             }
@@ -2306,7 +2315,10 @@ mod tests {
                 let key = format!("k{:02}", i % 60);
                 let value = Value::from("own");
                 let branch = engine.branch(name.clone());
-                branch.put(key.clone(), value.clone()).await.unwrap();
+                branch
+                    .put(to_key(key.clone()), value.clone())
+                    .await
+                    .unwrap();
                 model.get_mut(&name).unwrap().values.insert(key, value);
             }
             let used = engine.branches.read().unwrap().memory.used();
@@ -2384,7 +2396,7 @@ mod tests {
                 let key = format!("k{:02}", rng.gen_range(0..40));
                 if rng.gen_bool(0.7) {
                     let value = "v".repeat(rng.gen_range(0..3));
-                    branch.put(key.clone(), value.into()).await.unwrap();
+                    branch.put(to_key(key.clone()), value.into()).await.unwrap();
                 } else {
                     branch.delete(key.clone()).await.unwrap();
                 }
@@ -2392,7 +2404,9 @@ mod tests {
             }
             for i in 0..40 {
                 if i % 2 == 0 {
-                    main.put(format!("k{:02}", i), "v".into()).await.unwrap();
+                    main.put(to_key(format!("k{:02}", i)), "v".into())
+                        .await
+                        .unwrap();
                 }
             }
             main.create_branch(named("child")).await.unwrap();
@@ -2460,7 +2474,7 @@ mod tests {
             writers.push(tokio::spawn(async move {
                 for i in 0..2000 {
                     let key = format!("{}-{}", writer, i % 700);
-                    branch.put(key, i.to_string().into()).await.unwrap();
+                    branch.put(to_key(key), i.to_string().into()).await.unwrap();
                 }
             }));
         }
@@ -2503,7 +2517,7 @@ mod tests {
     async fn put_many(branch: &Branch, prefix: &str, count: usize) {
         for start in (0..count).step_by(1000) {
             let keys = (start..count.min(start + 1000)).map(|i| format!("{}{}", prefix, i));
-            let changes = keys.map(|key| (key, Some("v".into()))).collect();
+            let changes = keys.map(|key| Edit::Set(to_key(key), "v".into())).collect();
             let update = Update::new(Vec::new(), changes).unwrap();
             branch.update(update).await.unwrap();
         }
@@ -2521,13 +2535,13 @@ mod tests {
         let engine = LsmEngine::open_with(dir.path(), options).unwrap();
         let main = engine.main();
         let child = main.create_branch(named("child")).await.unwrap();
-        main.put("k".into(), "parent".into()).await.unwrap();
+        main.put(to_key("k"), "parent".into()).await.unwrap();
         put_many(&main, "y", 20_000).await;
         let count_files = || engine.branches.read().unwrap().files().count();
         while count_files() == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        child.put("k".into(), "child".into()).await.unwrap();
+        child.put(to_key("k"), "child".into()).await.unwrap();
         put_many(&child, "x", 20_000).await;
         assert_eq!(count_files(), 1, "the file is done too early for this test");
         let left = child.refresh(OnConflict::UseParent).await.unwrap();
@@ -2545,11 +2559,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         let main = engine.main();
-        main.put("k".into(), "old".into()).await.unwrap();
+        main.put(to_key("k"), "old".into()).await.unwrap();
         let child = main.create_branch(named("child")).await.unwrap();
         let grandchild = child.create_branch(named("grandchild")).await.unwrap();
-        main.put("k".into(), "main".into()).await.unwrap();
-        grandchild.put("k".into(), "new".into()).await.unwrap();
+        main.put(to_key("k"), "main".into()).await.unwrap();
+        grandchild.put(to_key("k"), "new".into()).await.unwrap();
         put_many(&grandchild, "x", 20_000).await;
         let (merged, refreshed) = tokio::join!(
             grandchild.merge(OnConflict::Fail),
@@ -2588,7 +2602,7 @@ mod tests {
                     for i in 0..3000 {
                         let key = format!("{}-{}", writer, i % 300);
                         branch
-                            .put(key.clone(), format!("{:04}", i).into())
+                            .put(to_key(key.clone()), format!("{:04}", i).into())
                             .await
                             .unwrap();
                         let found = branch.get(key).await.unwrap().unwrap();
@@ -2647,7 +2661,8 @@ mod tests {
         let main = engine.main();
         let fill = |branch: Branch, count: usize| async move {
             for i in 0..count.div_ceil(1000) {
-                let keys = (0..count.min(1000)).map(|j| (format!("{}-{}", i, j), Some("v".into())));
+                let keys = (0..count.min(1000))
+                    .map(|j| Edit::Set(to_key(format!("{}-{}", i, j)), "v".into()));
                 let update = Update::new(Vec::new(), keys.collect()).unwrap();
                 branch.update(update).await.unwrap();
             }
@@ -2667,7 +2682,7 @@ mod tests {
                 x.merge(OnConflict::Fail),
                 x.drop_branch(),
                 main.create_branch(named("x")),
-                x.put("unasked".into(), "v".into()),
+                x.put(to_key("unasked"), "v".into()),
             );
             dropped.unwrap();
             created.unwrap();
@@ -2780,7 +2795,7 @@ mod tests {
                 tokio::spawn(async move {
                     for i in 0..1500 {
                         let key = format!("w{}-{:05}", writer, i);
-                        engine.put(key, i.to_string().into()).await.unwrap();
+                        engine.put(to_key(key), i.to_string().into()).await.unwrap();
                     }
                     done.fetch_add(1, SeqCst);
                 })
@@ -2906,7 +2921,10 @@ mod tests {
                     for i in 0..1000 {
                         // Some stay the same for a while, and some are only written once.
                         let key = format!("{}-{}", writer, if i % 3 == 0 { i } else { i % 20 });
-                        engine.put(key.clone(), i.to_string().into()).await.unwrap();
+                        engine
+                            .put(to_key(key.clone()), i.to_string().into())
+                            .await
+                            .unwrap();
                         assert_eq!(read(&engine, &key).await, Some(i.to_string()));
                     }
                 })
@@ -2983,7 +3001,7 @@ mod tests {
         for i in 0..4000 {
             let value = "v".repeat(1000);
             engine
-                .put(format!("k{:04}", i), value.into())
+                .put(to_key(format!("k{:04}", i)), value.into())
                 .await
                 .unwrap();
         }
@@ -3001,7 +3019,7 @@ mod tests {
         engine.settle().await;
         assert!(used() < 100_000, "{} bytes are still used", used());
         assert_eq!(read(&engine, "k0000").await, None);
-        engine.put("k0000".into(), "new".into()).await.unwrap();
+        engine.put(to_key("k0000"), "new".into()).await.unwrap();
         drop((engine, old));
         let engine = LsmEngine::open_with(dir.path(), options).unwrap();
         assert_eq!(read(&engine, "k0000").await.as_deref(), Some("new"));
@@ -3022,7 +3040,9 @@ mod tests {
         let main = engine.main();
         for i in 0..101 {
             let value = "v".repeat(10_000);
-            main.put(format!("large{}", i), value.into()).await.unwrap();
+            main.put(to_key(format!("large{}", i)), value.into())
+                .await
+                .unwrap();
         }
         engine.settle().await;
         put_many(&main, "small", 101).await;
@@ -3040,7 +3060,7 @@ mod tests {
 
         // Each check takes a number for the file that it may write. The write shows the number.
         let next_file = || async {
-            main.put("small0".into(), "v".into()).await.unwrap();
+            main.put(to_key("small0"), "v".into()).await.unwrap();
             engine.branches.read().unwrap().next_file
         };
         let before = next_file().await;
@@ -3054,7 +3074,7 @@ mod tests {
                 .await
                 .unwrap();
             branch
-                .put("small0".into(), i.to_string().into())
+                .put(to_key("small0"), i.to_string().into())
                 .await
                 .unwrap();
             branch.merge(OnConflict::Fail).await.unwrap();
@@ -3082,7 +3102,7 @@ mod tests {
                 for i in 0..110 {
                     let value = format!("{}{}", round, "v".repeat(size));
                     engine
-                        .put(format!("{}{}", prefix, i), value.into())
+                        .put(to_key(format!("{}{}", prefix, i)), value.into())
                         .await
                         .unwrap();
                 }
@@ -3128,7 +3148,10 @@ mod tests {
         for round in 0..30 {
             for _ in 0..1000 {
                 let key = format!("k{:04}", rng.gen_range(0..5000));
-                engine.put(key, "v".repeat(100).into()).await.unwrap();
+                engine
+                    .put(to_key(key), "v".repeat(100).into())
+                    .await
+                    .unwrap();
             }
             let name = format!("b{}", round);
             let branch = engine.main().create_branch(named(&name)).await.unwrap();
@@ -3144,6 +3167,38 @@ mod tests {
         assert!(used < 3 * needed, "{} bytes used, {} needed", used, needed);
     }
 
+    #[tokio::test]
+    async fn keys_that_could_not_be_set_today_can_be_read_and_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(LsmEngine::open(dir.path()).unwrap());
+        let old = [String::new(), "\0k".to_string(), "k".repeat(20_000)];
+        for key in &old {
+            assert!(key.parse::<Key>().is_err());
+            append_to_log(
+                dir.path(),
+                &Record {
+                    key: key.clone(),
+                    value: Some("old".into()),
+                    timestamp: 1,
+                },
+            );
+        }
+        // Enough to get them into a data file.
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        write_keys(&engine, 200).await;
+        engine.settle().await;
+        for key in &old {
+            assert_eq!(read(&engine, key).await.as_deref(), Some("old"));
+            assert!(engine.delete(key.clone()).await.unwrap());
+        }
+        drop(engine);
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        for key in &old {
+            assert_eq!(read(&engine, key).await, None);
+        }
+        assert_keys(&engine, 200).await;
+    }
+
     /// Hands over commands directly, so that they are sure to share one batch.
     #[tokio::test]
     async fn commands_in_one_batch_see_each_other() {
@@ -3151,8 +3206,8 @@ mod tests {
         let engine = LsmEngine::open(dir.path()).unwrap();
         let write = |branch: &str, value: Option<&str>| {
             let branch = engine.branch(named(branch));
-            let value = value.map(Value::from);
-            async move { branch.write("k".into(), value).await }
+            let change = value.map_or(Edit::Delete("k".into()), |value| set("k", value));
+            async move { branch.write(change).await }
         };
         let main = engine.main();
         let results = tokio::join!(
@@ -3178,8 +3233,8 @@ mod tests {
         assert_eq!(read(&engine, "k").await, None);
     }
 
-    fn set(key: &str, value: &str) -> (String, Option<Value>) {
-        (key.to_string(), Some(value.into()))
+    fn set(key: &str, value: &str) -> Edit {
+        Edit::Set(to_key(key), value.into())
     }
 
     async fn version(branch: &Branch, key: &str) -> Option<Version> {
@@ -3192,13 +3247,13 @@ mod tests {
         let engine = LsmEngine::open(dir.path()).unwrap();
         let branch = engine.main().create_branch(named("b")).await.unwrap();
         for branch in [engine.main(), branch] {
-            branch.put("a".into(), "1".into()).await.unwrap();
+            branch.put(to_key("a"), "1".into()).await.unwrap();
             let read = version(&branch, "a").await.unwrap();
             let conditions = vec![
                 ("a".into(), Expected::Version(read)),
                 ("b".into(), Expected::Missing),
             ];
-            let changes = vec![set("a", "1"), set("b", "2"), ("none".into(), None)];
+            let changes = vec![set("a", "1"), set("b", "2"), Edit::Delete("none".into())];
             let update = Update::new(conditions, changes).unwrap();
             let updated = branch.update(update.clone()).await.unwrap();
             let Updated::Done { versions, written } = updated else {
@@ -3216,7 +3271,7 @@ mod tests {
 
             // Deleting and writing the same value again doesn't bring the version back.
             branch.delete("a".into()).await.unwrap();
-            branch.put("a".into(), "1".into()).await.unwrap();
+            branch.put(to_key("a"), "1".into()).await.unwrap();
             let now = version(&branch, "a").await;
             assert!(now.is_some() && now != versions[0].version);
         }
@@ -3228,7 +3283,7 @@ mod tests {
     async fn versions_stay_the_same_across_flushes_restarts_and_new_branches() {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
-        engine.put("a".into(), "1".into()).await.unwrap();
+        engine.put(to_key("a"), "1".into()).await.unwrap();
         let first = version(&engine.main(), "a").await;
         write_keys(&engine, 200).await;
         engine.settle().await;
@@ -3240,10 +3295,10 @@ mod tests {
         // A merge that doesn't change a key leaves its version alone too.
         let branch = engine.main().create_branch(named("b")).await.unwrap();
         assert_eq!(version(&branch, "a").await, first);
-        branch.put("other".into(), "1".into()).await.unwrap();
+        branch.put(to_key("other"), "1".into()).await.unwrap();
         branch.merge(OnConflict::Fail).await.unwrap();
         assert_eq!(version(&engine.main(), "a").await, first);
-        branch.put("a".into(), "2".into()).await.unwrap();
+        branch.put(to_key("a"), "2".into()).await.unwrap();
         branch.merge(OnConflict::Fail).await.unwrap();
         assert_ne!(version(&engine.main(), "a").await, first);
     }
@@ -3299,11 +3354,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::with_unwritable_log(dir.path());
         let main = engine.main();
-        let update = Update::single("k".into(), Some("second".into()), Some(Expected::Missing));
+        let update = Update::single(set("k", "second"), Some(Expected::Missing));
         // Hands both over before the writer can answer either, so that they mostly share a
         // batch. In one of their own, each fails too.
         let (first, second) =
-            tokio::join!(main.put("k".into(), "first".into()), main.update(update));
+            tokio::join!(main.put(to_key("k"), "first".into()), main.update(update));
         assert!(first.is_err() && second.is_err());
     }
 

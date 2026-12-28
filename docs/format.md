@@ -16,7 +16,7 @@ This is for anyone who changes what is stored, or who needs to read a data folde
 
 The log is needed to make sense of the data files. On its own, a data file doesn't say which branch it belongs to, or whether its records are still current.
 
-A key is UTF-8 text. A value is any bytes: as they are in a data file, and in the log as a JSON string, or as `{"base64": "..."}` if they aren't UTF-8 text.
+A key is UTF-8 text. New ones have 1 to 16 KiB and don't start with a NUL character, but a store can hold others from before that rule. A value is any bytes: as they are in a data file, and in the log as a JSON string, or as `{"base64": "..."}` if they aren't UTF-8 text.
 
 ## Versions
 

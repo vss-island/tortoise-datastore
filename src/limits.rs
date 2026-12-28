@@ -8,7 +8,6 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many conditions, and how many changes, one update can have. The writer thread looks up
 /// each of their keys while other writes wait.
 pub(crate) const MAX_KEYS: usize = 1000;
-pub(crate) const MAX_KEY_LEN: usize = 16 * 1024;
 pub(crate) const MAX_VALUE_LEN: usize = 4 * 1024 * 1024;
 
 /// How much work the server takes on at once. Refusing more at once keeps memory bounded, and the

@@ -71,7 +71,7 @@ mod tests {
             StatusCode::OK
         );
 
-        assert!(engine.put("a".into(), "v".into()).await.is_err());
+        assert!(engine.put("a".parse().unwrap(), "v".into()).await.is_err());
 
         assert_eq!(
             call_service(&app, get("/health")).await.status(),

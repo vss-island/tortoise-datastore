@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::datastore::MAX_KEY_LEN;
+
 #[derive(Error, Debug)]
 pub enum DatastoreError {
     #[error("Parsing error")]
@@ -31,6 +33,12 @@ pub enum DatastoreError {
 
     #[error("Branch names have 1 to 100 letters, digits, dots, dashes and underscores, and no dot at the start")]
     BranchName,
+
+    #[error("Keys must have 1 to {MAX_KEY_LEN} bytes")]
+    KeyLength,
+
+    #[error("Keys can't start with a NUL character")]
+    ReservedKey,
 
     #[error("That is not a version. Pass one exactly as the server returned it")]
     InvalidVersion,

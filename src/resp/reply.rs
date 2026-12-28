@@ -69,12 +69,20 @@ impl From<DatastoreError> for Failure {
             DatastoreError::BackupRunning => "BUSY",
             DatastoreError::MainBranch
             | DatastoreError::BranchName
+            | DatastoreError::KeyLength
+            | DatastoreError::ReservedKey
             | DatastoreError::InvalidVersion
             | DatastoreError::RepeatedKey(_)
             | DatastoreError::NoAdminToken
             | DatastoreError::NoBackupFolder
             | DatastoreError::TokenLifetime => "ERR",
-            _ => {
+            // Listed one by one, so that a new error has to be put on one side or the other.
+            DatastoreError::Serde(_)
+            | DatastoreError::IO(_)
+            | DatastoreError::Join(_)
+            | DatastoreError::Corrupt(_)
+            | DatastoreError::WriteFailed(_)
+            | DatastoreError::Random(_) => {
                 error!("Datastore error: {}", e);
                 return Failure::with_code("FAILED", "Datastore error");
             }

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tortoise_datastore::{LsmEngine, OnConflict, Options, Update};
+use tortoise_datastore::{Edit, LsmEngine, OnConflict, Options, Update};
 
 fn folder() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats")
@@ -82,7 +82,7 @@ async fn reads_the_stores_of_earlier_versions() {
         for i in 0..400 {
             let key = format!("new{:03}", i);
             engine
-                .put(key.clone(), "x".repeat(50).into())
+                .put(key.clone().try_into().unwrap(), "x".repeat(50).into())
                 .await
                 .unwrap();
             engine.delete(key).await.unwrap();
@@ -120,7 +120,10 @@ async fn write_emptied(store: &Path) {
     let engine = LsmEngine::open_with(dir.path(), options).unwrap();
     for i in 0..51 {
         let value = "v".repeat(1000).into();
-        engine.put(format!("key{:03}", i), value).await.unwrap();
+        engine
+            .put(format!("key{:03}", i).try_into().unwrap(), value)
+            .await
+            .unwrap();
     }
     for i in 0..51 {
         engine.delete(format!("key{:03}", i)).await.unwrap();
@@ -150,7 +153,7 @@ async fn write(store: &Path, options: Options) {
         for i in keys {
             let value = format!("{} \"{}\" \u{e9}\n", value, i);
             branch
-                .put(format!("key{:03}", i), value.into())
+                .put(format!("key{:03}", i).try_into().unwrap(), value.into())
                 .await
                 .unwrap();
         }
@@ -178,9 +181,14 @@ async fn write(store: &Path, options: Options) {
     for i in 0..130u8 {
         let value = [&[i, 0xff, b'\t', b'\n', 0], "\u{e9}".as_bytes()].concat();
         let key = format!("bytes{:03}", i);
-        mixed.put(key.clone(), value.into()).await.unwrap();
+        mixed
+            .put(key.clone().try_into().unwrap(), value.into())
+            .await
+            .unwrap();
         if i % 10 == 0 {
-            main.put(key, vec![i, 0xfe].into()).await.unwrap();
+            main.put(key.try_into().unwrap(), vec![i, 0xfe].into())
+                .await
+                .unwrap();
         }
     }
     // The last changes are only in the log.
@@ -202,7 +210,10 @@ async fn write(store: &Path, options: Options) {
     put(main.clone(), "later", (310..320).collect()).await;
     refreshed.refresh(OnConflict::Fail).await.unwrap();
     put(refreshed.clone(), "after", (20..30).collect()).await;
-    let changes = vec![("both".into(), Some("one".into())), ("key002".into(), None)];
+    let changes = vec![
+        Edit::Set("both".parse().unwrap(), "one".into()),
+        Edit::Delete("key002".into()),
+    ];
     let update = Update::new(Vec::new(), changes).unwrap();
     main.update(update).await.unwrap();
     // Each keeps what it started with, until that takes up too much memory together.
@@ -216,7 +227,9 @@ async fn write(store: &Path, options: Options) {
     for round in ["a", "b", "c"] {
         for i in 0..6 {
             let value = round.repeat(50_000);
-            main.put(format!("large{}", i), value.into()).await.unwrap();
+            main.put(format!("large{}", i).try_into().unwrap(), value.into())
+                .await
+                .unwrap();
         }
     }
 
