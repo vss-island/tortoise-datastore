@@ -1,0 +1,2 @@
+# Must stay exactly as they were written.
+/tests/formats/** -text -diff

@@ -4,3 +4,4 @@ wal.log
 /sst
 /data
 *.pem
+!/tests/formats/**/wal.log
