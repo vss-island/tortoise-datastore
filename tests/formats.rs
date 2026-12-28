@@ -26,6 +26,7 @@ fn folder() -> PathBuf {
 fn options() -> Options {
     Options {
         max_recent_records: 50,
+        max_recent_memory: 60_000,
         max_log_growth: 20_000,
         ..Options::default()
     }
@@ -92,7 +93,7 @@ async fn reads_the_stores_of_earlier_versions() {
         assert_eq!(contents(&engine).await, expected, "{}", store.display());
         stores += 1;
     }
-    assert!(stores >= 11);
+    assert!(stores >= 14);
 }
 
 #[tokio::test]
@@ -111,7 +112,12 @@ async fn write_stores() {
 async fn write_emptied(store: &Path) {
     assert!(!store.exists(), "never change a store that is there");
     let dir = tempfile::tempdir().unwrap();
-    let engine = LsmEngine::open_with(dir.path(), options()).unwrap();
+    let options = Options {
+        // Else the first file has fewer records, and the last deletes stay in the log.
+        max_recent_memory: 1 << 30,
+        ..options()
+    };
+    let engine = LsmEngine::open_with(dir.path(), options).unwrap();
     for i in 0..51 {
         let value = "v".repeat(1000).into();
         engine.put(format!("key{:03}", i), value).await.unwrap();
@@ -199,6 +205,13 @@ async fn write(store: &Path, options: Options) {
     let changes = vec![("both".into(), Some("one".into())), ("key002".into(), None)];
     let update = Update::new(Vec::new(), changes).unwrap();
     main.update(update).await.unwrap();
+    // Each keeps what it started with, until that takes up too much memory together.
+    for i in 0..30 {
+        put(main.clone(), "between", (i * 9..i * 9 + 9).collect()).await;
+        let name = format!("kept{:02}", i).parse().unwrap();
+        let kept = main.create_branch(name).await.unwrap();
+        put(kept, "kept", (i..i + 3).collect()).await;
+    }
     // More than fits into one part of the saved state.
     for round in ["a", "b", "c"] {
         for i in 0..6 {

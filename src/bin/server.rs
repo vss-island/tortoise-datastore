@@ -47,6 +47,8 @@ struct Config {
     allow_no_auth: bool,
     recover: bool,
     max_requests: usize,
+    /// In bytes, or `None` for the default.
+    max_recent_memory: Option<u64>,
 }
 
 impl Config {
@@ -73,6 +75,15 @@ impl Config {
                 _ => bail!("TORTOISE_MAX_REQUESTS must be a whole number above 0, not {value:?}"),
             },
         };
+        let max_recent_memory = match var("TORTOISE_RECENT_MEMORY_MB") {
+            None => None,
+            Some(value) => match value.parse::<u64>().map(|mb| mb.checked_mul(1024 * 1024)) {
+                Ok(Some(max)) if max > 0 => Some(max),
+                _ => {
+                    bail!("TORTOISE_RECENT_MEMORY_MB must be a whole number above 0, not {value:?}")
+                }
+            },
+        };
         Ok(Config {
             addr: var("TORTOISE_ADDR").unwrap_or_else(|| DEFAULT_ADDR.to_string()),
             resp_addr: var("TORTOISE_RESP_ADDR").unwrap_or_else(|| DEFAULT_RESP_ADDR.to_string()),
@@ -89,6 +100,7 @@ impl Config {
                 Some(other) => bail!("TORTOISE_RECOVER must be 0 or 1, not {other}"),
             },
             max_requests,
+            max_recent_memory,
         })
     }
 }
@@ -272,6 +284,8 @@ async fn main() -> Result<()> {
     }
     let options = Options {
         recover: config.recover,
+        max_recent_memory: (config.max_recent_memory)
+            .unwrap_or(Options::default().max_recent_memory),
         ..Options::default()
     };
     let engine = LsmEngine::open_with(&data_dir, options)
@@ -379,6 +393,7 @@ mod tests {
             allow_no_auth: false,
             recover: false,
             max_requests: 1024,
+            max_recent_memory: None,
         };
         assert_eq!(load(&[]).unwrap(), expected);
         assert_eq!(load(&[("TORTOISE_ADDR", "")]).unwrap(), expected);
@@ -397,6 +412,7 @@ mod tests {
             ("TORTOISE_ALLOW_NO_AUTH", "1"),
             ("TORTOISE_RECOVER", "1"),
             ("TORTOISE_MAX_REQUESTS", "50"),
+            ("TORTOISE_RECENT_MEMORY_MB", "2"),
         ])
         .unwrap();
         assert_eq!(
@@ -414,6 +430,7 @@ mod tests {
                 allow_no_auth: true,
                 recover: true,
                 max_requests: 50,
+                max_recent_memory: Some(2 * 1024 * 1024),
             }
         );
     }
