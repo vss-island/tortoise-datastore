@@ -1,7 +1,7 @@
 //! Changes that depend on what keys hold, and changes to several keys at once.
 
 use actix_web::http::header::{HeaderName, ETAG, IF_MATCH, IF_NONE_MATCH};
-use actix_web::web::{self, Bytes};
+use actix_web::web::Bytes;
 use actix_web::{HttpRequest, HttpResponse, HttpResponseBuilder};
 use serde::Deserialize;
 use serde_json::json;
@@ -58,25 +58,24 @@ impl UpdateBody {
             return Err(format!("Keys must have 1 to {MAX_KEY_LEN} bytes"));
         }
         let expected = |version: Option<_>| version.map_or(Expected::Missing, Expected::Version);
-        Ok(Update {
-            conditions: self
-                .conditions
-                .into_iter()
-                .map(|condition| (condition.key, expected(condition.version)))
-                .collect(),
-            changes: self
-                .changes
-                .into_iter()
-                .map(|change| (change.key, change.value))
-                .collect(),
-        })
+        let conditions = self
+            .conditions
+            .into_iter()
+            .map(|condition| (condition.key, expected(condition.version)))
+            .collect();
+        let changes = self
+            .changes
+            .into_iter()
+            .map(|change| (change.key, change.value))
+            .collect();
+        Update::new(conditions, changes).map_err(|e| e.to_string())
     }
 }
 
 /// Takes the body as JSON whatever its content type is, so that `curl -d` just works.
 pub async fn update(
     caller: Caller,
-    path: web::Path<BranchPath>,
+    path: BranchPath,
     body: Bytes,
 ) -> Result<HttpResponse, AccessError> {
     let branch = caller.branch(&path.branch, Access::Write)?;
@@ -103,13 +102,7 @@ pub fn single(
     value: Option<String>,
 ) -> Result<Update, HttpResponse> {
     let condition = condition(request).map_err(|e| HttpResponse::BadRequest().body(e))?;
-    Ok(Update {
-        conditions: condition
-            .map(|expected| (key.clone(), expected))
-            .into_iter()
-            .collect(),
-        changes: vec![(key, value)],
-    })
+    Ok(Update::single(key, value, condition))
 }
 
 /// Rejects what it can't check, because ignoring it would overwrite what the client meant to

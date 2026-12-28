@@ -20,14 +20,13 @@ use serde::Serialize;
 use tracing::error;
 
 use super::folder::Folder;
+use super::name::BranchName;
 use super::scan::merge;
 use super::tables::{get_from, pick_merge, pick_stale, DataFile, FileList, Scan};
 use super::wal::{add_line, Entry, SavedState, MAIN, VERSION};
 use super::Record;
 use crate::error::DatastoreError;
 use crate::Result;
-
-pub const MAIN_NAME: &str = "main";
 
 /// The saved state is split into batches of about this size.
 const BATCH_BYTES: usize = 256 * 1024;
@@ -212,15 +211,15 @@ pub struct Change {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BranchInfo {
-    pub name: String,
+    pub name: BranchName,
     /// `None` for the main branch, and once the parent has been deleted.
-    pub parent: Option<String>,
+    pub parent: Option<BranchName>,
 }
 
 #[derive(Clone)]
 pub struct BranchData {
     pub id: u64,
-    pub name: Arc<str>,
+    pub name: BranchName,
     pub parent: u64,
     pub state: State,
     pub base: State,
@@ -231,7 +230,7 @@ pub struct BranchData {
 pub struct Branches {
     folder: Folder,
     by_id: OrdMap<u64, Arc<BranchData>>,
-    by_name: OrdMap<Arc<str>, u64>,
+    by_name: OrdMap<BranchName, u64>,
     files: OrdMap<u64, FileUse>,
     /// Files that no branch has used since the last call to `take_unused`.
     unused: Vec<Arc<DataFile>>,
@@ -251,7 +250,7 @@ impl Branches {
     pub fn new(folder: &Folder) -> Branches {
         let main = BranchData {
             id: MAIN,
-            name: MAIN_NAME.into(),
+            name: BranchName::main(),
             parent: MAIN,
             state: State::default(),
             base: State::default(),
@@ -276,7 +275,7 @@ impl Branches {
         Ok(())
     }
 
-    pub fn find(&self, name: &str) -> Result<&Arc<BranchData>> {
+    pub fn find(&self, name: &BranchName) -> Result<&Arc<BranchData>> {
         self.by_name
             .get(name)
             .and_then(|id| self.by_id.get(id))
@@ -291,13 +290,13 @@ impl Branches {
     pub fn list(&self) -> Vec<BranchInfo> {
         let parent = |branch: &BranchData| {
             let parent = self.by_id.get(&branch.parent)?;
-            (branch.id != MAIN).then(|| parent.name.to_string())
+            (branch.id != MAIN).then(|| parent.name.clone())
         };
         self.by_name
             .values()
             .filter_map(|id| self.by_id.get(id))
             .map(|branch| BranchInfo {
-                name: branch.name.to_string(),
+                name: branch.name.clone(),
                 parent: parent(branch),
             })
             .collect()
@@ -393,7 +392,7 @@ impl Branches {
                 self.next_branch = self.next_branch.max(id + 1);
                 self.insert(BranchData {
                     id,
-                    name: name.into(),
+                    name,
                     parent,
                     base: state.clone(),
                     state,
@@ -594,7 +593,7 @@ impl Branches {
             let state = saver.state(&branch.state, branch.id)?;
             branches.add(&Entry::Branch {
                 id: branch.id,
-                name: branch.name.to_string(),
+                name: branch.name.clone(),
                 parent: branch.parent,
                 state,
                 base,
@@ -702,7 +701,7 @@ impl Branches {
                     let (state, base) = (restore(state)?, restore(base)?);
                     branches.insert(BranchData {
                         id,
-                        name: name.into(),
+                        name,
                         parent,
                         state,
                         base,

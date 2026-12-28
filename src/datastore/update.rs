@@ -92,20 +92,45 @@ impl Expected {
 
 /// Changes that are made together, and only if all conditions hold. Conditions can be about
 /// keys that the update doesn't change.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Update {
-    pub conditions: Vec<(String, Expected)>,
-    /// Sets each key to its value, or deletes it if there is none. A key can't be repeated.
-    pub changes: Vec<(String, Option<String>)>,
+    conditions: Vec<(String, Expected)>,
+    /// No key is repeated.
+    changes: Vec<(String, Option<String>)>,
 }
 
 impl Update {
-    pub(super) fn check(&self) -> Result<()> {
+    /// The changes set each key to its value, or delete it if there is none. Fails if a key is
+    /// changed more than once.
+    pub fn new(
+        conditions: Vec<(String, Expected)>,
+        changes: Vec<(String, Option<String>)>,
+    ) -> Result<Update> {
         let mut seen = HashSet::new();
-        match self.changes.iter().find(|(key, _)| !seen.insert(key)) {
-            Some((key, _)) => Err(DatastoreError::RepeatedKey(key.clone())),
-            None => Ok(()),
+        if let Some((key, _)) = changes.iter().find(|(key, _)| !seen.insert(key)) {
+            return Err(DatastoreError::RepeatedKey(key.clone()));
         }
+        Ok(Update {
+            conditions,
+            changes,
+        })
+    }
+
+    /// Sets or deletes one key, if it holds what is expected.
+    pub fn single(key: String, value: Option<String>, expected: Option<Expected>) -> Update {
+        Update {
+            conditions: expected
+                .map(|expected| (key.clone(), expected))
+                .into_iter()
+                .collect(),
+            changes: vec![(key, value)],
+        }
+    }
+
+    /// The conditions and the changes.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn into_parts(self) -> (Vec<(String, Expected)>, Vec<(String, Option<String>)>) {
+        (self.conditions, self.changes)
     }
 }
 

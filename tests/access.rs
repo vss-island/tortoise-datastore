@@ -340,6 +340,43 @@ async fn deleting_a_branch_revokes_its_tokens() {
     assert_eq!(store.status(&reader, "GET", uri, "").await, 200);
 }
 
+/// `*` in a token means every branch, but in a path it is only a name that no branch has.
+#[actix_web::test]
+async fn deleting_a_branch_named_like_every_branch_revokes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path());
+    let (token, _) = store.token(json!({"branch": "*", "access": "write"})).await;
+    assert_eq!(store.status(ADMIN, "DELETE", "/branches/*", "").await, 404);
+    assert_eq!(store.status(&token, "GET", "/branches", "").await, 200);
+}
+
+#[actix_web::test]
+async fn invalid_branch_names_are_like_missing_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path());
+    let new_token = r#"{"branch": "a b", "access": "read"}"#;
+    for (method, uri, body, expected) in [
+        ("GET", "/branches/a%20b/kv", "", 404),
+        ("GET", "/branches/a%20b/kv/k", "", 404),
+        ("PUT", "/branches/a%20b/kv/k", "v", 404),
+        ("DELETE", "/branches/a%20b/kv/k", "", 404),
+        ("POST", "/branches/a%20b/kv", UPDATE, 404),
+        ("GET", "/branches/a%20b/changes", "", 404),
+        ("POST", "/branches/a%20b/merge", "", 404),
+        ("POST", "/branches/a%20b/refresh", "", 404),
+        ("DELETE", "/branches/a%20b", "", 404),
+        ("PUT", "/branches/new?from=a%20b", "", 404),
+        ("POST", "/tokens", new_token, 404),
+        ("PUT", "/branches/a%20b", "", 400),
+        // The same name, whether or not it is escaped.
+        ("GET", "/branches/m%61in/kv", "", 200),
+        ("PUT", "/branches/m%61in/kv/k", "v", 204),
+    ] {
+        let status = store.status(ADMIN, method, uri, body).await;
+        assert_eq!(status, expected, "{method} {uri}");
+    }
+}
+
 #[actix_web::test]
 async fn tokens_expire() {
     let dir = tempfile::tempdir().unwrap();

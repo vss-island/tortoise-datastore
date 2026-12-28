@@ -33,7 +33,7 @@ fn options() -> Options {
 async fn contents(engine: &LsmEngine) -> Value {
     let mut branches = BTreeMap::new();
     for info in engine.branches() {
-        let branch = engine.branch(&info.name);
+        let branch = engine.branch(info.name.clone());
         let all = branch.scan(Bound::Unbounded, Bound::Unbounded, usize::MAX);
         let records: Vec<_> = all
             .await
@@ -114,15 +114,21 @@ async fn write(store: &Path, options: Options) {
         }
     };
     put(main.clone(), "first", (0..300).collect()).await;
-    let merged = main.create_branch("merged").await.unwrap();
+    let merged = main.create_branch("merged".parse().unwrap()).await.unwrap();
     put(merged.clone(), "merged", (0..300).step_by(3).collect()).await;
-    let nested = merged.create_branch("nested").await.unwrap();
+    let nested = merged
+        .create_branch("nested".parse().unwrap())
+        .await
+        .unwrap();
     for i in (0..300).step_by(7) {
         nested.delete(format!("key{:03}", i)).await.unwrap();
     }
     put(main.clone(), "second", (0..300).step_by(5).collect()).await;
     merged.merge(OnConflict::UseBranch).await.unwrap();
-    let dropped = main.create_branch("dropped").await.unwrap();
+    let dropped = main
+        .create_branch("dropped".parse().unwrap())
+        .await
+        .unwrap();
     put(dropped.clone(), "dropped", (0..80).collect()).await;
     dropped.drop_branch().await.unwrap();
     // The last changes are only in the log.
@@ -130,18 +136,22 @@ async fn write(store: &Path, options: Options) {
     main.delete("key001".into()).await.unwrap();
     put(nested, "last", (200..210).collect()).await;
 
-    let refreshed = main.create_branch("refreshed").await.unwrap();
+    let refreshed = main
+        .create_branch("refreshed".parse().unwrap())
+        .await
+        .unwrap();
     // The branch doesn't have these, though they are among the recent records it came from.
     put(main.clone(), "later", (300..310).collect()).await;
     put(refreshed.clone(), "own", (0..60).step_by(4).collect()).await;
-    let unrefreshed = main.create_branch("unrefreshed").await.unwrap();
+    let unrefreshed = main
+        .create_branch("unrefreshed".parse().unwrap())
+        .await
+        .unwrap();
     put(main.clone(), "later", (310..320).collect()).await;
     refreshed.refresh(OnConflict::Fail).await.unwrap();
     put(refreshed.clone(), "after", (20..30).collect()).await;
-    let update = Update {
-        changes: vec![("both".into(), Some("one".into())), ("key002".into(), None)],
-        ..Update::default()
-    };
+    let changes = vec![("both".into(), Some("one".into())), ("key002".into(), None)];
+    let update = Update::new(Vec::new(), changes).unwrap();
     main.update(update).await.unwrap();
     // More than fits into one part of the saved state.
     for round in ["a", "b", "c"] {
