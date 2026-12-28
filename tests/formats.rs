@@ -114,7 +114,10 @@ async fn write_emptied(store: &Path) {
     let engine = LsmEngine::open_with(dir.path(), options()).unwrap();
     for i in 0..51 {
         let value = "v".repeat(1000).into();
-        engine.put(format!("key{:03}", i), value).await.unwrap();
+        engine
+            .put(format!("key{:03}", i).try_into().unwrap(), value)
+            .await
+            .unwrap();
     }
     for i in 0..51 {
         engine.delete(format!("key{:03}", i)).await.unwrap();
