@@ -54,7 +54,7 @@ impl Item for Record {
     }
 
     fn bytes(&self) -> usize {
-        self.key.len() + self.value.as_ref().map_or(0, String::len)
+        self.key.len() + self.value.as_ref().map_or(0, |value| value.len())
     }
 }
 
@@ -65,7 +65,12 @@ impl Item for Change {
 
     fn bytes(&self) -> usize {
         let values = [&self.before, &self.after];
-        self.key.len() + values.into_iter().flatten().map(String::len).sum::<usize>()
+        self.key.len()
+            + values
+                .into_iter()
+                .flatten()
+                .map(|value| value.len())
+                .sum::<usize>()
     }
 }
 
@@ -76,7 +81,12 @@ impl Item for Conflict {
 
     fn bytes(&self) -> usize {
         let values = [&self.base, &self.branch, &self.parent];
-        self.key.len() + values.into_iter().flatten().map(String::len).sum::<usize>()
+        self.key.len()
+            + values
+                .into_iter()
+                .flatten()
+                .map(|value| value.len())
+                .sum::<usize>()
     }
 }
 

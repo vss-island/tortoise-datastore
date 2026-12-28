@@ -8,7 +8,7 @@ use super::arguments::Arguments;
 use super::reply::{Failure, Reply};
 use crate::datastore::key_range;
 use crate::limits::MAX_KEYS;
-use crate::{Branch, Expected, PageLimit, Result, Snapshot, Update, Updated, Version};
+use crate::{Branch, Expected, PageLimit, Result, Snapshot, Update, Updated, Value, Version};
 
 /// How often a transaction starts again because others changed the keys that it uses.
 const MAX_ATTEMPTS: usize = 100;
@@ -47,11 +47,11 @@ pub enum KeyCommand {
 pub enum SimpleWrite {
     Set {
         key: String,
-        value: String,
+        value: Value,
         expected: Option<Expected>,
     },
     /// No key is repeated in these two.
-    SetMany(BTreeMap<String, String>),
+    SetMany(BTreeMap<String, Value>),
     Delete(HashSet<String>),
 }
 
@@ -384,7 +384,7 @@ pub async fn read(command: KeyCommand, branch: &Branch) -> std::result::Result<R
 /// A snapshot with changes on top that have not been made yet.
 struct View<'a> {
     snapshot: &'a Snapshot,
-    changes: BTreeMap<String, Option<String>>,
+    changes: BTreeMap<String, Option<Value>>,
     /// The version of each key that the answers depend on.
     read: BTreeMap<String, Option<Version>>,
     answer_bytes: usize,
@@ -405,7 +405,7 @@ impl View<'_> {
         Ok(self.read.get(key).copied().flatten())
     }
 
-    fn get(&mut self, key: &str) -> Result<Option<String>> {
+    fn get(&mut self, key: &str) -> Result<Option<Value>> {
         if let Some(value) = self.changes.get(key) {
             return Ok(value.clone());
         }
@@ -418,7 +418,7 @@ impl View<'_> {
     /// Like `get`, for a value that becomes part of the answer.
     fn answer(&mut self, key: &str) -> std::result::Result<Reply, Failure> {
         let value = self.get(key)?;
-        self.count_bytes(value.as_ref().map_or(0, String::len))?;
+        self.count_bytes(value.as_ref().map_or(0, |value| value.len()))?;
         Ok(value.into())
     }
 
@@ -446,7 +446,7 @@ impl View<'_> {
                     return Ok(Reply::Null);
                 };
                 let version = record.version();
-                self.count_bytes(record.value.as_ref().map_or(0, String::len))?;
+                self.count_bytes(record.value.as_ref().map_or(0, |value| value.len()))?;
                 Reply::List(vec![record.value.into(), version.into()])
             }
             KeyCommand::Scan { start, end, limit } => {
@@ -458,7 +458,7 @@ impl View<'_> {
                 let mut items = Vec::with_capacity(page.items.len());
                 for record in page.items {
                     let version = record.version();
-                    let value_len = record.value.as_ref().map_or(0, String::len);
+                    let value_len = record.value.as_ref().map_or(0, |value| value.len());
                     self.count_bytes(record.key.len() + value_len)?;
                     items.push(Reply::List(vec![
                         record.key.into(),

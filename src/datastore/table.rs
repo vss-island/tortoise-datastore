@@ -26,7 +26,7 @@ use tracing::warn;
 use super::folder::{OpenFiles, Temporary};
 use super::ids::FileId;
 use super::wal::SYNC_EVERY;
-use super::Record;
+use super::{Record, Value};
 use crate::error::DatastoreError;
 use crate::Result;
 
@@ -188,7 +188,7 @@ impl<'a> Cursor<'a> {
         let timestamp = self.u128()?;
         let [kind] = self.array()?;
         let key = self.string(key_len)?;
-        let value = self.string(value_len)?;
+        let value = Value::from(self.take(value_len)?);
         let value = match kind {
             KIND_VALUE => Some(value),
             KIND_DELETE if value.is_empty() => None,
@@ -257,7 +257,7 @@ impl TableBuilder {
         }
         let key = record.key.as_bytes();
         let (kind, value) = match &record.value {
-            Some(value) => (KIND_VALUE, value.as_bytes()),
+            Some(value) => (KIND_VALUE, &value[..]),
             None => (KIND_DELETE, &[][..]),
         };
         let (key_len, value_len) = (length(key)?, length(value)?);

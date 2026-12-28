@@ -11,7 +11,7 @@ use super::kv::BranchPath;
 use crate::auth::{Access, AccessError, Caller};
 use crate::datastore::required;
 use crate::limits::{MAX_KEYS, MAX_KEY_LEN};
-use crate::{Expected, Update, Updated, Version};
+use crate::{Expected, Update, Updated, Value, Version};
 
 /// A misspelt condition must not turn into no condition, so unknown and missing fields are
 /// errors everywhere.
@@ -38,7 +38,7 @@ struct ChangeBody {
     key: String,
     /// Null to delete the key.
     #[serde(deserialize_with = "required")]
-    value: Option<String>,
+    value: Option<Value>,
 }
 
 impl UpdateBody {
@@ -94,7 +94,7 @@ pub async fn update(
 pub fn single(
     request: &HttpRequest,
     key: String,
-    value: Option<String>,
+    value: Option<Value>,
 ) -> Result<Update, HttpResponse> {
     let condition = condition(request).map_err(|e| HttpResponse::BadRequest().body(e))?;
     Ok(Update::single(key, value, condition))

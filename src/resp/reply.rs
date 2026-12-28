@@ -4,7 +4,7 @@ use tracing::error;
 
 use crate::auth::AccessError;
 use crate::error::DatastoreError;
-use crate::Version;
+use crate::{Value, Version};
 
 /// The version of the protocol that a client has asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +17,8 @@ pub enum Protocol {
 pub enum Reply {
     Status(&'static str),
     Number(u64),
-    Text(String),
+    /// Any bytes. Most are text.
+    Bytes(Vec<u8>),
     /// There is no such value, or nothing was done.
     Null,
     /// A transaction that did nothing. RESP2 has its own null for a missing list.
@@ -90,13 +91,19 @@ impl From<Failure> for Reply {
 
 impl From<String> for Reply {
     fn from(text: String) -> Reply {
-        Reply::Text(text)
+        Reply::Bytes(text.into_bytes())
+    }
+}
+
+impl From<Value> for Reply {
+    fn from(value: Value) -> Reply {
+        Reply::Bytes(value.into_bytes())
     }
 }
 
 impl From<Version> for Reply {
     fn from(version: Version) -> Reply {
-        Reply::Text(version.to_string())
+        version.to_string().into()
     }
 }
 
@@ -111,9 +118,9 @@ impl Reply {
         match self {
             Reply::Status(text) => line(out, b'+', text),
             Reply::Number(number) => line(out, b':', &number.to_string()),
-            Reply::Text(text) => {
-                line(out, b'$', &text.len().to_string());
-                out.extend_from_slice(text.as_bytes());
+            Reply::Bytes(bytes) => {
+                line(out, b'$', &bytes.len().to_string());
+                out.extend_from_slice(bytes);
                 out.extend_from_slice(b"\r\n");
             }
             Reply::Null | Reply::NoList if protocol == Protocol::Resp3 => line(out, b'_', ""),

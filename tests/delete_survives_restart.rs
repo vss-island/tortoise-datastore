@@ -63,7 +63,7 @@ async fn an_unsorted_log_with_overwrites_and_deletes_is_restored() {
         .unwrap();
     let found: Vec<_> = records
         .iter()
-        .map(|r| (r.key.as_str(), r.value.as_deref().unwrap()))
+        .map(|r| (r.key.as_str(), r.value.as_ref().unwrap().as_text().unwrap()))
         .collect();
     assert_eq!(found, [("b", "2"), ("c", "2")]);
     // Already deleted before the restart.

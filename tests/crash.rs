@@ -30,7 +30,7 @@ async fn crash_test_writer() {
             tokio::spawn(async move {
                 for i in 0..u64::MAX {
                     let key = format!("{}-{}-{}", round, writer, i);
-                    engine.put(key.clone(), key.clone()).await.unwrap();
+                    engine.put(key.clone(), key.clone().into()).await.unwrap();
                     // One write call, so a kill cannot leave a mangled line behind.
                     let line = format!("confirmed {}\n", key);
                     std::io::stderr().write_all(line.as_bytes()).unwrap();
@@ -144,7 +144,7 @@ async fn crash_test_brancher() {
                     let branch = main.create_branch(name.parse().unwrap()).await.unwrap();
                     for k in 0..KEYS_PER_BRANCH {
                         let key = format!("{}/{}", name, k);
-                        branch.put(key, name.clone()).await.unwrap();
+                        branch.put(key, name.clone().into()).await.unwrap();
                     }
                     confirm(format!("written {}", name));
                     // One in ten stays, unmerged.
@@ -217,7 +217,7 @@ async fn count_keys(engine: &LsmEngine, branch: &str) -> HashMap<String, usize> 
     let mut counts = HashMap::new();
     for record in records {
         let name = record.key.split('/').next().unwrap().to_string();
-        assert_eq!(record.value.as_deref(), Some(name.as_str()));
+        assert_eq!(record.value, Some(name.as_str().into()));
         *counts.entry(name).or_default() += 1;
     }
     counts
@@ -242,12 +242,14 @@ async fn crash_test_updater() {
                     .as_ref()
                     .and_then(|record| record.version())
                     .map_or(Expected::Missing, Expected::Version);
-                let last = found.map_or(0, |r| r.value.unwrap().parse::<u64>().unwrap());
+                let last = found.map_or(0, |r| {
+                    r.value.unwrap().as_text().unwrap().parse::<u64>().unwrap()
+                });
                 for i in last + 1.. {
                     let conditions = vec![(keys[0].clone(), expected)];
                     let changes = keys
                         .iter()
-                        .map(|key| (key.clone(), Some(i.to_string())))
+                        .map(|key| (key.clone(), Some(i.to_string().into())))
                         .collect();
                     let update = Update::new(conditions, changes).unwrap();
                     let updated = main.update(update).await.unwrap();
@@ -284,7 +286,16 @@ async fn updates_survive_a_kill_whole() {
             let mut found = HashSet::new();
             for k in 0..KEYS_PER_BRANCH {
                 let record = main.get(format!("{}/{}", writer, k)).await.unwrap();
-                found.insert(record.unwrap().value.unwrap().parse::<u64>().unwrap());
+                found.insert(
+                    record
+                        .unwrap()
+                        .value
+                        .unwrap()
+                        .as_text()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap(),
+                );
             }
             assert_eq!(found.len(), 1, "half of an update by {}", writer);
             assert!(found.iter().all(|i| i >= last), "lost one by {}", writer);
