@@ -11,6 +11,9 @@
 //! power loss only the last batch can be incomplete, and nothing in it was confirmed. Damage
 //! before that means that confirmed changes are lost.
 //!
+//! The first batches hold the whole state at some moment. They are moved into place together,
+//! so none of them is ever incomplete.
+//!
 //! JSON strings escape tabs, so one only ever appears at the start of a batch.
 //!
 //! Versions without batches drop lines that they can't read before they check the version.
@@ -50,6 +53,17 @@ pub const SYNC_EVERY: usize = 4 * 1024 * 1024;
 /// Copying this much of the log doesn't take noticeably longer than a sync.
 const FEW_BYTES: u64 = 256 * 1024;
 const MAX_CATCH_UPS: usize = 8;
+/// New logs start with this number. A rewrite numbers the batches of the state backwards from
+/// the current one, so there have to be enough below it.
+const FIRST_BATCH: u64 = 1 << 32;
+
+fn one() -> u64 {
+    1
+}
+
+fn is_one(number: &u64) -> bool {
+    *number == 1
+}
 
 fn header(number: u64, len: u64, crc: u32) -> String {
     format!(
@@ -70,6 +84,12 @@ pub enum Entry {
         version: u32,
         next_branch: u64,
         next_file: u64,
+        /// How many batches the saved state has.
+        #[serde(default = "one", skip_serializing_if = "is_one")]
+        batches: u64,
+        /// The `from` of each `Recent`, to know what to go on from if one is damaged.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recents: Vec<Option<usize>>,
     },
     /// A list of data files, oldest first, for `Branch` lines to refer to.
     Files {
@@ -77,7 +97,8 @@ pub enum Entry {
         files: Vec<u64>,
     },
     /// A set of records that are not in a data file yet. It is stored as the difference
-    /// to an earlier set, because branches have most of these in common.
+    /// to an earlier set, because branches have most of these in common. A large one is
+    /// stored in parts, each of which goes on from the one before.
     Recent {
         id: usize,
         from: Option<usize>,
@@ -229,10 +250,10 @@ impl Wal {
         Ok((Wal::from_file(path, file, parsed.next_batch)?, contents))
     }
 
-    /// Makes a log that holds only these lines, for a store that isn't open yet.
-    pub fn create(path: &Path, lines: &[u8]) -> Result<()> {
+    /// Makes a log that holds only this state, for a store that isn't open yet.
+    pub fn create(path: &Path, state: &[Vec<u8>]) -> Result<()> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        file.write_all(&to_batch(0, lines))?;
+        file.write_all(&to_batches(FIRST_BATCH, state))?;
         file.sync_all()?;
         sync_parent_dir(path)
     }
@@ -285,17 +306,18 @@ impl Wal {
 
     /// Replaces the whole log in one step. After a crash it holds either the old or the
     /// new lines.
-    pub fn replace(&mut self, lines: &[u8]) -> Result<()> {
+    pub fn replace(&mut self, state: &[Vec<u8>]) -> Result<()> {
         self.check_usable()?;
         // Opens all it needs first. Failing to once the log has been replaced, because too many
         // files are open, would stop all writes.
         let folder = open_parent_dir(&self.path)?;
-        let batch = to_batch(self.next_batch, lines);
+        let first = self.next_batch.max(FIRST_BATCH);
+        let batch = to_batches(first, state);
         let (temporary, mut file) = create_temporary(&self.path)?;
         file.write_all(&batch)?;
         file.sync_all()?;
         self.swap(temporary, file, folder, batch.len() as u64)?;
-        self.next_batch += 1;
+        self.next_batch = first + state.len() as u64;
         Ok(())
     }
 
@@ -309,8 +331,7 @@ impl Wal {
             folder: open_parent_dir(&self.path)?,
             temporary,
             file,
-            // So that the numbers go on without a gap.
-            number: self.next_batch.saturating_sub(1),
+            next_batch: self.next_batch,
             copied: self.len(),
             appended: self.synced_len.clone(),
             len: 0,
@@ -362,7 +383,8 @@ pub struct Rewrite {
     folder: Option<File>,
     temporary: Temporary,
     file: File,
-    number: u64,
+    /// The number after those of the state.
+    next_batch: u64,
     /// Up to where the new log covers the old one.
     copied: u64,
     /// How much of the old log is complete and synced.
@@ -371,10 +393,17 @@ pub struct Rewrite {
 }
 
 impl Rewrite {
-    /// Writes the state, given as lines, and what is appended to the old log meanwhile. Leaves
+    /// How many batches the state can have. More would need numbers below 0.
+    pub fn max_batches(&self) -> u64 {
+        self.next_batch.max(1)
+    }
+
+    /// Writes the state and what is appended to the old log meanwhile. Leaves
     /// little to do for `finish_rewrite`, unless the disk can't keep up.
-    pub fn run(&mut self, lines: &[u8]) -> Result<()> {
-        for part in to_batch(self.number, lines).chunks(SYNC_EVERY) {
+    pub fn run(&mut self, state: &[Vec<u8>]) -> Result<()> {
+        // So that the numbers go on without a gap.
+        let first = self.next_batch.saturating_sub(state.len() as u64);
+        for part in to_batches(first, state).chunks(SYNC_EVERY) {
             self.file.write_all(part)?;
             self.file.sync_data()?;
             self.len += part.len() as u64;
@@ -403,6 +432,13 @@ impl Rewrite {
         }
         Ok(())
     }
+}
+
+fn to_batches(first: u64, batches: &[Vec<u8>]) -> Vec<u8> {
+    let batches = (first..).zip(batches);
+    batches
+        .flat_map(|(number, lines)| to_batch(number, lines))
+        .collect()
 }
 
 fn to_batch(number: u64, lines: &[u8]) -> Vec<u8> {
@@ -473,6 +509,7 @@ struct Parsed {
 fn parse_batches(bytes: &[u8]) -> std::result::Result<Parsed, String> {
     let mut parsed = Parsed::default();
     let mut offset = 0;
+    let mut state_end = 0;
     while offset < bytes.len() {
         let rest = &bytes[offset..];
         let batch = read_batch(rest);
@@ -485,6 +522,11 @@ fn parse_batches(bytes: &[u8]) -> std::result::Result<Parsed, String> {
                 let entry = serde_json::from_slice(line)
                     .map_err(|e| format!("unknown entry in the batch at byte {}: {}", offset, e))?;
                 parsed.entries.push(entry);
+            }
+            if offset == 0 {
+                if let Some(Entry::Start { batches, .. }) = parsed.entries.first() {
+                    state_end = number.saturating_add(*batches);
+                }
             }
             parsed.next_batch = number + 1;
             offset += HEADER_LEN + lines.len();
@@ -505,6 +547,10 @@ fn parse_batches(bytes: &[u8]) -> std::result::Result<Parsed, String> {
                 break;
             }
         }
+    }
+    if parsed.next_batch < state_end {
+        // Not an interrupted write, though it looks like one.
+        parsed.damaged_at.get_or_insert(parsed.complete_len);
     }
     Ok(parsed)
 }
@@ -661,6 +707,8 @@ mod tests {
         version: VERSION,
         next_branch: 1,
         next_file: 1,
+        batches: 1,
+        recents: Vec::new(),
     };
 
     fn write(key: &str) -> Entry {
@@ -846,6 +894,8 @@ mod tests {
             version: VERSION_WITHOUT_BATCHES,
             next_branch: 1,
             next_file: 1,
+            batches: 1,
+            recents: Vec::new(),
         };
         let entries = [start, write("a")];
         let (_, found) = Wal::open(&TestLog::new(&lines(&entries)).path, false).unwrap();
@@ -865,6 +915,8 @@ mod tests {
             version: VERSION + 1,
             next_branch: 1,
             next_file: 1,
+            batches: 1,
+            recents: Vec::new(),
         };
         for entries in [[write("a")], [newer]] {
             for bytes in [log(&[&entries]).0, lines(&entries)] {
@@ -881,10 +933,33 @@ mod tests {
         let test = TestLog::new(b"");
         let (mut wal, _) = Wal::open(&test.path, false).unwrap();
         wal.append(&lines(&[START, write("a")])).unwrap();
-        wal.replace(&lines(&[START])).unwrap();
+        wal.replace(&[lines(&[START])]).unwrap();
         wal.append(&lines(&[write("b")])).unwrap();
         assert_eq!(wal.len(), fs::metadata(&test.path).unwrap().len());
         assert_eq!(test.entries(), [START, write("b")]);
+    }
+
+    /// They are moved into place together, so a missing end isn't an interrupted write.
+    #[test]
+    fn refuses_a_log_that_ends_within_the_saved_state() {
+        let start = Entry::Start {
+            version: VERSION,
+            next_branch: 1,
+            next_file: 1,
+            batches: 3,
+            recents: Vec::new(),
+        };
+        let entries: [&[Entry]; 4] = [&[start], &[write("a")], &[write("b")], &[write("c")]];
+        let (bytes, ends) = log(&entries);
+        for len in 1..bytes.len() {
+            let test = TestLog::new(&bytes[..len]);
+            let opened = Wal::open(&test.path, false);
+            assert_eq!(opened.is_ok(), len >= ends[2], "cut at {}", len);
+        }
+        let test = TestLog::new(&bytes[..ends[1]]);
+        let (_, found) = Wal::open(&test.path, true).unwrap();
+        assert!(found.damaged && found.must_replace);
+        assert_eq!(found.entries.len(), 2);
     }
 
     #[test]
@@ -895,7 +970,7 @@ mod tests {
         wal.append(&lines(&[write("b")])).unwrap();
         let mut rewrite = wal.start_rewrite().unwrap();
         wal.append(&lines(&[write("c")])).unwrap();
-        rewrite.run(&lines(&[START, write("a and b")])).unwrap();
+        rewrite.run(&[lines(&[START, write("a and b")])]).unwrap();
         wal.append(&lines(&[write("d")])).unwrap();
         // Until the end, the old log is the one that counts.
         let old = [START, write("a"), write("b"), write("c"), write("d")];

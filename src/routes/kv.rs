@@ -158,13 +158,6 @@ pub async fn scan_keys(
         (Some(end), Some(prefix_end)) => Some(end.min(prefix_end)),
         (end, prefix_end) => end.or(prefix_end),
     };
-    if matches!(&end, Some(end) if *end <= start) {
-        return Ok(HttpResponse::Ok().json(ScanResponse {
-            items: Vec::new(),
-            next: None,
-        }));
-    }
-
     let end = end.map_or(Bound::Unbounded, Bound::Excluded);
     Ok(
         match branch.scan_page(Bound::Included(start), end, limit).await {

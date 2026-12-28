@@ -87,7 +87,7 @@ fn fill(state: &Branches, to: &Path, cancelled: &AtomicBool) -> Result<()> {
     go_on(cancelled)?;
     write_guard(&sst)?;
     sync_dir(&sst)?;
-    Wal::create(&to.join("wal.log"), &state.save()?)?;
+    Wal::create(&to.join("wal.log"), &state.save(u64::MAX)?)?;
     sync_dir(to)
 }
 

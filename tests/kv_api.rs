@@ -136,6 +136,8 @@ async fn scans_by_range_prefix_and_page() {
 
     let (keys, _) = scan!(app, "/kv?start=z&end=a");
     assert!(keys.is_empty());
+    let response = send!(app, get, "/branches/none/kv?start=z&end=a");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     for limit in ["0", "1001", "x"] {
         let response = send!(app, get, &format!("/kv?limit={}", limit));
