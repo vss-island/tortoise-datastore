@@ -465,6 +465,18 @@ impl Table {
         Ok(records)
     }
 
+    /// Reads the whole file, to find any damage.
+    pub fn check(&self) -> Result<()> {
+        let mut count = 0;
+        for index in 0..self.blocks.len() {
+            count += self.read_block(index)?.len() as u64;
+        }
+        if count != self.count {
+            return Err(corrupt(&self.path, "records are missing"));
+        }
+        Ok(())
+    }
+
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
         if key > self.last_key.as_str() || !self.bloom.may_contain(key) {
             return Ok(None);

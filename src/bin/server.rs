@@ -10,8 +10,8 @@ use actix_web::{get, web::Data, App, HttpResponse, HttpServer, Responder};
 use anyhow::{bail, Context, Result};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod};
 use tortoise_datastore::{
-    configure, limit_requests, record_requests, require_token, AccessControl, HttpMetrics, Limits,
-    LsmEngine, Options,
+    check_store, configure, limit_requests, record_requests, require_token, AccessControl,
+    BackupFolder, HttpMetrics, Limits, LsmEngine, Options,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -36,6 +36,7 @@ struct TlsConfig {
 struct Config {
     addr: String,
     data_dir: PathBuf,
+    backup_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
     admin_token: Option<String>,
     allow_no_auth: bool,
@@ -72,6 +73,7 @@ impl Config {
             data_dir: var("TORTOISE_DATA_DIR")
                 .unwrap_or_else(|| DEFAULT_DATA_DIR.to_string())
                 .into(),
+            backup_dir: var("TORTOISE_BACKUP_DIR").map(PathBuf::from),
             tls,
             admin_token: var("TORTOISE_ADMIN_TOKEN"),
             allow_no_auth,
@@ -126,6 +128,19 @@ fn prepare_data_dir(dir: &Path) -> Result<()> {
         .append(true)
         .open(&wal)
         .with_context(|| format!("could not open {}", wal.display()))?;
+    Ok(())
+}
+
+/// `server check FOLDER` reads everything in a backup, or in a store that isn't running.
+fn check(folder: &Path) -> Result<()> {
+    let checked = check_store(folder).with_context(|| format!("{} failed", folder.display()))?;
+    println!(
+        "{} is undamaged: {} branches, {} data files, {} bytes",
+        folder.display(),
+        checked.branches,
+        checked.data_files,
+        checked.bytes
+    );
     Ok(())
 }
 
@@ -186,6 +201,12 @@ async fn main() -> Result<()> {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    let arguments: Vec<_> = env::args_os().skip(1).collect();
+    match &arguments[..] {
+        [] => {}
+        [command, folder] if command == "check" => return check(Path::new(folder)),
+        _ => bail!("start the server without arguments, or use \"check FOLDER\""),
+    }
     let config = Config::load(|name| env::var(name).ok())?;
 
     // TLS paths are relative to where the server was started, so load them
@@ -200,6 +221,15 @@ async fn main() -> Result<()> {
     }
     prepare_data_dir(&config.data_dir)?;
     let data_dir = config.data_dir.canonicalize()?;
+    let backups = match &config.backup_dir {
+        None => None,
+        Some(dir) => {
+            let path = fs::create_dir_all(dir).and_then(|_| dir.canonicalize());
+            let path =
+                path.with_context(|| format!("could not create backup folder {}", dir.display()))?;
+            Some(Data::new(BackupFolder::new(path)))
+        }
+    };
     // The storage engine opens some of its files relative to the current directory.
     env::set_current_dir(&data_dir)?;
     // First, because it also raises the limit on open files that the storage engine goes by.
@@ -222,8 +252,11 @@ async fn main() -> Result<()> {
     let limits = Data::new(Limits::new(config.max_requests));
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let server = HttpServer::new(move || {
-        App::new()
-            .app_data(Data::new(engine.clone()))
+        let mut app = App::new();
+        if let Some(backups) = &backups {
+            app = app.app_data(backups.clone());
+        }
+        app.app_data(Data::new(engine.clone()))
             .app_data(access_data.clone())
             .app_data(metrics.clone())
             .app_data(limits.clone())
@@ -275,6 +308,7 @@ mod tests {
         let expected = Config {
             addr: "127.0.0.1:8088".to_string(),
             data_dir: "data".into(),
+            backup_dir: None,
             tls: None,
             admin_token: None,
             allow_no_auth: false,
@@ -290,6 +324,7 @@ mod tests {
         let config = load(&[
             ("TORTOISE_ADDR", "0.0.0.0:9000"),
             ("TORTOISE_DATA_DIR", "/var/lib/tortoise"),
+            ("TORTOISE_BACKUP_DIR", "/backups"),
             ("TORTOISE_TLS_CERT", "cert.pem"),
             ("TORTOISE_TLS_KEY", "key.pem"),
             ("TORTOISE_ADMIN_TOKEN", "secret"),
@@ -303,6 +338,7 @@ mod tests {
             Config {
                 addr: "0.0.0.0:9000".to_string(),
                 data_dir: "/var/lib/tortoise".into(),
+                backup_dir: Some("/backups".into()),
                 tls: Some(TlsConfig {
                     cert: "cert.pem".into(),
                     key: "key.pem".into(),
