@@ -1,12 +1,16 @@
+use std::collections::HashMap;
 use std::fs;
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{error, info};
 
 use super::memtable::MemTable;
+use super::scan::merge;
 use super::wal::{sync_parent_dir, to_lines, Wal};
 use crate::datastore::{Record, TableSet};
 use crate::error::DatastoreError;
@@ -44,8 +48,16 @@ impl Drop for WriterHandle {
 }
 
 struct PendingWrite {
-    record: Record,
-    done: oneshot::Sender<Result<()>>,
+    operation: Operation,
+    /// Receives whether anything was written.
+    done: oneshot::Sender<Result<bool>>,
+}
+
+enum Operation {
+    /// Replaces whatever the key holds.
+    Put { key: String, value: String },
+    /// Deletes the key, or does nothing if it holds no live value.
+    Delete { key: String },
 }
 
 impl LsmEngine {
@@ -91,38 +103,55 @@ impl LsmEngine {
         })
     }
 
-    /// The latest record for `key`, whether it is still in memory or on disk.
+    /// The live record for `key`, or `None` if it was never written or has been deleted.
     pub async fn get(&self, key: String) -> Result<Option<Record>> {
         // Memory first: a flush makes records visible on disk before it clears them
         // from memory, so this order can't miss one that is moving.
         let recent = self.memtable.lock().await.get(key.clone());
         let tables = self.tables.clone();
         let older = tokio::task::spawn_blocking(move || tables.get(&key)).await??;
-        Ok(match (recent, older) {
-            (Some(recent), Some(older)) if older.timestamp > recent.timestamp => Some(older),
-            (recent, older) => recent.or(older),
-        })
+        Ok(newest(recent, older).filter(|record| !record.is_deleted()))
     }
 
-    /// Returns `Ok` once the record is synced to disk. After an error the record
-    /// may or may not be there following a restart.
-    pub async fn set(&self, key: String, value: String, timestamp: u128) -> Result<()> {
-        self.write(Record {
-            key,
-            value,
-            timestamp,
+    /// Up to `limit` live records between the bounds, in key order.
+    pub async fn scan(
+        &self,
+        start: Bound<String>,
+        end: Bound<String>,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
+        // Memory first, for the same reason as in `get`.
+        let recent = self.memtable.lock().await.range(&start, &end);
+        let tables = self.tables.clone();
+        tokio::task::spawn_blocking(move || {
+            merge(recent.into_iter().map(Ok), tables.scan(start, end))
+                .filter(|record| !matches!(record, Ok(record) if record.is_deleted()))
+                .take(limit)
+                .collect()
         })
-        .await
+        .await?
     }
 
-    async fn write(&self, record: Record) -> Result<()> {
+    /// Stores `value`, replacing whatever `key` holds. Returns `Ok` once it is synced to
+    /// disk. After an error the write may or may not be there following a restart.
+    pub async fn put(&self, key: String, value: String) -> Result<()> {
+        self.write(Operation::Put { key, value }).await.map(|_| ())
+    }
+
+    /// Deletes `key`, and returns once that is synced to disk. Returns false, and writes
+    /// nothing, if there was no live record. Errors are the same as for `put`.
+    pub async fn delete(&self, key: String) -> Result<bool> {
+        self.write(Operation::Delete { key }).await
+    }
+
+    async fn write(&self, operation: Operation) -> Result<bool> {
         let stopped = || DatastoreError::WriteFailed("the log writer has stopped".to_string());
         let (done, result) = oneshot::channel();
         self.writer
             .writes
             .as_ref()
             .ok_or_else(stopped)?
-            .send(PendingWrite { record, done })
+            .send(PendingWrite { operation, done })
             .map_err(|_| stopped())?;
         result.await.map_err(|_| stopped())?
     }
@@ -164,30 +193,76 @@ impl Writer {
     }
 
     fn write_batch(&mut self, batch: Vec<PendingWrite>) {
-        let logged =
-            to_lines(batch.iter().map(|w| &w.record)).and_then(|lines| self.wal.append(&lines));
-        if let Err(e) = logged {
-            error!("Could not log {} writes: {}", batch.len(), e);
-            let reason = e.to_string();
-            for write in batch {
-                let _ = write
-                    .done
-                    .send(Err(DatastoreError::WriteFailed(reason.clone())));
+        // Later operations in the batch must see the earlier ones, which are not in the
+        // memtable yet.
+        let mut in_batch: HashMap<String, Record> = HashMap::new();
+        let mut records = Vec::with_capacity(batch.len());
+        let mut confirmations = Vec::with_capacity(batch.len());
+        for write in batch {
+            match self.resolve(write.operation, &in_batch) {
+                Ok(record) => {
+                    confirmations.push((write.done, record.is_some()));
+                    if let Some(record) = record {
+                        in_batch.insert(record.key.clone(), record.clone());
+                        records.push(record);
+                    }
+                }
+                Err(e) => {
+                    let _ = write.done.send(Err(e));
+                }
             }
-            return;
         }
 
-        let mut confirmations = Vec::with_capacity(batch.len());
-        let mut memtable = self.memtable.blocking_lock();
-        for write in batch {
-            memtable.set(write.record);
-            confirmations.push(write.done);
+        if !records.is_empty() {
+            let logged = to_lines(&records).and_then(|lines| self.wal.append(&lines));
+            if let Err(e) = logged {
+                error!("Could not log {} writes: {}", records.len(), e);
+                let reason = e.to_string();
+                for (done, _) in confirmations {
+                    let _ = done.send(Err(DatastoreError::WriteFailed(reason.clone())));
+                }
+                return;
+            }
+            let mut memtable = self.memtable.blocking_lock();
+            for record in records {
+                memtable.set(record);
+            }
         }
-        drop(memtable);
-        for done in confirmations {
+        for (done, written) in confirmations {
             // The caller may have gone away, which is fine: the write is saved.
-            let _ = done.send(Ok(()));
+            let _ = done.send(Ok(written));
         }
+    }
+
+    /// Turns an operation into the record to write, or `None` if there is nothing to do. This
+    /// runs on the writer thread, so nothing can change the key before the record is written.
+    fn resolve(
+        &self,
+        operation: Operation,
+        in_batch: &HashMap<String, Record>,
+    ) -> Result<Option<Record>> {
+        let (key, value) = match operation {
+            Operation::Put { key, value } => (key, Some(value)),
+            Operation::Delete { key } => (key, None),
+        };
+        // Includes delete markers, because a new record must be newer than those too.
+        let current = match in_batch.get(&key) {
+            Some(record) => Some(record.clone()),
+            None => {
+                let recent = self.memtable.blocking_lock().get(key.clone());
+                newest(recent, self.tables.get(&key)?)
+            }
+        };
+        let is_live = current.as_ref().is_some_and(|record| !record.is_deleted());
+        if value.is_none() && !is_live {
+            return Ok(None);
+        }
+        let timestamp = next_timestamp(current.as_ref());
+        Ok(Some(Record {
+            key,
+            value,
+            timestamp,
+        }))
     }
 
     fn flush_if_full(&mut self) {
@@ -220,21 +295,44 @@ impl Writer {
     }
 }
 
+/// The record with the higher timestamp. `recent` was written later, so it wins a tie.
+fn newest(recent: Option<Record>, older: Option<Record>) -> Option<Record> {
+    match (recent, older) {
+        (Some(recent), Some(older)) if older.timestamp > recent.timestamp => Some(older),
+        (recent, older) => recent.or(older),
+    }
+}
+
+fn next_timestamp(current: Option<&Record>) -> u128 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("Time went backwards")
+        .as_millis();
+    match current {
+        // The current one can be ahead of our clock if the clock was set back, or if an
+        // older version stored it with a timestamp from the client.
+        Some(record) => now.max(record.timestamp.saturating_add(1)),
+        None => now,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     async fn read(engine: &LsmEngine, key: &str) -> Option<String> {
-        let record = engine.get(key.to_string()).await.unwrap();
-        record.map(|record| record.value)
+        engine.get(key.to_string()).await.unwrap()?.value
+    }
+
+    /// Adds a record as an earlier version could have left it, with any timestamp.
+    fn append_to_log(dir: &std::path::Path, record: &Record) {
+        let (mut wal, _) = Wal::open(&dir.join("wal.log")).unwrap();
+        wal.append(&to_lines([record]).unwrap()).unwrap();
     }
 
     async fn write_keys(engine: &LsmEngine, count: usize) {
         for i in 0..count {
-            engine
-                .set(format!("k{}", i), i.to_string(), 1)
-                .await
-                .unwrap();
+            engine.put(format!("k{}", i), i.to_string()).await.unwrap();
         }
     }
 
@@ -263,7 +361,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         for (key, value) in [("c", "1"), ("a", "1"), ("b", "1"), ("c", "2"), ("a", "2")] {
-            engine.set(key.into(), value.into(), 1).await.unwrap();
+            engine.put(key.into(), value.into()).await.unwrap();
         }
         drop(engine);
 
@@ -278,8 +376,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         write_keys(&engine, BLOCK_SIZE + 1).await;
-        engine.set("k1".into(), "newer".into(), 1).await.unwrap();
+        let stored = engine.get("k1".into()).await.unwrap().unwrap();
         drop(engine);
+        append_to_log(
+            dir.path(),
+            &Record {
+                value: Some("newer".into()),
+                ..stored
+            },
+        );
 
         assert!(dir.path().join("sst/1.sst").exists());
         let engine = LsmEngine::open(dir.path()).unwrap();
@@ -316,7 +421,7 @@ mod tests {
         let engine = LsmEngine::open(dir.path()).unwrap();
         assert_keys(&engine, 2500).await;
         // Flushing works again once the folder is back.
-        engine.set("one more".into(), "v".into(), 1).await.unwrap();
+        engine.put("one more".into(), "v".into()).await.unwrap();
         assert_keys(&engine, 2500).await;
         drop(engine);
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 2500).await;
@@ -337,7 +442,7 @@ mod tests {
         assert!(LsmEngine::open(dir.path()).is_err());
 
         fs::write(&wal_path, &complete).unwrap();
-        engine.set("k10".into(), "10".into(), 1).await.unwrap();
+        engine.put("k10".into(), "10".into()).await.unwrap();
         drop(engine);
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 11).await;
     }
@@ -346,7 +451,72 @@ mod tests {
     async fn reports_writes_that_could_not_be_logged() {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::with_unwritable_log(dir.path());
-        assert!(engine.set("k".into(), "v".into(), 1).await.is_err());
+        assert!(engine.put("k".into(), "v".into()).await.is_err());
         assert_eq!(read(&engine, "k").await, None);
+    }
+
+    #[tokio::test]
+    async fn writes_and_deletes_win_over_a_timestamp_ahead_of_the_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("wal.log"), "").unwrap();
+        for key in ["deleted", "replaced"] {
+            append_to_log(
+                dir.path(),
+                &Record {
+                    key: key.into(),
+                    value: Some("old".into()),
+                    timestamp: 99_999_999_999_999,
+                },
+            );
+        }
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        assert!(engine.delete("deleted".into()).await.unwrap());
+        engine.put("replaced".into(), "new".into()).await.unwrap();
+        // Move the old records and what replaced them to disk, and read them from there.
+        write_keys(&engine, BLOCK_SIZE + 1).await;
+        drop(engine);
+
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        assert_eq!(read(&engine, "deleted").await, None);
+        assert!(!engine.delete("deleted".into()).await.unwrap());
+        assert_eq!(read(&engine, "replaced").await.as_deref(), Some("new"));
+        // A new write must also land after a delete marker that is only on disk.
+        engine.put("deleted".into(), "back".into()).await.unwrap();
+        assert_eq!(read(&engine, "deleted").await.as_deref(), Some("back"));
+    }
+
+    /// Hands over operations directly, so that they are sure to share one batch.
+    #[test]
+    fn operations_in_one_batch_see_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = Wal::open(&dir.path().join("wal.log")).unwrap();
+        let mut writer = Writer {
+            wal,
+            memtable: Arc::new(Mutex::new(MemTable::new(Vec::new(), 0))),
+            tables: Arc::new(TableSet::open(dir.path().join("sst")).unwrap()),
+            flush_above: BLOCK_SIZE,
+            flush_above_bytes: MAX_WAL_BYTES,
+        };
+        let put = |value: &str| Operation::Put {
+            key: "k".into(),
+            value: value.into(),
+        };
+        let delete = || Operation::Delete { key: "k".into() };
+        let (batch, results): (Vec<_>, Vec<_>) = [delete(), put("a"), delete(), delete(), put("b")]
+            .into_iter()
+            .map(|operation| {
+                let (done, result) = oneshot::channel();
+                (PendingWrite { operation, done }, result)
+            })
+            .unzip();
+        writer.write_batch(batch);
+
+        let written: Vec<bool> = results
+            .into_iter()
+            .map(|result| result.blocking_recv().unwrap().unwrap())
+            .collect();
+        assert_eq!(written, [false, true, true, false, true]);
+        let record = writer.memtable.blocking_lock().get("k".into()).unwrap();
+        assert_eq!(record.value.as_deref(), Some("b"));
     }
 }

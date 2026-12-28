@@ -1,7 +1,6 @@
-use std::future::Future;
+use std::ops::Bound;
 
 use crate::datastore::Record;
-use tokio::task::JoinHandle;
 
 #[derive(Clone)]
 pub struct MemTable {
@@ -57,6 +56,24 @@ impl MemTable {
             return Some(self.entries[idx].clone());
         }
         None
+    }
+
+    /// Records between the bounds in key order, including delete markers.
+    pub fn range(&self, start: &Bound<String>, end: &Bound<String>) -> Vec<Record> {
+        let from = match start {
+            Bound::Included(key) => self.entries.partition_point(|e| e.key < *key),
+            Bound::Excluded(key) => self.entries.partition_point(|e| e.key <= *key),
+            Bound::Unbounded => 0,
+        };
+        self.entries[from..]
+            .iter()
+            .take_while(|e| match end {
+                Bound::Included(key) => e.key <= *key,
+                Bound::Excluded(key) => e.key < *key,
+                Bound::Unbounded => true,
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn clear(&mut self) {

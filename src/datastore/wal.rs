@@ -199,7 +199,7 @@ mod tests {
     fn record(key: &str) -> Record {
         Record {
             key: key.to_string(),
-            value: "v".to_string(),
+            value: Some("v".to_string()),
             timestamp: 1,
         }
     }

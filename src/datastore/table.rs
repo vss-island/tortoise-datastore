@@ -31,6 +31,8 @@ const FOOTER_SIZE: usize = 24;
 const CRC_SIZE: usize = 4;
 
 const KIND_VALUE: u8 = 0;
+/// A delete marker. Its value is empty.
+const KIND_DELETE: u8 = 1;
 
 const BLOOM_BITS_PER_KEY: u64 = 10;
 const BLOOM_HASHES: u32 = 7;
@@ -181,9 +183,11 @@ impl<'a> Cursor<'a> {
         let [kind] = self.array()?;
         let key = self.string(key_len)?;
         let value = self.string(value_len)?;
-        if kind != KIND_VALUE {
-            return None;
-        }
+        let value = match kind {
+            KIND_VALUE => Some(value),
+            KIND_DELETE if value.is_empty() => None,
+            _ => return None,
+        };
         Some(Record {
             key,
             value,
@@ -244,7 +248,10 @@ impl TableBuilder {
             .into());
         }
         let key = record.key.as_bytes();
-        let value = record.value.as_bytes();
+        let (kind, value) = match &record.value {
+            Some(value) => (KIND_VALUE, value.as_bytes()),
+            None => (KIND_DELETE, &[][..]),
+        };
         let (key_len, value_len) = (length(key)?, length(value)?);
 
         if self.block.is_empty() {
@@ -254,7 +261,7 @@ impl TableBuilder {
         self.block.extend_from_slice(&value_len.to_le_bytes());
         self.block
             .extend_from_slice(&record.timestamp.to_le_bytes());
-        self.block.push(KIND_VALUE);
+        self.block.push(kind);
         self.block.extend_from_slice(key);
         self.block.extend_from_slice(value);
 

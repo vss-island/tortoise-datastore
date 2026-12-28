@@ -539,7 +539,7 @@ mod tests {
     fn record(key: &str, value: &str, timestamp: u128) -> Record {
         Record {
             key: key.to_string(),
-            value: value.to_string(),
+            value: Some(value.to_string()),
             timestamp,
         }
     }
@@ -572,7 +572,11 @@ mod tests {
             for _ in 0..rng.gen_range(1..300) {
                 let key = format!("k{:05}", rng.gen_range(0..keys));
                 let value = format!("{}-{}", flush, "x".repeat(rng.gen_range(0..200)));
-                apply(&mut batch, record(&key, &value, rng.gen_range(0..50)));
+                let mut record = record(&key, &value, rng.gen_range(0..50));
+                if rng.gen_bool(0.2) {
+                    record.value = None;
+                }
+                apply(&mut batch, record);
             }
             set.flush(batch.values().cloned().collect()).unwrap();
             for record in batch.into_values() {
@@ -693,10 +697,42 @@ mod tests {
         set.flush(vec![record("late", "wrong", 3), record("tie", "right", 5)])
             .unwrap();
         for _ in 0..2 {
-            assert_eq!(set.get("late").unwrap().unwrap().value, "right");
-            assert_eq!(set.get("tie").unwrap().unwrap().value, "right");
+            assert_eq!(
+                set.get("late").unwrap().unwrap().value.as_deref(),
+                Some("right")
+            );
+            assert_eq!(
+                set.get("tie").unwrap().unwrap().value.as_deref(),
+                Some("right")
+            );
             let tables = set.inner.snapshot();
             set.inner.merge(&tables).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_delete_marker_survives_a_merge_and_hides_older_values_that_arrive_later() {
+        let dir = tempdir().unwrap();
+        let set = TableSet::open(dir.path()).unwrap();
+        let deleted = Record {
+            key: "k".to_string(),
+            value: None,
+            timestamp: 2,
+        };
+        set.flush(vec![record("k", "old", 1)]).unwrap();
+        set.flush(vec![deleted.clone()]).unwrap();
+        set.inner.merge(&set.inner.snapshot()).unwrap();
+        assert_eq!(set.get("k").unwrap(), Some(deleted.clone()));
+        drop(set);
+
+        let set = TableSet::open(dir.path()).unwrap();
+        set.flush(vec![record("k", "late", 1)]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(set.get("k").unwrap(), Some(deleted.clone()));
+            let scanned: Result<Vec<Record>> =
+                set.scan(Bound::Unbounded, Bound::Unbounded).collect();
+            assert_eq!(scanned.unwrap(), [deleted.clone()]);
+            set.inner.merge(&set.inner.snapshot()).unwrap();
         }
     }
 
@@ -794,7 +830,10 @@ mod tests {
         for _ in 0..2 {
             let set = TableSet::open(dir.path()).unwrap();
             check(&set, &model, 200);
-            assert_eq!(set.get("shared").unwrap().unwrap().value, "150");
+            assert_eq!(
+                set.get("shared").unwrap().unwrap().value.as_deref(),
+                Some("150")
+            );
             assert_eq!(
                 file_names(&dir),
                 ["128.sst", "152.log.damaged", "152.sst", "64.sst"]
@@ -817,7 +856,10 @@ mod tests {
         write_legacy(&dir, 1, &[record("k", "second", 2)], "");
         let set = TableSet::open(dir.path()).unwrap();
         assert_eq!(file_names(&dir), ["1.sst", "2.sst"]);
-        assert_eq!(set.get("k").unwrap().unwrap().value, "second");
+        assert_eq!(
+            set.get("k").unwrap().unwrap().value.as_deref(),
+            Some("second")
+        );
     }
 
     #[test]

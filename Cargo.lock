@@ -1411,6 +1411,7 @@ dependencies = [
  "crc32fast",
  "crossbeam",
  "openssl",
+ "percent-encoding",
  "rand",
  "serde",
  "serde_json",

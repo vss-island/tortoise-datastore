@@ -1,5 +1,5 @@
 use crate::Result;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub trait Operations {
     fn get(key: String) -> Result<Option<String>>;
@@ -9,16 +9,63 @@ pub trait Operations {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub key: String,
-    pub value: String,
+    /// `None` marks the key as deleted. It is stored as `"value":null`.
+    #[serde(deserialize_with = "required_value")]
+    pub value: Option<String>,
     pub timestamp: u128,
+}
+
+impl Record {
+    pub fn is_deleted(&self) -> bool {
+        self.value.is_none()
+    }
+}
+
+/// Serde treats a missing `Option` field as `None`. Going through `deserialize_with` makes the
+/// field required, so a damaged line is an error and is never read as a delete.
+fn required_value<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::deserialize(deserializer)
 }
 
 mod lsm;
 mod memtable;
+mod scan;
 mod table;
 mod tables;
 mod wal;
 
 pub use self::lsm::LsmEngine;
-pub use self::memtable::MemTable;
 pub use self::tables::TableSet;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_log_lines_still_parse_and_serialize_unchanged() {
+        let line = r#"{"key":"k","value":"v","timestamp":5}"#;
+        let record: Record = serde_json::from_str(line).unwrap();
+        assert_eq!(record.value.as_deref(), Some("v"));
+        assert_eq!(serde_json::to_string(&record).unwrap(), line);
+    }
+
+    #[test]
+    fn delete_marker_is_a_null_value_and_not_an_empty_string() {
+        let line = r#"{"key":"k","value":null,"timestamp":5}"#;
+        let record: Record = serde_json::from_str(line).unwrap();
+        assert!(record.is_deleted());
+        assert_eq!(serde_json::to_string(&record).unwrap(), line);
+
+        let empty: Record =
+            serde_json::from_str(r#"{"key":"k","value":"","timestamp":5}"#).unwrap();
+        assert!(!empty.is_deleted());
+    }
+
+    #[test]
+    fn missing_value_is_an_error() {
+        assert!(serde_json::from_str::<Record>(r#"{"key":"k","timestamp":5}"#).is_err());
+    }
+}

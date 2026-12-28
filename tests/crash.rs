@@ -29,7 +29,7 @@ async fn crash_test_writer() {
             tokio::spawn(async move {
                 for i in 0.. {
                     let key = format!("{}-{}-{}", round, writer, i);
-                    engine.set(key.clone(), key.clone(), 1).await.unwrap();
+                    engine.put(key.clone(), key.clone()).await.unwrap();
                     // One write call, so a kill cannot leave a mangled line behind.
                     let line = format!("confirmed {}\n", key);
                     std::io::stderr().write_all(line.as_bytes()).unwrap();

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use actix_web::{get, web::Data, App, HttpResponse, HttpServer, Responder};
 use anyhow::{bail, Context, Result};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod};
-use tortoise_datastore::{get_probe, update_probe, LsmEngine};
+use tortoise_datastore::{delete_key, get_key, put_key, scan_keys, LsmEngine};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -113,8 +113,10 @@ async fn main() -> Result<()> {
         App::new()
             .app_data(Data::new(engine.clone()))
             .service(hello)
-            .service(update_probe)
-            .service(get_probe)
+            .service(scan_keys)
+            .service(get_key)
+            .service(put_key)
+            .service(delete_key)
     });
     let (server, scheme) = match tls {
         Some(builder) => (server.bind_openssl(&config.addr, builder), "https"),
