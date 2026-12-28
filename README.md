@@ -15,7 +15,7 @@ Then, from a clone of this repository:
 cargo run --bin server
 ```
 
-The server listens on `http://127.0.0.1:8088` and creates a `data` folder for its files. Stop it with Ctrl+C.
+The server listens on `http://127.0.0.1:8088` and creates a `data` folder for its files. Stop it with Ctrl+C. To run it as a service, see [Run it in production](#run-it-in-production).
 
 ## Try it
 
@@ -93,6 +93,7 @@ Settings are environment variables, and all of them are optional.
 | `TORTOISE_DATA_DIR` | `data` | Folder for the data files. Created if it is missing. |
 | `TORTOISE_TLS_CERT` | not set | Certificate chain file, in PEM format. Set it together with the key to serve HTTPS. |
 | `TORTOISE_TLS_KEY` | not set | Private key file, in PEM format. |
+| `TORTOISE_MAX_REQUESTS` | `1024` | Requests to work on at once. Any more get a 503. |
 | `RUST_LOG` | `warn,server=info` | Log filter. For example, `info` also logs how data files are merged. |
 
 For example:
@@ -116,6 +117,42 @@ curl --cacert cert.pem https://localhost:8088/
 
 Run the last command in a second terminal.
 
+## Run it in production
+
+### In a container
+
+```sh
+docker build -t tortoise .
+docker run -d --name tortoise --restart unless-stopped \
+  -p 127.0.0.1:8088:8088 -v tortoise-data:/data tortoise
+```
+
+The data is in the volume, and the server doesn't run as root. A folder of your own that you mount at `/data` must be writable for user 10001. The image has its own health check, but Docker only reports the result and doesn't restart an unhealthy container. Kubernetes does, with `/health` as the liveness probe.
+
+`-p 127.0.0.1:8088:8088` keeps the server reachable from your own machine only. Read the note on authentication above before you change that.
+
+### Health and metrics
+
+| Request | Result |
+| --- | --- |
+| `GET /health` | Returns 200, or 503 if changes can't be saved until the server is restarted. |
+| `GET /metrics` | Numbers for [Prometheus](https://prometheus.io), without any keys or branch names. |
+
+Worth an alert:
+
+- `tortoise_writable` is 0: the log failed, for example because of a broken disk. Restart the server.
+- `tortoise_log_write_failures_total` or `tortoise_data_file_failures_total` goes up: often a full disk.
+- `tortoise_http_requests_total` with status 503 goes up: more requests at once than `TORTOISE_MAX_REQUESTS`.
+- `tortoise_http_request_seconds`, `tortoise_log_write_seconds` and `tortoise_log_rewrite_seconds` show where time goes.
+
+### Overload
+
+Above `TORTOISE_MAX_REQUESTS`, a request gets a 503 with a `Retry-After` header right away and has no effect, so it is safe to send again. `/health` and `/metrics` are always answered. A client has 30 seconds to send the body of a request, or gets a 408. Up to 10,000 clients can be connected, or fewer if the system allows less than 20,000 open files.
+
+### Stopping
+
+On SIGTERM or Ctrl+C the server accepts no new connections, finishes the requests in progress within 8 seconds, and exits. A second signal stops it at once. Either way, and even if it is killed, every change it confirmed is saved.
+
 ## Upgrade from an earlier version
 
 Earlier versions always used HTTPS on `0.0.0.0:8088`, with `key.pem` and `cert.pem`, and stored data in the folder the server was started from. To keep that setup:
@@ -131,6 +168,15 @@ The first start converts existing data files to a new format and then removes th
 
 ```sh
 cargo test
+```
+
+Pull requests must also pass these checks:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo deny check advisories sources  # Known vulnerabilities. Needs `cargo install cargo-deny`.
+docker build -t tortoise . && scripts/test-container.sh tortoise
 ```
 
 To measure what branches cost, run `cargo bench --bench branches`.
