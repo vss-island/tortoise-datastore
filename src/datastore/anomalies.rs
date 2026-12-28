@@ -18,6 +18,7 @@ use tempfile::{tempdir, TempDir};
 
 use super::disk::{Disk, Failures};
 use super::table;
+use super::update::Edit;
 use super::{BranchName, Expected, LsmEngine, Merged, OnConflict, Options, Update, Updated, Value};
 use crate::error::DatastoreError;
 use crate::Result;
@@ -25,6 +26,7 @@ use crate::Result;
 const TINY: Options = Options {
     max_recent_records: 4,
     max_recent_bytes: 2_000,
+    max_recent_memory: 2_500,
     max_log_growth: 1_500,
     max_open_files: 2,
     max_quick_merge: 3,
@@ -73,6 +75,14 @@ fn combined(branch: &ModelBranch, onto: &Values) -> Values {
         }
     }
     result
+}
+
+fn edits(changes: &[(String, Option<Value>)]) -> Vec<Edit> {
+    let edit = |(key, value): &(String, Option<Value>)| match value {
+        Some(value) => Edit::Set(key.parse().unwrap(), value.clone()),
+        None => Edit::Delete(key.clone()),
+    };
+    changes.iter().map(edit).collect()
 }
 
 impl Step {
@@ -143,7 +153,7 @@ impl Step {
         let branch = |name: &str| engine.branch(name.parse().unwrap());
         match self {
             Step::Update(name, changes) => {
-                let update = Update::new(Vec::new(), changes.clone())?;
+                let update = Update::new(Vec::new(), edits(changes))?;
                 let updated = branch(name).update(update).await?;
                 assert!(matches!(updated, Updated::Done { .. }));
             }
@@ -239,7 +249,10 @@ async fn check_left(dir: &Path, allowed: &[&Model], context: &str) -> usize {
         );
     };
     // It has to be usable, too.
-    engine.put("new".into(), "v".into()).await.unwrap();
+    engine
+        .put("new".parse().unwrap(), "v".into())
+        .await
+        .unwrap();
     engine.delete("new".into()).await.unwrap();
     engine.settle().await;
     drop(engine);
@@ -642,7 +655,12 @@ async fn no_shortcut_changes_what_the_store_holds() {
     let nothing_moves = Options {
         max_recent_records: NEVER,
         max_recent_bytes: u64::MAX / 1024,
+        max_recent_memory: u64::MAX / 1024,
         max_log_growth: u64::MAX / 1024,
+        ..TINY
+    };
+    let enough_memory = Options {
+        max_recent_memory: u64::MAX / 1024,
         ..TINY
     };
     let all_at_once = Options {
@@ -659,13 +677,14 @@ async fn no_shortcut_changes_what_the_store_holds() {
         ("as usual", TINY, true),
         ("without shortcuts", TINY, false),
         ("without data files", nothing_moves, true),
+        ("with enough memory", enough_memory, true),
         ("merges at once", all_at_once, true),
         ("planned merges", all_planned, true),
     ] {
         table::NO_SHORTCUTS.store(!shortcuts, SeqCst);
         for seed in 0..6 {
             let dir = tempdir().unwrap();
-            let _disk = Disk::watch(dir.path());
+            let disk = Disk::watch(dir.path());
             let (steps, models) = script(seed, 250, first_model());
             let mut engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
             for (step, model) in steps.iter().zip(&models[1..]) {
@@ -683,6 +702,9 @@ async fn no_shortcut_changes_what_the_store_holds() {
             if read_all(&engine).await.unwrap() != models[steps.len()] {
                 wrong.push((name, seed));
             }
+            // So these tests also cover what happens when memory runs short.
+            let is_short = name != "without data files" && name != "with enough memory";
+            assert_eq!(disk.has_written(b"flush_base"), is_short, "{name} {seed}");
         }
     }
     table::NO_SHORTCUTS.store(false, SeqCst);
@@ -709,7 +731,7 @@ async fn survives_a_power_loss_under_concurrent_writes() {
                         let value = i.to_string().as_str().into();
                         (format!("{key}{writer}"), Some(value))
                     });
-                    let update = Update::new(Vec::new(), changes.to_vec()).unwrap();
+                    let update = Update::new(Vec::new(), edits(&changes)).unwrap();
                     main.update(update).await.unwrap();
                     times.lock().unwrap()[writer].push((started, disk.events()));
                 }
@@ -761,7 +783,7 @@ async fn confirms_nothing_once_the_log_has_failed() {
     engine.settle().await;
     // The write itself works.
     disk.fail_after(1, Failures::Once);
-    assert!(engine.put("k".into(), "v".into()).await.is_err());
+    assert!(engine.put("k".parse().unwrap(), "v".into()).await.is_err());
     assert_eq!(disk.repair(), 1);
 
     assert!(engine.delete("k".into()).await.is_err());
@@ -784,14 +806,14 @@ async fn saves_again_what_a_failed_sync_may_have_lost() {
         let disk = Disk::watch(dir.path());
         let engine = LsmEngine::open_with(dir.path(), Options::default()).unwrap();
         engine.settle().await;
-        engine.put("a".into(), "1".into()).await.unwrap();
+        engine.put("a".parse().unwrap(), "1".into()).await.unwrap();
         disk.fail_after(1, Failures::Once);
-        assert!(engine.put("b".into(), "2".into()).await.is_err());
+        assert!(engine.put("b".parse().unwrap(), "2".into()).await.is_err());
         drop(engine);
 
         let engine = LsmEngine::open_with(dir.path(), Options::default()).unwrap();
         assert!(engine.get("b".into()).await.unwrap().is_some());
-        engine.put("c".into(), "3".into()).await.unwrap();
+        engine.put("c".parse().unwrap(), "3".into()).await.unwrap();
         let left = tempdir().unwrap();
         let mut rng = StdRng::seed_from_u64(seed);
         disk.lose_power(disk.events(), Some(&mut rng), left.path());

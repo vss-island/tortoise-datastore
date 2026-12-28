@@ -149,6 +149,16 @@ pub enum Entry {
         file: FileId,
         newer: Vec<String>,
     },
+    /// The recent records that these branches started with are now in this data file. All of
+    /// them started with the same ones. The file follows those that the branch `after` started
+    /// with, or else those that each of them started with. Earlier versions refuse a log with
+    /// this entry.
+    FlushBase {
+        branches: Vec<BranchId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<BranchId>,
+        file: FileId,
+    },
     /// One data file now stands in for these neighbouring ones, in every branch.
     Replace {
         files: Vec<FileId>,
@@ -263,9 +273,12 @@ impl Wal {
     }
 
     /// Makes a log that holds only this state, for a store that isn't open yet.
-    pub fn create(path: &Path, state: &[Vec<u8>]) -> Result<()> {
+    pub fn create(
+        path: &Path,
+        state: impl ExactSizeIterator<Item = Result<Vec<u8>>>,
+    ) -> Result<()> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        file.write_all(&to_batches(FIRST_BATCH, state))?;
+        write_batches(&mut file, FIRST_BATCH, state)?;
         file.sync_all()?;
         sync_parent_dir(path)
     }
@@ -318,18 +331,18 @@ impl Wal {
 
     /// Replaces the whole log in one step. After a crash it holds either the old or the
     /// new lines.
-    pub fn replace(&mut self, state: &[Vec<u8>]) -> Result<()> {
+    pub fn replace(&mut self, state: impl ExactSizeIterator<Item = Result<Vec<u8>>>) -> Result<()> {
         self.check_usable()?;
         // Opens all it needs first. Failing to once the log has been replaced, because too many
         // files are open, would stop all writes.
         let folder = open_parent_dir(&self.path)?;
         let first = self.next_batch.max(FIRST_BATCH);
-        let batch = to_batches(first, state);
+        let next_batch = first + state.len() as u64;
         let (temporary, mut file) = create_temporary(&self.path)?;
-        file.write_all(&batch)?;
+        let len = write_batches(&mut file, first, state)?;
         file.sync_all()?;
-        self.swap(temporary, file, folder, batch.len() as u64)?;
-        self.next_batch = first + state.len() as u64;
+        self.swap(temporary, file, folder, len)?;
+        self.next_batch = next_batch;
         Ok(())
     }
 
@@ -346,6 +359,7 @@ impl Wal {
             next_batch: self.next_batch,
             copied: self.len(),
             appended: self.synced_len.clone(),
+            state_len: 0,
             len: 0,
         })
     }
@@ -403,11 +417,19 @@ pub struct Rewrite {
     copied: u64,
     /// How much of the old log is complete and synced.
     appended: Arc<AtomicU64>,
+    /// How much the state takes up.
+    state_len: u64,
     len: u64,
 }
 
 /// A new log that has the whole state and most of what was appended to the old one meanwhile.
 pub struct WrittenLog(Rewrite);
+
+impl WrittenLog {
+    pub fn state_len(&self) -> u64 {
+        self.0.state_len
+    }
+}
 
 impl Rewrite {
     /// How many batches the state can have. More would need numbers below 0.
@@ -417,14 +439,14 @@ impl Rewrite {
 
     /// Writes the state and what is appended to the old log meanwhile. Leaves
     /// little to do for `finish_rewrite`, unless the disk can't keep up.
-    pub fn run(mut self, state: &[Vec<u8>]) -> Result<WrittenLog> {
+    pub fn run(
+        mut self,
+        state: impl ExactSizeIterator<Item = Result<Vec<u8>>>,
+    ) -> Result<WrittenLog> {
         // So that the numbers go on without a gap.
         let first = self.next_batch.saturating_sub(state.len() as u64);
-        for part in to_batches(first, state).chunks(SYNC_EVERY) {
-            self.file.write_all(part)?;
-            self.file.sync_data()?;
-            self.len += part.len() as u64;
-        }
+        self.state_len = write_batches(&mut self.file, first, state)?;
+        self.len = self.state_len;
         for _ in 0..MAX_CATCH_UPS {
             if self.appended.load(SeqCst) - self.copied < FEW_BYTES {
                 break;
@@ -451,11 +473,27 @@ impl Rewrite {
     }
 }
 
-fn to_batches(first: u64, batches: &[Vec<u8>]) -> Vec<u8> {
-    let batches = (first..).zip(batches);
-    batches
-        .flat_map(|(number, lines)| to_batch(number, lines))
-        .collect()
+/// Numbers the batches from `first` and writes them. Syncs often, because one sync of much data
+/// would hold up those of the log in use. Returns how much it wrote.
+fn write_batches(
+    file: &mut File,
+    first: u64,
+    batches: impl Iterator<Item = Result<Vec<u8>>>,
+) -> Result<u64> {
+    let (mut len, mut unsynced) = (0, 0);
+    for (number, lines) in (first..).zip(batches) {
+        for part in to_batch(number, &lines?).chunks(SYNC_EVERY) {
+            file.write_all(part)?;
+            len += part.len() as u64;
+            unsynced += part.len();
+            if unsynced >= SYNC_EVERY {
+                file.sync_data()?;
+                unsynced = 0;
+            }
+        }
+    }
+    file.sync_data()?;
+    Ok(len)
 }
 
 fn to_batch(number: u64, lines: &[u8]) -> Vec<u8> {
@@ -1007,7 +1045,7 @@ mod tests {
         let test = TestLog::new(b"");
         let (mut wal, _) = Wal::open(&test.path, false).unwrap();
         wal.append(&lines(&[START, write("a")])).unwrap();
-        wal.replace(&[lines(&[START])]).unwrap();
+        wal.replace([Ok(lines(&[START]))].into_iter()).unwrap();
         wal.append(&lines(&[write("b")])).unwrap();
         assert_eq!(wal.len(), fs::metadata(&test.path).unwrap().len());
         assert_eq!(test.entries(), [START, write("b")]);
@@ -1044,7 +1082,9 @@ mod tests {
         wal.append(&lines(&[write("b")])).unwrap();
         let rewrite = wal.start_rewrite().unwrap();
         wal.append(&lines(&[write("c")])).unwrap();
-        let rewritten = rewrite.run(&[lines(&[START, write("a and b")])]).unwrap();
+        let rewritten = rewrite
+            .run([Ok(lines(&[START, write("a and b")]))].into_iter())
+            .unwrap();
         wal.append(&lines(&[write("d")])).unwrap();
         // Until the end, the old log is the one that counts.
         let old = [START, write("a"), write("b"), write("c"), write("d")];

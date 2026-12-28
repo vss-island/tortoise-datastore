@@ -4,8 +4,8 @@ use bytes::Bytes;
 
 use super::reply::Failure;
 use crate::error::DatastoreError;
-use crate::limits::{MAX_KEY_LEN, MAX_VALUE_LEN};
-use crate::{BranchName, Value};
+use crate::limits::MAX_VALUE_LEN;
+use crate::{BranchName, Key, Value};
 
 pub struct Arguments {
     command: &'static str,
@@ -72,14 +72,8 @@ impl Arguments {
         existing_branch(self.text()?)
     }
 
-    pub fn key(&mut self) -> Result<String, Failure> {
-        let key = self.text()?;
-        if key.is_empty() || key.len() > MAX_KEY_LEN {
-            return Err(Failure::new(format!(
-                "Keys must have 1 to {MAX_KEY_LEN} bytes"
-            )));
-        }
-        Ok(key)
+    pub fn key(&mut self) -> Result<Key, Failure> {
+        Ok(Key::try_from(self.text()?)?)
     }
 
     pub fn value(&mut self) -> Result<Value, Failure> {
@@ -94,7 +88,7 @@ impl Arguments {
     }
 
     /// All other arguments as keys, of which there must be at least one.
-    pub fn keys(&mut self) -> Result<Vec<String>, Failure> {
+    pub fn keys(&mut self) -> Result<Vec<Key>, Failure> {
         let mut keys = vec![self.key()?];
         while !self.is_empty() {
             keys.push(self.key()?);

@@ -78,6 +78,39 @@ async fn standard_commands_do_what_they_do_in_redis() {
 }
 
 #[tokio::test]
+async fn invalid_keys_are_refused_wherever_a_command_has_one() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    let longest = "k".repeat(16 * 1024);
+    let too_long = format!("{longest}k");
+    client.expect(&["SET", &longest, "1"], "OK").await;
+    client.expect(&["GET", &longest], "1").await;
+    for (key, reason) in [
+        ("", "Keys must have 1 to 16384 bytes"),
+        (&too_long, "Keys must have 1 to 16384 bytes"),
+        ("\0k", "Keys can't start with a NUL character"),
+    ] {
+        for refused in [
+            &["GET", key][..],
+            &["MGET", "a", key],
+            &["DEL", "a", key],
+            &["MSET", "a", "1", key, "1"],
+            &["WATCH", key],
+            &["KV.GET", key],
+            &["KV.SET", key, "1"],
+            &["KV.DEL", key],
+            &["KV.UPDATE", "IFMISSING", key, "SET", "a", "1"],
+            &["KV.UPDATE", "SET", "a", "1", "DEL", key],
+        ] {
+            let answer = client.call(refused).await;
+            assert!(answer.contains(reason), "{answer}");
+        }
+    }
+    // Nothing was changed by the commands that also had a valid key.
+    client.expect(&["GET", "a"], "nil").await;
+}
+
+#[tokio::test]
 async fn both_versions_of_the_protocol_work() {
     let server = Server::start(None).await;
     let mut client = server.connect().await;

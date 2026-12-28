@@ -40,6 +40,7 @@ mod folder;
 #[cfg(any(test, fuzzing))]
 pub mod fuzzing;
 mod ids;
+mod key;
 mod lsm;
 mod merge;
 mod metrics;
@@ -54,10 +55,12 @@ mod wal;
 
 pub use self::backup::{check_store, Checked};
 pub use self::branches::{BranchInfo, Change};
+pub use self::key::Key;
+pub(crate) use self::key::MAX_KEY_LEN;
 pub use self::lsm::{Branch, Conflict, LsmEngine, Merged, OnConflict, Options, Snapshot};
 pub use self::name::BranchName;
 pub use self::page::{first_page, key_range, Page, PageLimit};
-pub use self::update::{Expected, KeyVersion, Update, Updated, Version};
+pub use self::update::{Edit, Expected, KeyVersion, Update, Updated, Version};
 pub use self::value::Value;
 
 /// Puts a simulated disk in charge of the folder, which also doesn't wait for the real one.

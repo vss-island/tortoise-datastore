@@ -15,6 +15,7 @@ use crate::Result;
 const SMALL: Options = Options {
     max_recent_records: 5,
     max_recent_bytes: 2_000,
+    max_recent_memory: 3_000,
     max_log_growth: 3_000,
     max_open_files: 2,
     max_quick_merge: 10,
@@ -69,7 +70,7 @@ pub fn log(dir: &Path, input: &[u8]) {
         let found = read(&engine).await.unwrap();
         // The thread that writes must not have panicked either.
         let main = engine.main();
-        main.put("new".into(), "v".into()).await.unwrap();
+        main.put("new".parse().unwrap(), "v".into()).await.unwrap();
         main.delete("new".into()).await.unwrap();
         assert_eq!(read(&engine).await.unwrap(), found);
         found

@@ -57,7 +57,7 @@ A connection can send many commands without waiting for each answer, which is mu
 | `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` | Transactions, with the commands above, and with `KV.GET` and `KV.SCAN` if nothing is written. If any command in one is refused, none of them runs. A watched key that didn't exist, and was made and deleted again, counts as unchanged. |
 | `AUTH`, `HELLO`, `PING`, `ECHO`, `SELECT 0`, `RESET`, `QUIT`, `INFO`, `CLIENT`, `COMMAND` | As far as clients need them to connect. |
 
-Any other command or option is an error, never ignored. Keys must be UTF-8 text, and values can hold any bytes. A key can have up to 16 KiB, and a value up to 4 MiB. An update or a transaction can have up to 1,000 keys, and also 4 MiB in total.
+Any other command or option is an error, never ignored. Keys must be UTF-8 text that doesn't start with a NUL character, and values can hold any bytes. A key can have up to 16 KiB, and a value up to 4 MiB. An update or a transaction can have up to 1,000 keys, and also 4 MiB in total.
 
 ### Tortoise's own commands
 
@@ -206,6 +206,7 @@ Settings are environment variables, and all of them are optional.
 | `TORTOISE_ALLOW_NO_AUTH` | `0` | Set to `1` to let other machines reach a server without an admin token. |
 | `TORTOISE_RECOVER` | `0` | Set to `1` to open a store with a damaged log. See [Damaged files](#damaged-files). |
 | `TORTOISE_MAX_REQUESTS` | `1024` | Commands to work on at once. Any more get `BUSY`. |
+| `TORTOISE_RECENT_MEMORY_MB` | `256` | Memory for changes that are not in a data file yet, over all branches together. Above it, Tortoise moves some to data files early, so less memory means more and smaller files. Writes only wait at twice as much. The server needs more than this, and for a moment twice as much when it starts. |
 | `RUST_LOG` | `warn,server=info` | Log filter. For example, `info` also logs how data files are merged. |
 
 For example:

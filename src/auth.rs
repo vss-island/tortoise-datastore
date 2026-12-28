@@ -640,7 +640,10 @@ mod tests {
         let allowed = agent.branch(&try_name, Access::Write).unwrap();
         let mut delete = Box::pin(admin.delete_branch(&try_name));
         refuse_and_wait(delete.as_mut(), &agent).await;
-        allowed.put("a".into(), "old".into()).await.unwrap();
+        allowed
+            .put("a".parse().unwrap(), "old".into())
+            .await
+            .unwrap();
         drop(allowed);
         delete.await.unwrap().unwrap();
         assert!(engine

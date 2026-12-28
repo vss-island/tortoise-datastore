@@ -26,7 +26,7 @@ async fn works_with_more_branches_than_open_files() {
         let branch = engine.main().create_branch(name(b)).await.unwrap();
         for k in 0..12 {
             branch
-                .put(format!("k{k}"), format!("{b}").into())
+                .put(format!("k{k}").try_into().unwrap(), format!("{b}").into())
                 .await
                 .unwrap();
         }

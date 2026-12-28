@@ -194,6 +194,14 @@ impl Disk {
         self.state().events.len()
     }
 
+    /// Whether these bytes were in anything that was written.
+    pub fn has_written(&self, wanted: &[u8]) -> bool {
+        self.state().events.iter().any(|event| match event {
+            Event::Write { bytes, .. } => bytes.windows(wanted.len()).any(|part| part == wanted),
+            _ => false,
+        })
+    }
+
     /// Writes to `to` what could be left if the power had gone after the first `events`.
     /// Without `rng`, nothing is left that wasn't safe.
     pub fn lose_power(&self, events: usize, mut rng: Option<&mut StdRng>, to: &Path) {

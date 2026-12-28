@@ -8,7 +8,10 @@ async fn deletes_hold_across_flush_and_restart() {
     let key = |i: usize| format!("k{:04}", i);
     let engine = LsmEngine::open(dir.path()).unwrap();
     for i in 0..1500 {
-        engine.put(key(i), "v".into()).await.unwrap();
+        engine
+            .put(key(i).try_into().unwrap(), "v".into())
+            .await
+            .unwrap();
         // Holds for every write, including the one that triggers the flush.
         assert!(engine.get(key(i)).await.unwrap().is_some());
     }
@@ -25,7 +28,10 @@ async fn deletes_hold_across_flush_and_restart() {
 
     // Push the delete markers into a data file of their own.
     for i in 1500..3000 {
-        engine.put(key(i), "v".into()).await.unwrap();
+        engine
+            .put(key(i).try_into().unwrap(), "v".into())
+            .await
+            .unwrap();
     }
     assert!(dir.path().join("sst/2.sst").exists());
     drop(engine);
@@ -49,11 +55,14 @@ async fn an_unsorted_log_with_overwrites_and_deletes_is_restored() {
     let dir = tempfile::tempdir().unwrap();
     let engine = LsmEngine::open(dir.path()).unwrap();
     for (key, value) in [("c", "1"), ("a", "1"), ("b", "1"), ("c", "2")] {
-        engine.put(key.into(), value.into()).await.unwrap();
+        engine
+            .put(key.parse().unwrap(), value.into())
+            .await
+            .unwrap();
     }
     engine.delete("a".into()).await.unwrap();
     engine.delete("b".into()).await.unwrap();
-    engine.put("b".into(), "2".into()).await.unwrap();
+    engine.put("b".parse().unwrap(), "2".into()).await.unwrap();
     drop(engine);
 
     let engine = LsmEngine::open(dir.path()).unwrap();

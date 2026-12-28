@@ -83,6 +83,11 @@ impl EngineMetrics {
                 "Total size of the data files in use.",
                 bytes as i64,
             ),
+            current(
+                "tortoise_recent_bytes",
+                "Memory for changes that are not in a data file yet.",
+                branches.memory.used() as i64,
+            ),
             self.log_bytes.collect(),
             self.log_write_seconds.collect(),
             self.log_rewrite_seconds.collect(),
