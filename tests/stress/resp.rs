@@ -7,7 +7,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use crate::api::{short, Answer, Ask, Condition, Failure, Item};
-use crate::model::{Change, Conflict, OnConflict, Text, MAIN};
+use crate::model::{Bytes, Change, Conflict, OnConflict, Text, MAIN};
 
 /// Far longer than any request should take, so running into it is reported as a bug.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -25,7 +25,8 @@ struct Connection {
 
 #[derive(Debug, PartialEq)]
 enum Reply {
-    Text(String),
+    /// Either kind of text, which can hold any bytes.
+    Text(Bytes),
     Number(usize),
     Null,
     List(Vec<Reply>),
@@ -48,9 +49,9 @@ impl Client {
         let branch = branch_of(ask).unwrap_or(&connection.branch).to_string();
         if branch != connection.branch {
             // Changes nothing, so if it fails there was no effect.
-            let reply = connection.call(&["BRANCH.USE", &branch]);
+            let reply = connection.call(&[b"BRANCH.USE", branch.as_bytes()]);
             match reply.map_err(|_| Failure::NotSent)? {
-                Reply::Text(text) if text == "OK" => connection.branch = branch,
+                reply if reply.is("OK") => connection.branch = branch,
                 other => {
                     self.connection = Some(connection);
                     return Ok(to_answer(ask, other));
@@ -58,7 +59,7 @@ impl Client {
             }
         }
         let command = to_command(ask);
-        let command: Vec<&str> = command.iter().map(|part| &**part).collect();
+        let command: Vec<&[u8]> = command.iter().map(|part| &**part).collect();
         let reply = connection.call(&command).map_err(|_| Failure::Unknown)?;
         self.connection = Some(connection);
         Ok(to_answer(ask, reply))
@@ -77,12 +78,14 @@ impl Connection {
         })
     }
 
-    fn call(&mut self, command: &[&str]) -> io::Result<Reply> {
-        let mut text = format!("*{}\r\n", command.len());
+    fn call(&mut self, command: &[&[u8]]) -> io::Result<Reply> {
+        let mut bytes = format!("*{}\r\n", command.len()).into_bytes();
         for part in command {
-            text.push_str(&format!("${}\r\n{part}\r\n", part.len()));
+            bytes.extend(format!("${}\r\n", part.len()).as_bytes());
+            bytes.extend(*part);
+            bytes.extend(b"\r\n");
         }
-        self.stream.get_mut().write_all(text.as_bytes())?;
+        self.stream.get_mut().write_all(&bytes)?;
         self.read()
     }
 
@@ -96,15 +99,15 @@ impl Connection {
         let (kind, rest) = line.split_at_checked(1).ok_or_else(invalid)?;
         let number = || rest.parse::<usize>().map_err(|_| invalid());
         Ok(match kind {
-            "+" => Reply::Text(rest.to_string()),
+            "+" => Reply::Text(rest.into()),
             "-" => Reply::Error(rest.to_string()),
             ":" => Reply::Number(number()?),
             "$" | "*" if rest == "-1" => Reply::Null,
             "$" => {
-                let mut text = vec![0; number()? + 2];
-                self.stream.read_exact(&mut text)?;
-                text.truncate(text.len() - 2);
-                Reply::Text(String::from_utf8(text).map_err(|_| invalid())?)
+                let mut bytes = vec![0; number()? + 2];
+                self.stream.read_exact(&mut bytes)?;
+                bytes.truncate(bytes.len() - 2);
+                Reply::Text(bytes.into())
             }
             "*" => {
                 let items = (0..number()?).map(|_| self.read());
@@ -126,9 +129,9 @@ fn branch_of(ask: &Ask) -> Option<&str> {
     }
 }
 
-fn to_command(ask: &Ask) -> Vec<Text> {
-    let mut command: Vec<Text> = Vec::new();
-    let mut add = |parts: &[&str]| command.extend(parts.iter().map(|part| Text::from(*part)));
+fn to_command(ask: &Ask) -> Vec<Bytes> {
+    let mut command: Vec<Bytes> = Vec::new();
+    let mut add = |parts: &[&str]| command.extend(parts.iter().map(Bytes::from));
     match ask {
         Ask::Get { key, .. } => add(&["KV.GET", key]),
         Ask::Scan {
@@ -161,13 +164,16 @@ fn to_command(ask: &Ask) -> Vec<Text> {
             condition,
             ..
         } => {
-            add(&["KV.SET", key, value]);
+            let mut parts = vec![Bytes::from("KV.SET"), key.as_bytes().into(), value.clone()];
             match condition {
                 None => {}
-                Some(Condition::Missing) => add(&["NX"]),
-                Some(Condition::Exists) => add(&["XX"]),
-                Some(Condition::Version(version)) => add(&["IFVERSION", version]),
+                Some(Condition::Missing) => parts.push("NX".into()),
+                Some(Condition::Exists) => parts.push("XX".into()),
+                Some(Condition::Version(version)) => {
+                    parts.extend(["IFVERSION".into(), version.as_bytes().into()])
+                }
             }
+            return parts;
         }
         Ask::Set { key, condition, .. } => match condition {
             None => add(&["KV.DEL", key]),
@@ -188,10 +194,9 @@ fn to_command(ask: &Ask) -> Vec<Text> {
                 }
             }
             for (key, value) in changes {
-                match value {
-                    Some(value) => add(&["SET", key, value]),
-                    None => add(&["DEL", key]),
-                }
+                let verb = if value.is_some() { "SET" } else { "DEL" };
+                command.extend([verb.into(), key.as_bytes().into()]);
+                command.extend(value.clone());
             }
         }
         Ask::Create { name, from } => add(&["BRANCH.CREATE", name, "FROM", from]),
@@ -234,12 +239,12 @@ fn to_answer(ask: &Ask, reply: Reply) -> Answer {
 }
 
 fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
-    let is_ok = reply == Reply::Text("OK".to_string());
+    let is_ok = reply.is("OK");
     Some(match ask {
         Ask::Get { .. } if reply == Reply::Null => Answer::NoKey,
         Ask::Get { .. } => {
             let [value, version] = reply.items()?;
-            Answer::Value(value.text()?, Some(version.text()?))
+            Answer::Value(value.bytes()?, Some(version.text()?))
         }
         Ask::Scan { .. } => {
             let [next, items] = reply.items()?;
@@ -247,7 +252,7 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
                 let [key, value, version] = item.items()?;
                 Some(Item {
                     key: key.text()?,
-                    value: value.text()?,
+                    value: value.bytes()?,
                     version: version.text()?,
                 })
             });
@@ -259,8 +264,8 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
                 let [key, before, after] = item.items()?;
                 Some(Change {
                     key: key.text()?,
-                    before: before.optional()?,
-                    after: after.optional()?,
+                    before: before.optional_bytes()?,
+                    after: after.optional_bytes()?,
                 })
             });
             Answer::Changes(items?, next.optional()?)
@@ -329,9 +334,9 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
                         let [key, base, branch, parent] = conflict.items()?;
                         Some(Conflict {
                             key: key.text()?,
-                            base: base.optional()?,
-                            branch: branch.optional()?,
-                            parent: parent.optional()?,
+                            base: base.optional_bytes()?,
+                            branch: branch.optional_bytes()?,
+                            parent: parent.optional_bytes()?,
                         })
                     });
                     Answer::Conflicts(conflicts?, count)
@@ -352,7 +357,7 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
                 return None;
             };
             let mut entries = entries.into_iter();
-            entries.find(|entry| *entry == Reply::Text("name".to_string()))?;
+            entries.find(|entry| entry.is("name"))?;
             Answer::Backup(entries.next()?.text()?.to_string())
         }
     })
@@ -374,17 +379,32 @@ impl Reply {
         }
     }
 
-    fn text(self) -> Option<Text> {
+    fn is(&self, text: &str) -> bool {
+        matches!(self, Reply::Text(found) if **found == *text.as_bytes())
+    }
+
+    fn bytes(self) -> Option<Bytes> {
         match self {
-            Reply::Text(text) => Some(text.into()),
+            Reply::Text(bytes) => Some(bytes),
             _ => None,
         }
+    }
+
+    fn text(self) -> Option<Text> {
+        std::str::from_utf8(&self.bytes()?).ok().map(Into::into)
     }
 
     fn optional(self) -> Option<Option<Text>> {
         match self {
             Reply::Null => Some(None),
             text => text.text().map(Some),
+        }
+    }
+
+    fn optional_bytes(self) -> Option<Option<Bytes>> {
+        match self {
+            Reply::Null => Some(None),
+            bytes => bytes.bytes().map(Some),
         }
     }
 }

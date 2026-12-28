@@ -9,7 +9,7 @@ use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 
 use crate::api::{short, Answer, Ask, Condition, Failure};
 use crate::check::{branches_of, matching, prefix_of, transfer_branch, Accounts, Problem};
-use crate::model::{changes, first_page, Held, Merge, Model, OnConflict, Text, MAIN};
+use crate::model::{changes, first_page, Bytes, Held, Merge, Model, OnConflict, Text, MAIN};
 use crate::race;
 use crate::resp::Client;
 use crate::{Config, Shared};
@@ -206,9 +206,19 @@ impl Worker {
         self.keys[self.rng.gen_range(0..count)].clone()
     }
 
-    fn value(&mut self) -> Text {
+    fn value(&mut self) -> Bytes {
         self.written += 1;
         let written = self.written;
+        if self.rng.gen_bool(0.2) {
+            // Not text. Some of the bytes mean something in the protocol or in the log.
+            let mut bytes = written.to_string().into_bytes();
+            let len = self.rng.gen_range(0..200);
+            bytes.extend((0..len).map(|_| match self.rng.gen_bool(0.3) {
+                true => b"\r\n\t\0$*\"\\\xff\xc3"[self.rng.gen_range(0..10)],
+                false => self.rng.gen(),
+            }));
+            return bytes.into();
+        }
         let fill = |len: usize| format!("{written} {}", "v".repeat(len)).into();
         match self.rng.gen_range(0..1000) {
             // The same few values again, for merges of equal changes.
@@ -422,18 +432,18 @@ impl Worker {
         self.send_update(branch.to_string(), list)
     }
 
-    fn many(&mut self) -> Vec<(Text, Option<Text>)> {
+    fn many(&mut self) -> Vec<(Text, Option<Bytes>)> {
         let start = self.rng.gen_range(0..self.keys.len());
         let count = self.rng.gen_range(1..=MAX_CHANGES);
         let delete = self.rng.gen_bool(0.4);
         self.written += 1;
-        let value: Text = format!("many {}", self.written).into();
+        let value: Bytes = format!("many {}", self.written).into();
         let keys = self.keys[start..].iter().take(count);
         keys.map(|key| (key.clone(), (!delete).then(|| value.clone())))
             .collect()
     }
 
-    fn send_update(&mut self, branch: String, list: Vec<(Text, Option<Text>)>) -> Checked {
+    fn send_update(&mut self, branch: String, list: Vec<(Text, Option<Bytes>)>) -> Checked {
         let (mut conditions, mut refused) = (Vec::new(), Vec::new());
         if self.rng.gen_bool(0.4) {
             for _ in 0..self.rng.gen_range(1..5) {
@@ -610,7 +620,7 @@ impl Worker {
                 changes,
             };
             let most = self.keys.chunks(MAX_CHANGES).take(3).map(|keys| {
-                let value: Text = "all".into();
+                let value: Bytes = "all".into();
                 let changes = keys.iter().map(|key| (key.clone(), Some(value.clone())));
                 update(changes.collect())
             });
@@ -770,7 +780,7 @@ impl Worker {
     }
 
     /// The new values of two accounts and of this worker's count, with the versions they had.
-    fn plan_transfer(&mut self, accounts: &Accounts) -> Vec<(Text, Text, Text)> {
+    fn plan_transfer(&mut self, accounts: &Accounts) -> Vec<(Text, Bytes, Text)> {
         let amount = self.rng.gen_range(1..100);
         let mut pick = accounts.accounts.choose_multiple(&mut self.rng, 2);
         let mut planned = Vec::new();

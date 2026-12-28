@@ -5,7 +5,9 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use imbl::OrdMap;
@@ -14,9 +16,33 @@ pub const MAIN: &str = "main";
 
 pub type Text = Arc<str>;
 
+/// A value, which can hold any bytes.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Bytes(Arc<[u8]>);
+
+impl<T: AsRef<[u8]>> From<T> for Bytes {
+    fn from(bytes: T) -> Bytes {
+        Bytes(bytes.as_ref().into())
+    }
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{}\"", self.0.escape_ascii())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Held {
-    pub value: Text,
+    pub value: Bytes,
     /// `None` until the server has told it.
     pub version: Option<Text>,
 }
@@ -45,7 +71,7 @@ impl Values {
     }
 
     /// Returns whether that changed anything, which deleting a missing key doesn't.
-    pub fn set(&mut self, key: &Text, value: Option<Text>) -> bool {
+    pub fn set(&mut self, key: &Text, value: Option<Bytes>) -> bool {
         let old = match &value {
             Some(value) => {
                 self.hash = self.hash.wrapping_add(hash_of(key, value));
@@ -57,7 +83,7 @@ impl Values {
         if let Some(old) = &old {
             self.hash = self.hash.wrapping_sub(hash_of(key, &old.value));
             if let Some(version) = &old.version {
-                self.versions = self.versions.wrapping_sub(hash_of(key, version));
+                self.versions = self.versions.wrapping_sub(hash_of(key, version.as_bytes()));
             }
         }
         value.is_some() || old.is_some()
@@ -73,7 +99,7 @@ impl Values {
                 "{key} has version {version}, but nobody changed it since {known}"
             )),
             (None, Some(version)) => {
-                self.versions = self.versions.wrapping_add(hash_of(key, version));
+                self.versions = self.versions.wrapping_add(hash_of(key, version.as_bytes()));
                 let (value, version) = (held.value.clone(), Some(version.into()));
                 self.map.insert(key.into(), Held { value, version });
                 Ok(())
@@ -82,7 +108,7 @@ impl Values {
     }
 }
 
-pub fn hash_of(key: &str, value: &str) -> u64 {
+pub fn hash_of(key: &str, value: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     (key, value).hash(&mut hasher);
     hasher.finish()
@@ -104,8 +130,8 @@ pub struct Branch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub key: Text,
-    pub before: Option<Text>,
-    pub after: Option<Text>,
+    pub before: Option<Bytes>,
+    pub after: Option<Bytes>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,9 +144,9 @@ pub enum OnConflict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
     pub key: Text,
-    pub base: Option<Text>,
-    pub branch: Option<Text>,
-    pub parent: Option<Text>,
+    pub base: Option<Bytes>,
+    pub branch: Option<Bytes>,
+    pub parent: Option<Bytes>,
 }
 
 pub enum Merge {

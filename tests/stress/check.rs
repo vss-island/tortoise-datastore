@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::api::{short, Answer, Ask, Failure, Item};
-use crate::model::{changes, hash_of, Change, Model, Text, MAIN};
+use crate::model::{changes, hash_of, Bytes, Change, Model, Text, MAIN};
 use crate::resp::Client;
 
 /// Keys that all workers change, and their prefix.
@@ -101,11 +101,9 @@ impl Accounts {
         let mut text = String::new();
         let (mut accounts, mut transfers) = (Vec::new(), Vec::new());
         for item in items {
-            text.push_str(&format!("{}={}@{}\n", item.key, item.value, item.version));
-            let mut numbers = item
-                .value
-                .split(' ')
-                .map(|n| n.parse::<i64>().unwrap_or(-1));
+            text.push_str(&format!("{}={:?}@{}\n", item.key, item.value, item.version));
+            let value = String::from_utf8_lossy(&item.value).into_owned();
+            let mut numbers = value.split(' ').map(|n| n.parse::<i64>().unwrap_or(-1));
             let mut number = || numbers.next().unwrap_or(-1);
             if item.key.contains("/account-") {
                 let (balance, count) = (number(), number());
@@ -239,8 +237,8 @@ fn keep(
 }
 
 fn difference(expected: &crate::model::Values, found: &[Item]) -> String {
-    let found: BTreeMap<&str, &str> = found.iter().map(|i| (&*i.key, &*i.value)).collect();
-    let wanted: BTreeMap<&str, &str> = expected.iter().map(|(k, h)| (&**k, &*h.value)).collect();
+    let found: BTreeMap<&str, &Bytes> = found.iter().map(|i| (&*i.key, &i.value)).collect();
+    let wanted: BTreeMap<&str, &Bytes> = expected.iter().map(|(k, h)| (&**k, &h.value)).collect();
     let mut keys: Vec<_> = found.keys().chain(wanted.keys()).collect();
     keys.sort();
     keys.dedup();
@@ -253,7 +251,8 @@ fn difference(expected: &crate::model::Values, found: &[Item]) -> String {
         .take(5)
         .map(|key| {
             let (found, wanted) = (found.get(*key), wanted.get(*key));
-            format!("{key:?} is {found:.80?}, expected {wanted:.80?}")
+            let (found, wanted) = (short(&found, 80), short(&wanted, 80));
+            format!("{key:?} is {found}, expected {wanted}")
         })
         .collect();
     format!("{} keys differ: {}", different.len(), shown.join("; "))

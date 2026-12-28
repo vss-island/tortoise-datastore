@@ -51,7 +51,7 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use api::{Answer, Ask};
 use check::{matching, Problem, SHARED};
-use model::{Model, Text, MAIN};
+use model::{Bytes, Model, MAIN};
 use resp::Client;
 use server::Server;
 use worker::{common_moment, moment, History, Moment, Worker};
@@ -395,7 +395,7 @@ fn set_up_accounts(server: &Server, workers: usize) {
     let accounts = (0..ACCOUNTS).map(|i| (format!("{SHARED}account-{i:02}"), "0 0 none"));
     let counts = (0..workers).map(|i| (format!("{SHARED}transfers-{i:02}"), "0"));
     let changes = accounts.chain(counts);
-    let changes = changes.map(|(key, value)| (key.into(), Some(Text::from(value))));
+    let changes = changes.map(|(key, value)| (key.into(), Some(Bytes::from(value))));
     let ask = Ask::Update {
         branch: MAIN.to_string(),
         conditions: Vec::new(),

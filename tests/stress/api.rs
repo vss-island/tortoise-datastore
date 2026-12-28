@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Write};
 
-use crate::model::{Change, Conflict, OnConflict, Text};
+use crate::model::{Bytes, Change, Conflict, OnConflict, Text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
@@ -47,14 +47,14 @@ pub enum Ask {
     Set {
         branch: String,
         key: Text,
-        value: Option<Text>,
+        value: Option<Bytes>,
         condition: Option<Condition>,
     },
     Update {
         branch: String,
         /// The version that each of these must have, or `None` if it must not exist.
         conditions: Vec<KeyVersion>,
-        changes: Vec<(Text, Option<Text>)>,
+        changes: Vec<(Text, Option<Bytes>)>,
     },
     Create {
         name: String,
@@ -83,13 +83,13 @@ impl Ask {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub key: Text,
-    pub value: Text,
+    pub value: Bytes,
     pub version: Text,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    Value(Text, Option<Text>),
+    Value(Bytes, Option<Text>),
     /// A page, and the key that the next one starts with.
     Keys(Vec<Item>, Option<Text>),
     Changes(Vec<Change>, Option<Text>),
