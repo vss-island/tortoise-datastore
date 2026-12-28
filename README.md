@@ -1,6 +1,6 @@
 # Tortoise data store
 
-A key-value store with cheap branches and an HTTP API, built on a log-structured merge tree. An AI agent, or anyone else, can try changes in a branch, compare them, and then merge or drop the branch.
+A key-value store with cheap branches, for [Redis clients](#use-a-redis-client) and over HTTP, built on a log-structured merge tree. An AI agent, or anyone else, can try changes in a branch, compare them, and then merge or drop the branch.
 
 ## Run it
 
@@ -15,7 +15,7 @@ Then, from a clone of this repository:
 cargo run --bin server
 ```
 
-The server listens on `http://127.0.0.1:8088` and creates a `data` folder for its files. Stop it with Ctrl+C. To run it as a service, see [Run it in production](#run-it-in-production).
+The server listens on `http://127.0.0.1:8088`, and on `127.0.0.1:8089` for Redis clients. It creates a `data` folder for its files. Stop it with Ctrl+C. To run it as a service, see [Run it in production](#run-it-in-production).
 
 ## Try it
 
@@ -142,6 +142,77 @@ After a merge the branch stays, and the next merge only looks at later changes. 
 
 Names have up to 100 letters, digits, dots, dashes and underscores, and can't start with a dot.
 
+## Use a Redis client
+
+Tortoise speaks the protocol of Redis (RESP, versions 2 and 3) on port 8089, so clients for Redis work in any language. This way does all that the HTTP API does, and it is faster: a connection stays open, and can send many commands without waiting for each answer.
+
+```sh
+redis-cli -p 8089 SET user:1 Ada
+redis-cli -p 8089 GET user:1
+```
+
+```python
+import redis
+
+store = redis.from_url("redis://127.0.0.1:8089", decode_responses=True)
+store.execute_command("BRANCH.CREATE", "try-1")
+
+agent = redis.from_url("redis://try-1@127.0.0.1:8089", decode_responses=True)
+agent.set("user:1", "Ada Lovelace")
+store.execute_command("BRANCH.MERGE", "try-1")
+```
+
+The user in the address is the branch that commands work on. Without one it is `main`, or the branch that the token is limited to. With [tokens](#limit-access) on, the token is the password: `redis://try-1:{token}@127.0.0.1:8089`. With [HTTPS](#https) on, this port uses TLS too, and addresses start with `rediss://`.
+
+### Commands that Redis has too
+
+| Command | Notes |
+| --- | --- |
+| `GET`, `MGET`, `EXISTS` | `MGET` reads all its keys at the same moment. |
+| `SET key value [NX \| XX]` | Answered once it is saved to disk, like every write. There are no other options, and keys don't expire. |
+| `MSET`, `DEL` | Change all of their keys or none. |
+| `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` | Transactions, with the commands above, and with `KV.GET` and `KV.SCAN` if nothing is written. If any command in one is refused, none of them runs. A watched key that didn't exist, and was made and deleted again, counts as unchanged. |
+| `AUTH`, `HELLO`, `PING`, `ECHO`, `SELECT 0`, `RESET`, `QUIT`, `INFO`, `CLIENT`, `COMMAND` | As far as clients need them to connect. |
+
+Any other command or option is an error, never ignored. Keys and values must be UTF-8 text. A key can have up to 16 KiB, and a value up to 4 MiB. An update or a transaction can have up to 1,000 keys, and also 4 MiB in total.
+
+### Tortoise's own commands
+
+| Command | Answer |
+| --- | --- |
+| `KV.GET key` | The value and its version, or null. |
+| `KV.SET key value [NX \| XX \| IFVERSION version]` | The new version. Null if the key didn't exist, did, or has another version, and then nothing changes. |
+| `KV.DEL key [IFVERSION version]` | 1, or 0 if there was no such key. Null if it has another version. |
+| `KV.UPDATE [IFVERSION key version \| IFMISSING key \| IFEXISTS key ...] SET key value \| DEL key ...` | Makes all changes, or none if a condition doesn't hold. `UPDATED` and the new version of each changed key in order, or `REFUSED` and the keys that are in the way with their versions. |
+| `KV.SCAN [PREFIX text] [START key] [END key] [LIMIT count]` | The key to pass as `START` for the next page, which is null on the last one, and a list of keys with their values and versions, in key order. |
+| `BRANCH.USE name` | `OK`. Commands on this connection now work on that branch. |
+| `BRANCH.CREATE name [FROM branch]` | `OK`. Without `FROM`, the new branch is made from the one in use. |
+| `BRANCH.LIST` | Each branch and what it was made from. |
+| `BRANCH.CHANGES name [START key] [LIMIT count]` | Like `KV.SCAN`, a page of keys that the branch changed, with their values before and after. |
+| `BRANCH.MERGE name [ONCONFLICT FAIL \| BRANCH \| PARENT]` | `MERGED` and how many keys changed, or `CONFLICTS`, how many there are, and the first ones: key, value before, in the branch and in its parent. |
+| `BRANCH.REFRESH name [ONCONFLICT FAIL \| BRANCH \| PARENT]` | `REFRESHED` and how many changes the branch still has of its own, or conflicts as above. |
+| `BRANCH.DROP name` | `OK`. |
+| `TOKEN.CREATE branch READ \| WRITE [EXPIRESIN seconds]` | The token and what it allows. |
+| `TOKEN.LIST`, `TOKEN.REVOKE id` | The tokens without their secrets, and 1, or 0 if there is no such token. |
+| `BACKUP.CREATE`, `BACKUP.LIST` | The new backup once it is complete, and the names of all. |
+
+All of these mean the same as over HTTP, which the other sections describe, including who may do what. A merge with conflicts and a refused update are answers and not errors, so check the first word.
+
+`KV.UPDATE` does in one step what `WATCH` needs several for, and doesn't depend on the connection.
+
+### Errors
+
+Errors start with a word that programs can check:
+
+| Error | Meaning |
+| --- | --- |
+| `ERR` | The command can't work as it was sent. |
+| `NOAUTH`, `WRONGPASS`, `NOPERM` | There is no valid token, the one sent isn't valid, or it doesn't allow that. |
+| `NOBRANCH`, `BRANCHEXISTS`, `NOPARENT` | There is no such branch, there already is one, or the branch it was made from is gone. |
+| `EXECABORT` | A command in the transaction was refused, so nothing was changed. |
+| `BUSY` | The server has too much to do. Nothing was changed, so try again later. |
+| `FAILED` | Something is wrong with the server or its disk. A change may still have been saved. |
+
 ## Limit access
 
 Out of the box the server has no access control, and only your own machine can reach it. Set an admin token to require a token for every request except `/health`:
@@ -193,6 +264,7 @@ Settings are environment variables, and all of them are optional.
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `TORTOISE_ADDR` | `127.0.0.1:8088` | Address and port to listen on. |
+| `TORTOISE_RESP_ADDR` | `127.0.0.1:8089` | The same for [Redis clients](#use-a-redis-client). Servers on the same machine each need their own. |
 | `TORTOISE_DATA_DIR` | `data` | Folder for the data files. Created if it is missing. |
 | `TORTOISE_BACKUP_DIR` | not set | Folder for [backups](#back-up-and-restore). Created if it is missing. |
 | `TORTOISE_TLS_CERT` | not set | Certificate chain file, in PEM format. Set it together with the key to serve HTTPS. |
@@ -200,7 +272,7 @@ Settings are environment variables, and all of them are optional.
 | `TORTOISE_ADMIN_TOKEN` | not set | [Requires tokens](#limit-access), and is the one that allows everything. At least 20 characters. |
 | `TORTOISE_ALLOW_NO_AUTH` | `0` | Set to `1` to let other machines reach a server without an admin token. |
 | `TORTOISE_RECOVER` | `0` | Set to `1` to open a store with a damaged log. See [Damaged files](#damaged-files). |
-| `TORTOISE_MAX_REQUESTS` | `1024` | Requests to work on at once. Any more get a 503. |
+| `TORTOISE_MAX_REQUESTS` | `1024` | Requests to work on at once, over both protocols together. Any more get a 503 or `BUSY`. |
 | `RUST_LOG` | `warn,server=info` | Log filter. For example, `info` also logs how data files are merged. |
 
 For example:
@@ -232,12 +304,12 @@ Run the last command in a second terminal.
 export TORTOISE_ADMIN_TOKEN=$(openssl rand -hex 32)
 docker build -t tortoise .
 docker run -d --name tortoise --restart unless-stopped -e TORTOISE_ADMIN_TOKEN \
-  -p 127.0.0.1:8088:8088 -v tortoise-data:/data tortoise
+  -p 127.0.0.1:8088:8088 -p 127.0.0.1:8089:8089 -v tortoise-data:/data tortoise
 ```
 
 The data is in the volume, and the server doesn't run as root. A folder of your own that you mount at `/data` must be writable for user 10001. The image has its own health check, but Docker only reports the result and doesn't restart an unhealthy container. Kubernetes does, with `/health` as the liveness probe.
 
-`-p 127.0.0.1:8088:8088` keeps the server reachable from your own machine only. Read the note on HTTPS above before you change that. In a container the server always needs an [admin token](#limit-access), because it can't tell who can reach it. Keep the token, as you need it for every request.
+The `127.0.0.1` after each `-p` keeps the server reachable from your own machine only. Read the note on HTTPS above before you change that. In a container the server always needs an [admin token](#limit-access), because it can't tell who can reach it. Keep the token, as you need it for every request.
 
 ### Health and metrics
 
@@ -251,11 +323,14 @@ Worth an alert:
 - `tortoise_writable` is 0: the log failed, for example because of a broken disk. Restart the server.
 - `tortoise_log_write_failures_total` or `tortoise_data_file_failures_total` goes up: often a full disk.
 - `tortoise_http_requests_total` with status 503 goes up: more requests at once than `TORTOISE_MAX_REQUESTS`.
-- `tortoise_http_request_seconds`, `tortoise_log_write_seconds` and `tortoise_log_rewrite_seconds` show where time goes.
+- `tortoise_resp_commands_total` with result `BUSY` or `FAILED` goes up: the same for Redis clients.
+- `tortoise_http_request_seconds`, `tortoise_resp_command_seconds`, `tortoise_log_write_seconds` and `tortoise_log_rewrite_seconds` show where time goes.
 
 ### Overload
 
-Above `TORTOISE_MAX_REQUESTS`, a request gets a 503 with a `Retry-After` header right away and has no effect, so it is safe to send again. `/`, `/health` and `/metrics` are always answered. A client has 30 seconds to send the body of a request, or gets a 408. Up to 10,000 clients can be connected, or fewer if the system allows less than 20,000 open files.
+Above `TORTOISE_MAX_REQUESTS`, a request gets a 503 with a `Retry-After` header right away and has no effect, so it is safe to send again. `/`, `/health` and `/metrics` are always answered. A client has 30 seconds to send the body of a request, or gets a 408. Up to 10,000 clients can be connected with each protocol, or fewer if the system allows less than 40,000 open files.
+
+A Redis client gets `BUSY` in the same way, and also if the large commands that are arriving at one moment, or the transactions that aren't finished, take up too much memory together. It has 30 seconds to send each command, and 10 seconds to send a token after it connects, or is disconnected. Otherwise a connection can stay open and idle.
 
 ### Stopping
 

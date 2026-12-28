@@ -9,7 +9,6 @@ use actix_web::{web, HttpResponse};
 use tracing::error;
 
 use crate::error::DatastoreError;
-pub use backups::BackupFolder;
 
 /// Adds the whole API. It expects an `LsmEngine` and an `AccessControl` as app data, and takes
 /// backups only if there is a `BackupFolder` too. Handlers
@@ -67,7 +66,9 @@ fn error_response(e: DatastoreError) -> HttpResponse {
         DatastoreError::NoBranch(_) => HttpResponse::NotFound(),
         DatastoreError::BranchExists(_)
         | DatastoreError::NoParent(_)
-        | DatastoreError::NoAdminToken => HttpResponse::Conflict(),
+        | DatastoreError::NoAdminToken
+        | DatastoreError::NoBackupFolder
+        | DatastoreError::BackupRunning => HttpResponse::Conflict(),
         DatastoreError::MainBranch
         | DatastoreError::BranchName
         | DatastoreError::TokenLifetime

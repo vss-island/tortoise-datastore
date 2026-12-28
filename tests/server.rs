@@ -7,11 +7,13 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use openssl::ssl::{SslConnector, SslMethod};
 use tempfile::TempDir;
 
 struct Server {
     process: Child,
     address: String,
+    resp_address: String,
     dir: TempDir,
 }
 
@@ -23,6 +25,7 @@ impl Server {
     fn start_in(dir: TempDir, settings: &[(&str, &str)]) -> Server {
         let mut process = Command::new(env!("CARGO_BIN_EXE_server"))
             .env("TORTOISE_ADDR", "127.0.0.1:0")
+            .env("TORTOISE_RESP_ADDR", "127.0.0.1:0")
             .env("TORTOISE_DATA_DIR", dir.path())
             .env("NO_COLOR", "1")
             .env_remove("RUST_LOG")
@@ -31,14 +34,18 @@ impl Server {
             .spawn()
             .unwrap();
         let mut log = BufReader::new(process.stdout.take().unwrap()).lines();
-        let address = log
-            .find_map(|line| Some(line.unwrap().split_once("http://")?.1.to_string()))
-            .expect("the server says where it listens");
+        let mut address_after = |scheme| {
+            log.find_map(|line| Some(line.unwrap().split_once(scheme)?.1.to_string()))
+                .expect("the server says where it listens")
+        };
+        let address = address_after("://");
+        let resp_address = address_after("://");
         // Keeps reading, else the server could not log any more.
         std::thread::spawn(move || log.for_each(drop));
         Server {
             process,
             address,
+            resp_address,
             dir,
         }
     }
@@ -49,6 +56,14 @@ impl Server {
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         stream.write_all(request.as_bytes()).unwrap();
+        stream
+    }
+
+    fn send_resp(&self, commands: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(&self.resp_address).unwrap();
+        let timeout = Some(Duration::from_secs(20));
+        stream.set_read_timeout(timeout).unwrap();
+        stream.write_all(commands.as_bytes()).unwrap();
         stream
     }
 
@@ -105,6 +120,8 @@ fn read_some(stream: &mut TcpStream) -> String {
     String::from_utf8_lossy(&buffer[..count]).into_owned()
 }
 
+const PING: &str = "*1\r\n$4\r\nPING\r\n";
+
 /// A write whose client has sent only the first of the two bytes of the value.
 const HALF_A_WRITE: &str = "PUT /kv/slow HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\
                             Connection: close\r\n\r\na";
@@ -119,12 +136,22 @@ fn metrics_describe_requests_without_naming_keys_or_branches() {
     ));
     server.get("/branches/secret-branch/kv/secret-key");
     server.get("/secret-path");
+    let mut resp =
+        server.send_resp("*2\r\n$3\r\nget\r\n$10\r\nsecret-key\r\n*1\r\n$14\r\nsecret-command\r\n");
+    let mut answers = String::new();
+    while !answers.contains("-ERR") {
+        answers += &read_some(&mut resp);
+    }
 
     let metrics = server.get("/metrics");
     for line in [
         r#"tortoise_http_requests_total{method="GET",route="/health",status="200"} 1"#,
         r#"tortoise_http_requests_total{method="PUT",route="/branches/{branch}",status="201"} 1"#,
         r#"tortoise_http_requests_total{method="GET",route="none",status="404"} 1"#,
+        r#"tortoise_resp_commands_total{command="GET",result="ok"} 1"#,
+        r#"tortoise_resp_commands_total{command="unknown",result="ERR"} 1"#,
+        r#"tortoise_resp_command_seconds_count{command="GET"} 1"#,
+        "tortoise_resp_connections 1",
         "tortoise_branches 2",
         "tortoise_writable 1",
         "tortoise_log_write_seconds_count 1",
@@ -141,11 +168,18 @@ fn stopping_finishes_a_request_and_does_not_wait_for_idle_clients() {
         let mut idle = server.send("GET /health HTTP/1.1\r\nHost: test\r\n\r\n");
         assert!(read_some(&mut idle).starts_with("HTTP/1.1 200"));
         let mut slow = server.send(HALF_A_WRITE);
+        let mut idle_resp = server.send_resp(PING);
+        assert_eq!(read_some(&mut idle_resp), "+PONG\r\n");
+        let mut slow_resp = server.send_resp("*3\r\n$3\r\nSET\r\n$1\r\na\r\n$2\r\na");
         std::thread::sleep(Duration::from_millis(300));
 
         server.signal(signal);
         std::thread::sleep(Duration::from_millis(300));
         assert!(TcpStream::connect(&server.address).is_err());
+        assert!(TcpStream::connect(&server.resp_address).is_err());
+        assert_eq!(read(idle_resp), "");
+        slow_resp.write_all(b"b\r\n").unwrap();
+        assert_eq!(read(slow_resp), "+OK\r\n");
         slow.write_all(b"b").unwrap();
         let response = read(slow);
         assert!(response.starts_with("HTTP/1.1 204"), "{response}");
@@ -160,6 +194,7 @@ fn stopping_finishes_a_request_and_does_not_wait_for_idle_clients() {
 fn a_second_signal_stops_at_once() {
     let mut server = Server::start(&[]);
     let _slow = server.send(HALF_A_WRITE);
+    let _slow_resp = server.send_resp("*1\r\n");
     std::thread::sleep(Duration::from_millis(300));
     server.signal("-INT");
     std::thread::sleep(Duration::from_millis(300));
@@ -217,6 +252,57 @@ fn requests_without_a_token_take_no_place_and_health_stays_open() {
          Authorization: Bearer an-admin-token-for-tests\r\n\r\n",
     ));
     assert!(metrics.starts_with("HTTP/1.1 200"), "{metrics}");
+}
+
+/// Makes a certificate for `localhost` and its key, and returns their paths.
+fn certificate(dir: &Path) -> (String, String) {
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (cert, key) = (path("cert.pem"), path("key.pem"));
+    let made = Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        ])
+        .args([
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost",
+        ])
+        .args(["-keyout", &key, "-out", &cert])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    (cert, key)
+}
+
+#[test]
+fn both_protocols_use_tls_if_it_is_set_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = certificate(dir.path());
+    let server = Server::start(&[("TORTOISE_TLS_CERT", &cert), ("TORTOISE_TLS_KEY", &key)]);
+    let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+    connector.set_ca_file(&cert).unwrap();
+    let connector = connector.build();
+    for (address, request, answer) in [
+        (
+            &server.address,
+            "GET /health HTTP/1.0\r\n\r\n",
+            "HTTP/1.0 200",
+        ),
+        (&server.resp_address, PING, "+PONG"),
+    ] {
+        let stream = TcpStream::connect(address).unwrap();
+        let mut stream = connector.connect("localhost", stream).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut start = vec![0; answer.len()];
+        stream.read_exact(&mut start).unwrap();
+        assert_eq!(String::from_utf8(start).unwrap(), answer);
+    }
+    // Without TLS there is no answer in plain text.
+    let mut plain = server.send_resp(PING);
+    let mut answer = Vec::new();
+    let _ = plain.read_to_end(&mut answer);
+    assert!(!answer.starts_with(b"+"));
 }
 
 /// Runs `server check` and returns whether it found the store undamaged.

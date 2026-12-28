@@ -7,19 +7,12 @@ use actix_web::{
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use std::future::{ready, Ready};
-use std::ops::Bound;
 
 use super::{error_response, updates};
 use crate::auth::{Access, AccessError, Caller};
+use crate::datastore::key_range;
 use crate::error::DatastoreError;
 use crate::{BranchName, PageLimit, Updated, Version};
-
-const DEFAULT_SCAN_LIMIT: usize = 100;
-/// Else a page of the largest values would take 256 MB of memory.
-pub const MAX_PAGE: PageLimit = PageLimit {
-    items: 1000,
-    bytes: 4 * 1024 * 1024,
-};
 
 /// The branch in the request path, or the main branch if the path has none.
 pub struct BranchPath {
@@ -180,62 +173,31 @@ pub async fn scan_keys(
     };
     let branch = caller.branch(&path.branch, Access::Read)?;
 
-    let prefix = query.prefix.unwrap_or_default();
-    // A prefix is the range from the prefix itself up to the first key past it, so it combines
-    // with start and end by taking the narrower of each.
-    let start = query.start.unwrap_or_default().max(prefix.clone());
-    let end = match (query.end, prefix_end(&prefix)) {
-        (Some(end), Some(prefix_end)) => Some(end.min(prefix_end)),
-        (end, prefix_end) => end.or(prefix_end),
-    };
-    let end = end.map_or(Bound::Unbounded, Bound::Excluded);
-    Ok(
-        match branch.scan_page(Bound::Included(start), end, limit).await {
-            Ok(page) => {
-                let items = page
-                    .items
-                    .into_iter()
-                    .filter_map(|record| {
-                        Some(ScanItem {
-                            version: record.version(),
-                            key: record.key,
-                            value: record.value?,
-                        })
+    let (start, end) = key_range(query.prefix, query.start, query.end);
+    Ok(match branch.scan_page(start, end, limit).await {
+        Ok(page) => {
+            let items = page
+                .items
+                .into_iter()
+                .filter_map(|record| {
+                    Some(ScanItem {
+                        version: record.version(),
+                        key: record.key,
+                        value: record.value?,
                     })
-                    .collect();
-                HttpResponse::Ok().json(ScanResponse {
-                    items,
-                    next: page.next,
                 })
-            }
-            Err(e) => error_response(e),
-        },
-    )
-}
-
-pub fn page_size(limit: Option<usize>) -> Result<PageLimit, HttpResponse> {
-    let limit = limit.unwrap_or(DEFAULT_SCAN_LIMIT);
-    if limit == 0 || limit > MAX_PAGE.items {
-        return Err(HttpResponse::BadRequest()
-            .body(format!("limit must be between 1 and {}", MAX_PAGE.items)));
-    }
-    Ok(PageLimit {
-        items: limit,
-        bytes: MAX_PAGE.bytes,
+                .collect();
+            HttpResponse::Ok().json(ScanResponse {
+                items,
+                next: page.next,
+            })
+        }
+        Err(e) => error_response(e),
     })
 }
 
-/// The smallest string greater than every string that starts with `prefix`, if there is one.
-fn prefix_end(prefix: &str) -> Option<String> {
-    let mut end = prefix.to_string();
-    while let Some(last) = end.pop() {
-        // `find_map` skips the surrogate range, which has no valid `char`.
-        if let Some(next) = (last as u32 + 1..=char::MAX as u32).find_map(char::from_u32) {
-            end.push(next);
-            return Some(end);
-        }
-    }
-    None
+pub fn page_size(limit: Option<usize>) -> Result<PageLimit, HttpResponse> {
+    PageLimit::for_client(limit).map_err(|reason| HttpResponse::BadRequest().body(reason))
 }
 
 #[cfg(test)]
@@ -268,14 +230,5 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
         assert!(engine.get("a".to_string()).await.unwrap().is_none());
-    }
-
-    #[test]
-    fn prefix_end_is_just_past_the_prefix() {
-        assert_eq!(prefix_end("user:"), Some("user;".to_string()));
-        assert_eq!(prefix_end("a\u{10FFFF}"), Some("b".to_string()));
-        assert_eq!(prefix_end("\u{D7FF}"), Some("\u{E000}".to_string()));
-        assert_eq!(prefix_end("\u{10FFFF}"), None);
-        assert_eq!(prefix_end(""), None);
     }
 }

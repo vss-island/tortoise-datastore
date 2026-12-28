@@ -10,13 +10,8 @@ use super::error_response;
 use super::kv::BranchPath;
 use crate::auth::{Access, AccessError, Caller};
 use crate::datastore::required;
+use crate::limits::{MAX_KEYS, MAX_KEY_LEN};
 use crate::{Expected, Update, Updated, Version};
-
-/// How many conditions, and how many changes, one update can have. The writer thread looks up
-/// each of their keys while other writes wait.
-const MAX_KEYS: usize = 1000;
-/// Longer keys might not fit into a URL, so other requests couldn't use them.
-const MAX_KEY_LEN: usize = 16 * 1024;
 
 /// A misspelt condition must not turn into no condition, so unknown and missing fields are
 /// errors everywhere.

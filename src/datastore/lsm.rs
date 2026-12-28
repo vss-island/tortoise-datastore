@@ -89,6 +89,39 @@ pub struct Branch {
     name: BranchName,
 }
 
+/// A branch as it was at one moment, to read several keys that belong together.
+pub struct Snapshot {
+    data: Arc<BranchData>,
+}
+
+impl Snapshot {
+    /// The live record for `key`, or `None` if the branch didn't have one. This can read files,
+    /// so async code should call it on a thread for blocking work.
+    pub fn get(&self, key: &str) -> Result<Option<Record>> {
+        let record = self.data.state.get(key)?;
+        Ok(record.filter(|record| !record.is_deleted()))
+    }
+
+    /// Live records between the bounds, in key order, and where to go on. This reads files too.
+    pub fn scan_page(
+        &self,
+        start: Bound<String>,
+        end: Bound<String>,
+        limit: PageLimit,
+    ) -> Result<Page<Record>> {
+        if let (Bound::Included(start), Bound::Excluded(end)) = (&start, &end) {
+            // Looking for such a range would panic.
+            if end <= start {
+                return Ok(Page {
+                    items: Vec::new(),
+                    next: None,
+                });
+            }
+        }
+        first_page(live_records(&self.data.state, start, end), limit)
+    }
+}
+
 /// What a merge does with a key that both branches changed, to different values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnConflict {
@@ -394,9 +427,13 @@ impl Branch {
 
     /// The live record for `key`, or `None` if the branch doesn't have one.
     pub async fn get(&self, key: String) -> Result<Option<Record>> {
-        let data = self.data()?;
-        let record = tokio::task::spawn_blocking(move || data.state.get(&key)).await??;
-        Ok(record.filter(|record| !record.is_deleted()))
+        let snapshot = self.snapshot()?;
+        tokio::task::spawn_blocking(move || snapshot.get(&key)).await?
+    }
+
+    /// The branch as it is now. Later writes don't show up in it.
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        Ok(Snapshot { data: self.data()? })
     }
 
     /// Up to `limit` live records between the bounds, in key order.
@@ -420,20 +457,8 @@ impl Branch {
         end: Bound<String>,
         limit: PageLimit,
     ) -> Result<Page<Record>> {
-        let data = self.data()?;
-        if let (Bound::Included(start), Bound::Excluded(end)) = (&start, &end) {
-            // Looking for such a range would panic.
-            if end <= start {
-                return Ok(Page {
-                    items: Vec::new(),
-                    next: None,
-                });
-            }
-        }
-        tokio::task::spawn_blocking(move || {
-            first_page(live_records(&data.state, start, end), limit)
-        })
-        .await?
+        let snapshot = self.snapshot()?;
+        tokio::task::spawn_blocking(move || snapshot.scan_page(start, end, limit)).await?
     }
 
     /// See `LsmEngine::put`.

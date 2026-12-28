@@ -12,9 +12,9 @@ RUN apt-get update \
     && install -d -o tortoise -g tortoise /data
 COPY --from=build /build/target/release/server /usr/local/bin/tortoise
 USER 10001
-ENV TORTOISE_ADDR=0.0.0.0:8088 TORTOISE_DATA_DIR=/data
+ENV TORTOISE_ADDR=0.0.0.0:8088 TORTOISE_RESP_ADDR=0.0.0.0:8089 TORTOISE_DATA_DIR=/data
 VOLUME /data
-EXPOSE 8088
+EXPOSE 8088 8089
 # The certificate isn't checked, because it is for the public name and not for 127.0.0.1.
 HEALTHCHECK --interval=10s --timeout=3s --start-period=30s \
     CMD curl -fsSk "http${TORTOISE_TLS_CERT:+s}://127.0.0.1:${TORTOISE_ADDR##*:}/health" || exit 1
