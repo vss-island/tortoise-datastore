@@ -13,7 +13,8 @@ use tracing::{error, info, warn};
 use super::branches::{BranchData, BranchInfo, Branches, Change, State, MAIN_NAME};
 use super::metrics::EngineMetrics;
 use super::tables::{
-    clear_unused_files, merge_files, open_unbranched, remove_temporary_files, write_table, DataFile,
+    clear_unused_files, has_guard, merge_files, open_unbranched, remove_temporary_files,
+    write_guard, write_table, DataFile,
 };
 use super::wal::{add_line, sync_parent_dir, Entry, Wal, MAIN};
 use crate::datastore::Record;
@@ -162,9 +163,8 @@ impl LsmEngine {
         // still be appending to it.
         let log = path.join("wal.log");
         let (mut wal, contents) = Wal::open(&log)?;
-        let marker = dir.join("BRANCHES");
         let mut branches = if contents.without_branches {
-            if marker.exists() {
+            if has_guard(&dir) {
                 return Err(DatastoreError::Corrupt(format!(
                     "{} is lost or empty, and only it says which files belong to which branch",
                     log.display()
@@ -188,9 +188,8 @@ impl LsmEngine {
             let lines = branches.save()?;
             wal.replace(&lines)?;
         }
-        if !marker.exists() {
-            File::create(&marker)?.sync_all()?;
-            sync_parent_dir(&marker)?;
+        if !has_guard(&dir) {
+            write_guard(&dir)?;
         }
         info!("Opened {} branches", branches.ids().count());
         branches.take_unused();
@@ -995,6 +994,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_older_record_later_in_an_old_log_loses() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |value: &str, timestamp: u32| {
+            format!("{{\"key\":\"k\",\"value\":\"{value}\",\"timestamp\":{timestamp}}}\n")
+        };
+        let log = [line("newer", 5), line("newest", 5), line("old", 3)].concat();
+        fs::write(dir.path().join("wal.log"), log).unwrap();
+        for _ in 0..2 {
+            let engine = LsmEngine::open(dir.path()).unwrap();
+            assert_eq!(read(&engine, "k").await.as_deref(), Some("newest"));
+        }
+    }
+
+    /// Versions without branches start by opening every numbered file, as `open_unbranched`
+    /// does, so one that can't be opened keeps them out.
+    #[tokio::test]
+    async fn versions_without_branches_can_not_open_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        for count in [0, 1500] {
+            let engine = LsmEngine::open(dir.path()).unwrap();
+            write_keys(&engine, count).await;
+            drop(engine);
+            assert!(open_unbranched(&dir.path().join("sst")).is_err());
+        }
+        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
+    }
+
+    #[tokio::test]
     async fn refuses_data_files_without_a_log_and_a_folder_that_is_open() {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
@@ -1282,6 +1309,7 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|e| e == ending))
+            .filter(|path| !path.ends_with("00.sst"))
             .map(|path| {
                 let name = path.with_extension("sst");
                 let name = name.file_name().unwrap().to_str().unwrap().to_string();
