@@ -528,7 +528,12 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
     use std::time::Duration;
+    use tokio::time::timeout;
+
+    /// Only reached if something hangs, so it can be far longer than a slow disk needs.
+    const LONG: Duration = Duration::from_secs(60);
 
     fn caller(engine: &LsmEngine, access: &AccessControl, token: &str) -> Caller {
         Caller {
@@ -536,6 +541,20 @@ mod tests {
             access: access.clone(),
             engine: engine.clone(),
         }
+    }
+
+    /// Polls `work` until `agent` is refused, however long it takes to save that. Then checks that
+    /// `work` keeps waiting, for a request that was allowed before.
+    async fn refuse_and_wait<T>(mut work: Pin<&mut impl Future<Output = T>>, agent: &Caller) {
+        let refused = async {
+            while agent.branch("try", Access::Write).is_ok() {
+                let waited = timeout(Duration::from_millis(10), &mut work).await;
+                assert!(waited.is_err(), "didn't wait for the request");
+            }
+        };
+        timeout(LONG, refused).await.expect("never refused");
+        let waited = timeout(Duration::from_millis(100), &mut work).await;
+        assert!(waited.is_err(), "didn't wait for the request");
     }
 
     /// A request that was allowed just before still belongs to the old branch, so a new one with
@@ -554,14 +573,12 @@ mod tests {
             expires_in: None,
         };
         let make = |branch: &str| admin.tokens().unwrap().create(new(branch));
-        let wait = Duration::from_millis(100);
 
         let (token, info) = make("try").await.unwrap();
         let agent = caller(&engine, &access, &token);
         let allowed = agent.branch("try", Access::Write).unwrap();
         let mut revoke = Box::pin(admin.tokens().unwrap().revoke(info.id));
-        assert!(tokio::time::timeout(wait, &mut revoke).await.is_err());
-        assert!(agent.branch("try", Access::Write).is_err());
+        refuse_and_wait(revoke.as_mut(), &agent).await;
         drop(allowed);
         assert!(revoke.await.unwrap());
 
@@ -569,7 +586,7 @@ mod tests {
         let agent = caller(&engine, &access, &token);
         let allowed = agent.branch("try", Access::Write).unwrap();
         let mut delete = Box::pin(admin.delete_branch("try"));
-        assert!(tokio::time::timeout(wait, &mut delete).await.is_err());
+        refuse_and_wait(delete.as_mut(), &agent).await;
         allowed.put("a".into(), "old".into()).await.unwrap();
         drop(allowed);
         delete.await.unwrap().unwrap();
@@ -585,7 +602,7 @@ mod tests {
                 let revoke = admin.tokens().unwrap().revoke(info.id);
                 tokio::join!(agent.delete_branch("try"), revoke)
             };
-            let (deleted, revoked) = tokio::time::timeout(Duration::from_secs(10), both)
+            let (deleted, revoked) = timeout(LONG, both)
                 .await
                 .expect("revoking and deleting wait for each other");
             deleted.unwrap().unwrap();
