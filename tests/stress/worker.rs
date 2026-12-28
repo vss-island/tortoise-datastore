@@ -137,8 +137,10 @@ impl Worker {
             while !self.shared.finished.load(SeqCst) {
                 self.step()?;
             }
-            // The last check of everything.
-            self.recover(vec![self.model.clone()])
+            // The last check of everything. It keeps the earlier states, because a backup that is
+            // still running may show one of them.
+            self.note("check everything at the end".to_string());
+            self.settle(vec![self.model.clone()])
         });
         if let Err(reason) = result {
             let requests: Vec<_> = self.recent.into();
@@ -643,10 +645,6 @@ impl Worker {
         self.shared.races.fetch_add(1, SeqCst);
         // Which of the versions are still current isn't known.
         self.old_versions.clear();
-        if raced.lost {
-            drop(history);
-            return self.recover(explained.after);
-        }
         if !self.shared.backing_up.load(SeqCst) {
             history.clear();
         } else if let Some(last) = history.last_mut() {
@@ -664,8 +662,24 @@ impl Worker {
             from,
             until: None,
         }));
+        let before_these = history.len() - explained.after.len();
         drop(history);
-        self.settle(explained.after)
+        if raced.lost {
+            // The next server may make a backup before this is done.
+            return self.recover(explained.after);
+        }
+        self.settle(explained.after)?;
+        if self.generation == generation {
+            // Only one of them was right, and the next request goes on from that one.
+            let mut history = shared_history.lock().unwrap();
+            history.truncate(before_these);
+            history.push(Moment {
+                model: self.model.clone(),
+                from,
+                until: None,
+            });
+        }
+        Ok(())
     }
 
     fn random_merge(&mut self, name: &str) -> Ask {
@@ -891,22 +905,17 @@ impl Worker {
         Ok(())
     }
 
-    /// After a crash, or at the end: finds out which of the states the server is in. Everything
+    /// After a crash: finds out which of the states the server is in. Everything
     /// that was confirmed has to be there.
     fn recover(&mut self, possible: Vec<Model>) -> Checked {
-        let last = self.shared.finished.load(SeqCst) && possible.len() == 1;
         self.note(format!(
             "check everything, {} possible states",
             possible.len()
         ));
-        let mut check_now = last;
         // It has been in that state since before the crash, and a backup may show it already.
         let from = Instant::now();
         loop {
-            if !check_now {
-                self.reconnect()?;
-            }
-            check_now = false;
+            self.reconnect()?;
             let started = Instant::now();
             // What is left of a transfer isn't part of the model.
             let name = transfer_branch(self.number);

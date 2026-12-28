@@ -20,6 +20,8 @@ fn command(data: &Path) -> Command {
     command
         .env("TORTOISE_ADDR", "127.0.0.1:0")
         .env("TORTOISE_DATA_DIR", data)
+        // For a second listener, which must not have the same port in two servers.
+        .env("TORTOISE_RESP_ADDR", "127.0.0.1:0")
         .env("NO_COLOR", "1")
         .env_remove("RUST_LOG")
         .env_remove("TORTOISE_ADMIN_TOKEN")
