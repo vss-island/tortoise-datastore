@@ -3,6 +3,7 @@ use crossbeam_skiplist::map::Entry;
 use crossbeam_skiplist::SkipMap;
 
 use super::MemTable;
+use std::ops::Bound;
 
 pub struct Index {
     lookup: SkipMap<String, Record>,
@@ -26,6 +27,17 @@ impl Index {
         self.lookup.insert(entry.key.clone(), entry);
     }
 
+    /// Records between the bounds in key order, including delete markers.
+    pub fn range(
+        &self,
+        start: Bound<String>,
+        end: Bound<String>,
+    ) -> impl Iterator<Item = Record> + '_ {
+        self.lookup
+            .range((start, end))
+            .map(|entry| entry.value().clone())
+    }
+
     pub fn len(&self) -> usize {
         self.lookup.len()
     }
@@ -44,7 +56,7 @@ mod tests {
     fn record(key: &str, value: &str, timestamp: u128) -> Record {
         Record {
             key: key.to_string(),
-            value: value.to_string(),
+            value: Some(value.to_string()),
             timestamp,
         }
     }
@@ -56,7 +68,15 @@ mod tests {
             index.set(record(&format!("k{}", i), "v", 1));
         }
         assert_eq!(index.len(), 2000);
-        assert_eq!(index.get("k1999".to_string()).unwrap().value().value, "v");
+        assert_eq!(
+            index
+                .get("k1999".to_string())
+                .unwrap()
+                .value()
+                .value
+                .as_deref(),
+            Some("v")
+        );
         assert!(index.get("missing".to_string()).is_none());
     }
 
@@ -65,6 +85,9 @@ mod tests {
         let index = Index::new(SkipMap::new());
         index.set(record("k", "new", 2));
         index.set(record("k", "old", 1));
-        assert_eq!(index.get("k".to_string()).unwrap().value().value, "new");
+        assert_eq!(
+            index.get("k".to_string()).unwrap().value().value.as_deref(),
+            Some("new")
+        );
     }
 }

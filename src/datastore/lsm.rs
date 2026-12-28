@@ -1,15 +1,16 @@
 use crossbeam_skiplist::SkipMap;
-use tokio::io::AsyncWriteExt;
 
 use super::memtable::MemTable;
+use super::scan::merge;
 use crate::datastore::{Index, Record};
 use crate::Result;
-use crossbeam_skiplist::map::Entry;
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter},
@@ -26,6 +27,8 @@ pub struct LsmEngine {
     sst_counter: Arc<Mutex<u64>>,
     memtable: Arc<Mutex<MemTable>>,
     index: Arc<Index>,
+    /// Held by `put` and `delete` from choosing a timestamp until the write is applied.
+    assign_timestamp: Arc<Mutex<()>>,
 }
 
 impl LsmEngine {
@@ -51,23 +54,83 @@ impl LsmEngine {
             sst_counter: Arc::new(Mutex::new(sst_count + 1)),
             memtable: Arc::new(Mutex::new(memtable)),
             index: Arc::new(index),
+            assign_timestamp: Arc::new(Mutex::new(())),
         })
     }
 
-    pub fn get(&self, key: String) -> Option<Entry<'_, String, Record>> {
-        self.index.get(key)
+    /// The live record for `key`, or `None` if it was never written or has been deleted.
+    pub async fn get(&self, key: String) -> Result<Option<Record>> {
+        let record = self.get_with_tombstones(key).await?;
+        Ok(record.filter(|record| !record.is_deleted()))
     }
 
-    pub async fn get_memtable_record(&self, key: String) -> Option<Record> {
-        self.memtable.lock().await.get(key)
+    async fn get_with_tombstones(&self, key: String) -> Result<Option<Record>> {
+        // The memtable must be read first: a flush in between then moves the record into the
+        // index, where it is still found.
+        let recent = self.memtable.lock().await.get(key.clone());
+        let older = self.index.get(key).map(|entry| entry.value().clone());
+        Ok(match (recent, older) {
+            (Some(recent), Some(older)) if older.timestamp > recent.timestamp => Some(older),
+            (recent, older) => recent.or(older),
+        })
+    }
+
+    /// Up to `limit` live records between the bounds, in key order.
+    pub async fn scan(
+        &self,
+        start: Bound<String>,
+        end: Bound<String>,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
+        // Memtable first, for the same reason as in `get_with_tombstones`.
+        let recent = self.memtable.lock().await.range(&start, &end);
+        let older = self.index.range(start, end);
+        merge(recent.into_iter().map(Ok), older.map(Ok))
+            .filter(|record| !matches!(record, Ok(record) if record.is_deleted()))
+            .take(limit)
+            .collect()
+    }
+
+    /// Stores `value` with a timestamp that is always newer than the current record for `key`.
+    pub async fn put(&self, key: String, value: String) -> Result<()> {
+        let _guard = self.assign_timestamp.lock().await;
+        let current = self.get_with_tombstones(key.clone()).await?;
+        let timestamp = next_timestamp(current.as_ref());
+        self.write(Record {
+            key,
+            value: Some(value),
+            timestamp,
+        })
+        .await
+    }
+
+    /// Deletes `key`. Returns false, and writes nothing, if there was no live record.
+    pub async fn delete(&self, key: String) -> Result<bool> {
+        let _guard = self.assign_timestamp.lock().await;
+        let current = match self.get(key.clone()).await? {
+            Some(current) => current,
+            None => return Ok(false),
+        };
+        let timestamp = next_timestamp(Some(&current));
+        self.write(Record {
+            key,
+            value: None,
+            timestamp,
+        })
+        .await?;
+        Ok(true)
     }
 
     pub async fn set(&self, key: String, value: String, timestamp: u128) -> Result<()> {
-        let entry = Record {
+        self.write(Record {
             key,
-            value,
+            value: Some(value),
             timestamp,
-        };
+        })
+        .await
+    }
+
+    async fn write(&self, entry: Record) -> Result<()> {
         let serialized_entry = serde_json::to_string(&entry)?;
         let sst_counter_guard = self.sst_counter.clone();
         let path = self.path.clone();
@@ -106,7 +169,8 @@ impl LsmEngine {
                     .write_all(b"\n")
                     .expect("Error while writing to WAL");
                 wal_writer.flush().expect("Error while flushing");
-            });
+            })
+            .await?;
         } else {
             let mut memtable = self.memtable.lock().await;
             memtable.set(entry);
@@ -121,6 +185,18 @@ impl LsmEngine {
             wal_writer.flush().expect("Error while flushing");
         }
         Ok(())
+    }
+}
+
+fn next_timestamp(current: Option<&Record>) -> u128 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("Time went backwards")
+        .as_millis();
+    match current {
+        // Probe timestamps come from clients, so the current one can be ahead of our clock.
+        Some(record) => now.max(record.timestamp.saturating_add(1)),
+        None => now,
     }
 }
 

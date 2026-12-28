@@ -5,7 +5,7 @@ use actix_web::{
 };
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::info;
+use tracing::{error, info};
 
 use crate::LsmEngine;
 
@@ -65,32 +65,19 @@ pub async fn get_probe(
     engine: web::Data<LsmEngine>,
 ) -> impl Responder {
     let probe_id = probe_id.into_inner();
-    let memtable_record = engine.get_memtable_record(probe_id.clone()).await;
-    match engine.get(probe_id.clone()) {
-        Some(entry) => {
-            let event_transmission_time = entry.value().timestamp;
-            if let Some(record) = memtable_record {
-                if record.timestamp > event_transmission_time {
-                    let probe_response =
-                        get_probe_response(probe_id.clone(), record.value, record.timestamp);
-                    return HttpResponse::Ok().json(probe_response);
-                }
-            }
-            let probe_response = get_probe_response(
-                probe_id.clone(),
-                entry.value().value.clone(),
-                event_transmission_time,
-            );
-            HttpResponse::Ok().json(probe_response)
+    let record = match engine.get(probe_id.clone()).await {
+        Ok(record) => record,
+        Err(e) => {
+            error!("Could not read probe {}: {}", probe_id, e);
+            return HttpResponse::InternalServerError().body("Could not read the probe");
         }
-        None => {
-            if let Some(record) = memtable_record {
-                let probe_response =
-                    get_probe_response(probe_id.clone(), record.value, record.timestamp);
-                return HttpResponse::Ok().json(probe_response);
-            }
-            HttpResponse::NotFound().body("Required probe not found")
-        }
+    };
+    // The key can also hold a value that was not written by the probe route.
+    let response = record
+        .and_then(|record| get_probe_response(probe_id, record.value?, record.timestamp).ok());
+    match response {
+        Some(probe_response) => HttpResponse::Ok().json(probe_response),
+        None => HttpResponse::NotFound().body("Required probe not found"),
     }
 }
 
@@ -98,17 +85,16 @@ pub fn get_probe_response(
     probe_id: String,
     value: String,
     event_transmission_time: u128,
-) -> ProbeResponse {
-    let probe_value: ProbeValue =
-        serde_json::from_str(&value).expect("Failed to deserialize probe values.");
-    ProbeResponse {
+) -> serde_json::Result<ProbeResponse> {
+    let probe_value: ProbeValue = serde_json::from_str(&value)?;
+    Ok(ProbeResponse {
         probeId: probe_id,
         eventId: probe_value.eventId,
         messageType: probe_value.messageType,
         eventTransmissionTime: event_transmission_time,
         messageData: probe_value.messageData,
         eventReceivedTime: probe_value.eventReceivedTime,
-    }
+    })
 }
 
 #[derive(Deserialize)]
