@@ -7,8 +7,9 @@
 //! snapshot as a read does, copies the files that it lists, and writes a log that holds only
 //! that state. Writes go on meanwhile, and the files stay until the copy is done.
 
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use serde::Serialize;
 
@@ -33,8 +34,9 @@ pub struct Checked {
 }
 
 /// Writes the state to the new folder `to`, and reads all of it back to check it. The folder
-/// has another name until it is complete.
-pub fn write(state: &Branches, to: &Path) -> Result<Checked> {
+/// has another name until it is complete. Once `cancelled` is set, this stops after the current
+/// file and removes the folder.
+pub fn write(state: &Branches, to: &Path, cancelled: &AtomicBool) -> Result<Checked> {
     if to.exists() {
         return Err(already_exists(to));
     }
@@ -46,8 +48,8 @@ pub fn write(state: &Branches, to: &Path) -> Result<Checked> {
         std::io::ErrorKind::AlreadyExists => already_exists(&partial),
         _ => e.into(),
     })?;
-    let written = fill(state, &partial)
-        .and_then(|_| check_store(&partial))
+    let written = fill(state, &partial, cancelled)
+        .and_then(|_| check(&partial, cancelled))
         .and_then(|checked| {
             fs::rename(&partial, to)?;
             sync_parent_dir(to)?;
@@ -64,10 +66,19 @@ fn already_exists(path: &Path) -> DatastoreError {
     std::io::Error::new(std::io::ErrorKind::AlreadyExists, reason).into()
 }
 
-fn fill(state: &Branches, to: &Path) -> Result<()> {
+fn go_on(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(SeqCst) {
+        let reason = "the backup was cancelled";
+        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, reason).into());
+    }
+    Ok(())
+}
+
+fn fill(state: &Branches, to: &Path, cancelled: &AtomicBool) -> Result<()> {
     let sst = to.join("sst");
     fs::create_dir(&sst)?;
     for file in state.files() {
+        go_on(cancelled)?;
         let table = file.table();
         let copy = sst.join(format!("{}.sst", file.id));
         fs::copy(table.path(), &copy)?;
@@ -82,11 +93,22 @@ fn fill(state: &Branches, to: &Path) -> Result<()> {
 /// Reads everything in a store that isn't running, and changes nothing. Fails if anything in
 /// it is damaged or missing.
 pub fn check_store(path: &Path) -> Result<Checked> {
+    check(path, &AtomicBool::new(false))
+}
+
+fn check(path: &Path, cancelled: &AtomicBool) -> Result<Checked> {
     let sst = path.join("sst");
     // A backup has no lock file until it is opened.
     let _lock = match File::open(sst.join("LOCK")) {
         Ok(lock) => {
-            lock.try_lock().map_err(std::io::Error::from)?;
+            lock.try_lock().map_err(|e| match e {
+                TryLockError::WouldBlock => {
+                    let reason = "a running server uses this folder. Stop it first, or make a \
+                                  backup and check that";
+                    std::io::Error::new(std::io::ErrorKind::WouldBlock, reason)
+                }
+                TryLockError::Error(e) => e,
+            })?;
             Some(lock)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -101,6 +123,7 @@ pub fn check_store(path: &Path) -> Result<Checked> {
         bytes: fs::metadata(&log)?.len(),
     };
     for file in state.files() {
+        go_on(cancelled)?;
         file.open(&folder)?;
         file.table().check()?;
         checked.data_files += 1;

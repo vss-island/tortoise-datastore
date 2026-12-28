@@ -275,7 +275,7 @@ curl -X POST http://127.0.0.1:8088/backups
 | `POST /backups` | Copies the whole store, with all branches, as it is at that moment. Returns 201 once the copy is complete and has been read back. With [tokens](#limit-access) on, it needs one that can write to `*`. |
 | `GET /backups` | Lists the complete backups, oldest first. Needs a token that can read `*`. |
 
-Reads and writes go on during a backup. Each backup is a full copy and takes as much room as the store. The server makes one at a time and never deletes any, so remove old ones yourself. To make them regularly, run the `curl` command from cron or a similar tool. A folder that ends in `.partial` belongs to a backup that is running, or that was interrupted by a crash and can be deleted.
+Reads and writes go on during a backup. Each backup is a full copy and takes as much room as the store. The server makes one at a time and never deletes any, so remove old ones yourself. To make them regularly, run the `curl` command from cron or a similar tool. A folder that ends in `.partial` belongs to a backup that is running, or that was interrupted by a crash and can be deleted. Stopping the server cancels a backup that takes longer than the other requests in progress may take, and removes its folder.
 
 A backup is a data folder of its own. To restore one:
 

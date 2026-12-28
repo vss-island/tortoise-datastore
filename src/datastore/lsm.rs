@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::ops::Bound;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
@@ -290,9 +290,16 @@ impl LsmEngine {
     /// Copies the store as it is now, with all branches, to the new folder `to`. Reads and
     /// writes go on meanwhile. The copy can be opened like any store.
     pub async fn backup(&self, to: impl Into<PathBuf>) -> Result<Checked> {
-        let to = to.into();
+        let (engine, to) = (self.clone(), to.into());
+        tokio::task::spawn_blocking(move || engine.backup_blocking(&to, &AtomicBool::new(false)))
+            .await?
+    }
+
+    /// Like `backup`, but on this thread. Once `cancelled` is set, it stops after the current
+    /// file and removes what there is of the copy.
+    pub fn backup_blocking(&self, to: &Path, cancelled: &AtomicBool) -> Result<Checked> {
         let branches = self.branches.read().unwrap().clone();
-        tokio::task::spawn_blocking(move || backup::write(&branches, &to)).await?
+        backup::write(&branches, to, cancelled)
     }
 
     /// Whether changes can be saved. If not, only opening the store again can help.
@@ -2166,6 +2173,11 @@ mod tests {
         assert!(engine.backup(&to).await.is_err());
         fs::remove_dir(&to).unwrap();
 
+        // Nor does one that is given up.
+        let cancelled = AtomicBool::new(true);
+        assert!(engine.backup_blocking(&to, &cancelled).is_err());
+        assert_eq!(fs::read_dir(backups.path()).unwrap().count(), 0);
+
         // A damaged data file must not end up in a backup.
         let name = data_files(dir.path()).into_keys().next().unwrap();
         let path = dir.path().join("sst").join(name);
@@ -2182,7 +2194,8 @@ mod tests {
         let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
         write_keys(&engine, 200).await;
         engine.settle().await;
-        assert!(crate::check_store(dir.path()).is_err(), "it is in use");
+        let in_use = crate::check_store(dir.path()).unwrap_err().to_string();
+        assert!(in_use.contains("a running server uses this folder"));
         let copies = tempfile::tempdir().unwrap();
         let to = copies.path().join("b");
         engine.backup(&to).await.unwrap();
