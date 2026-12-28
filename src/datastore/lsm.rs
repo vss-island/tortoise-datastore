@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use super::backup::{self, Checked};
-use super::branches::{BranchData, BranchInfo, Branches, Change, State};
+use super::branches::{size, BranchData, BranchInfo, Branches, Change, Flushed, State};
 use super::folder::Folder;
 use super::ids::{BranchId, FileId};
 use super::key::Key;
@@ -47,6 +47,9 @@ pub struct Options {
     pub max_recent_records: usize,
     /// The same for the bytes written, because overwriting the same few keys adds none.
     pub max_recent_bytes: u64,
+    /// Once the recent records of all branches take up more memory than this, some are moved to
+    /// data files early. With twice as much, writes wait for that.
+    pub max_recent_memory: u64,
     /// The log is rewritten, to hold only the current state, once it has grown by this much
     /// and by twice that state.
     pub max_log_growth: u64,
@@ -65,6 +68,7 @@ impl Default for Options {
         Options {
             max_recent_records: 1000,
             max_recent_bytes: 64 * 1024 * 1024,
+            max_recent_memory: 256 * 1024 * 1024,
             max_log_growth: 4 * 1024 * 1024,
             max_open_files: 128,
             max_quick_merge: 1000,
@@ -248,7 +252,7 @@ impl LsmEngine {
             branches
         };
         if contents.must_replace {
-            wal.replace(&branches.save(u64::MAX)?)?;
+            wal.replace(branches.save(u64::MAX)?)?;
         }
         if !has_guard(&dir) {
             write_guard(&dir)?;
@@ -284,6 +288,8 @@ impl LsmEngine {
             flushing: None,
             rewriting: None,
             flush_pause: 0,
+            flushed_base: None,
+            not_worth_flushing: None,
             merging: None,
             planning: Vec::new(),
             waiting: VecDeque::new(),
@@ -675,6 +681,9 @@ struct Writer {
     rewriting: Option<Rewriting>,
     /// How many more writes to wait for until a failed flush is tried again.
     flush_pause: usize,
+    flushed_base: Option<FlushedBase>,
+    /// With this much memory in use, there was nothing worth writing to a file.
+    not_worth_flushing: Option<u64>,
     merging: Option<JoinHandle<()>>,
     /// Large merges of branches, and those that wait for their turn.
     planning: Vec<Planning>,
@@ -694,11 +703,26 @@ struct Writer {
 struct Flushing {
     branch: BranchId,
     file: FileId,
-    /// The branch when this started. The file gets its recent records.
+    what: Flushed,
+    /// The branch, or what it started with, when this started. The file gets the recent records.
     state: State,
     /// The branch has started again from its parent since, so the file isn't part of it.
     is_obsolete: bool,
+    /// For what branches started with: the file has only what comes on top of this one.
+    after: Option<FlushedBase>,
     thread: JoinHandle<Result<Table>>,
+}
+
+/// What a branch started with, which is in data files now. Branches made shortly after it
+/// started with nearly the same, so their files need only the difference.
+#[derive(Clone)]
+struct FlushedBase {
+    branch: BranchId,
+    /// As it was before, without its files, because these can't be deleted while this lists them.
+    state: State,
+    file: FileId,
+    /// Bytes in the files since the last one with all records.
+    differences: u64,
 }
 
 struct Queued {
@@ -730,12 +754,13 @@ struct Planning {
 struct Rewriting {
     started: Instant,
     /// Returns how long the saved state is, too.
-    thread: JoinHandle<Result<(WrittenLog, u64)>>,
+    thread: JoinHandle<Result<WrittenLog>>,
 }
 
 impl Writer {
     fn run(mut self, mut queue: mpsc::UnboundedReceiver<Command>) {
         self.start_merge();
+        self.start_flush();
         // Else the log of a server that is stopped before its first write would only ever grow.
         self.start_rewrite();
         while !self.stop.load(SeqCst) {
@@ -800,6 +825,11 @@ impl Writer {
         }
         self.start_flush();
         while self.must_wait() {
+            self.finish_flush();
+            self.start_flush();
+        }
+        // Only once, else a write could wait for the files of many branches.
+        if self.branches.memory.used() > self.options.max_recent_memory * 2 {
             self.finish_flush();
             self.start_flush();
         }
@@ -1069,34 +1099,83 @@ impl Writer {
         let Some(flushing) = &self.flushing else {
             return false;
         };
+        let is_state = flushing.what == Flushed::State;
         self.due.len() > MAX_DUE_BRANCHES
-            || self.has_outgrown(flushing)
+            || (is_state && self.has_outgrown(flushing))
             || self
                 .due
                 .iter()
-                .any(|id| *id != flushing.branch && self.is_due(*id, MAX_OVERDUE))
+                .any(|id| !(is_state && *id == flushing.branch) && self.is_due(*id, MAX_OVERDUE))
     }
 
-    /// Starts writing the recent records of a branch to a data file, if that is due and no
-    /// other file is being written. Changes go on meanwhile.
+    /// The next branch with enough recent records for a data file, or else what frees memory if
+    /// there is too little left.
+    fn next_flush(&mut self) -> Option<(BranchId, Flushed)> {
+        while let Some(id) = self.due.pop_first() {
+            if self.is_due(id, 1) {
+                return Some((id, Flushed::State));
+            }
+        }
+        let max = self.options.max_recent_memory;
+        let used = self.branches.memory.used();
+        if used <= max {
+            self.not_worth_flushing = None;
+            return None;
+        }
+        // Looking for something goes through all branches, so not on every write.
+        if let Some(before) = &mut self.not_worth_flushing {
+            *before = used.min(*before);
+            if used - *before < max / 64 {
+                return None;
+            }
+        }
+        // Readers may hold the memory. Writing ever smaller files wouldn't free it.
+        let next = self.branches.pick_flush(max / 65536);
+        self.not_worth_flushing = next.is_none().then_some(used);
+        if next.is_none() {
+            self.flushed_base = None;
+        }
+        next
+    }
+
+    /// What the file for `state` can build on, so that it doesn't need all records again.
+    fn flush_after(&self, state: &State) -> Option<FlushedBase> {
+        let mut after = self.flushed_base.clone()?;
+        // Else it was deleted, merged or refreshed.
+        if self.branches.base_flush(after.branch) != Some(after.file) {
+            return None;
+        }
+        let bytes = |records: Vec<&Record>| records.into_iter().map(size).sum::<u64>();
+        after.differences += bytes(state.records_after(&after.state)?);
+        (after.differences <= bytes(state.recent_records())).then_some(after)
+    }
+
+    /// Starts writing recent records of a branch to a data file, if that is due and no other
+    /// file is being written. Changes go on meanwhile.
     fn start_flush(&mut self) {
         while self.flushing.is_none() && self.flush_pause == 0 {
-            let Some(id) = self.due.pop_first() else {
+            let Some((id, what)) = self.next_flush() else {
                 return;
             };
-            if !self.is_due(id, 1) {
-                continue;
-            }
-            let Some(state) = self.branches.by_id(id).map(|branch| branch.state.clone()) else {
+            let Some(state) = self.branches.by_id(id).map(|branch| match what {
+                Flushed::State => branch.state.clone(),
+                Flushed::Base => branch.base.clone(),
+            }) else {
                 continue;
             };
             let file = self.new_file_id();
-            let (folder, commands, records) =
-                (self.folder.clone(), self.commands.clone(), state.clone());
+            let after = match what {
+                Flushed::State => None,
+                Flushed::Base => self.flush_after(&state),
+            };
+            let (folder, commands) = (self.folder.clone(), self.commands.clone());
+            let (records, earlier) = (state.clone(), after.clone());
             let thread = thread::Builder::new()
                 .name("flush".to_string())
                 .spawn(move || {
-                    let table = write_table(&folder, file, records.recent_records());
+                    let on_top = earlier.and_then(|after| records.records_after(&after.state));
+                    let on_top = on_top.unwrap_or_else(|| records.recent_records());
+                    let table = write_table(&folder, file, on_top);
                     let _ = commands.send(Command::Flushed(file));
                     table
                 });
@@ -1105,8 +1184,10 @@ impl Writer {
                     self.flushing = Some(Flushing {
                         branch: id,
                         file,
+                        what,
                         state,
                         is_obsolete: false,
+                        after,
                         thread,
                     })
                 }
@@ -1126,6 +1207,9 @@ impl Writer {
             Ok(table) => DataFile::from(table),
             Err(e) => return self.flush_failed(id, e),
         };
+        if flushing.what == Flushed::Base {
+            return self.finish_base(file, id, flushing.state, flushing.after);
+        }
         if flushing.is_obsolete {
             file.delete();
             if self.is_due(id, 1) {
@@ -1151,6 +1235,41 @@ impl Writer {
         if self.is_due(id, 1) {
             self.due.insert(id);
         }
+    }
+
+    fn finish_base(
+        &mut self,
+        file: DataFile,
+        id: BranchId,
+        state: State,
+        after: Option<FlushedBase>,
+    ) {
+        let branches = self.branches.based_on(&state);
+        let after_is_gone = after
+            .as_ref()
+            .is_some_and(|after| self.branches.base_flush(after.branch) != Some(after.file));
+        if branches.is_empty() || after_is_gone {
+            // Merged, refreshed or deleted in the meantime.
+            return file.delete();
+        }
+        let mut batch = self.new_batch();
+        let entry = Entry::FlushBase {
+            branches: branches.clone(),
+            after: after.as_ref().map(|after| after.branch),
+            file: file.id,
+        };
+        let flushed = FlushedBase {
+            branch: branches[0],
+            state: state.without_files(),
+            file: file.id,
+            differences: after.map_or(0, |after| after.differences),
+        };
+        batch.branches.add_file(Arc::new(file));
+        if let Err(e) = batch.add(entry).and_then(|_| self.commit(batch)) {
+            return self.flush_failed(id, e);
+        }
+        self.flushed_base = Some(flushed);
+        self.check_for_merges.extend(branches);
     }
 
     /// Nothing is lost, the records are still in the log. Waits for more writes before trying
@@ -1225,10 +1344,10 @@ impl Writer {
             let thread = thread::Builder::new()
                 .name("log-rewrite".to_string())
                 .spawn(move || {
-                    let written = branches.save(rewrite.max_batches()).and_then(|batches| {
-                        let log = rewrite.run(&batches)?;
-                        Ok((log, batches.iter().map(Vec::len).sum::<usize>() as u64))
-                    });
+                    let state = branches.save(rewrite.max_batches());
+                    // It would keep records in memory that the branches don't have any more.
+                    drop(branches);
+                    let written = state.and_then(|state| rewrite.run(state));
                     let _ = commands.send(Command::Rewritten);
                     written
                 })?;
@@ -1244,7 +1363,8 @@ impl Writer {
         let Some(Rewriting { started, thread }) = self.rewriting.take() else {
             return;
         };
-        let replaced = joined(thread.join()).and_then(|(log, state_len)| {
+        let replaced = joined(thread.join()).and_then(|log| {
+            let state_len = log.state_len();
             self.wal.finish_rewrite(log)?;
             Ok(state_len)
         });
@@ -1448,6 +1568,7 @@ mod tests {
     const RECOVER: Options = Options {
         max_recent_records: 1000,
         max_recent_bytes: 1024 * 1024,
+        max_recent_memory: 1024 * 1024,
         max_log_growth: 1024 * 1024,
         max_open_files: 128,
         max_quick_merge: 1000,
@@ -1695,7 +1816,7 @@ mod tests {
             let batches = engine.branches.read().unwrap().save(max).unwrap();
             assert_eq!(batches.len() as u64, max);
             fs::remove_file(&log).unwrap();
-            Wal::create(&log, &batches).unwrap();
+            Wal::create(&log, batches).unwrap();
             assert_eq!(crate::check_store(&saved).unwrap().branches, 2);
         }
         assert!(starts.len() > 6, "only {} batches", starts.len());
@@ -1897,6 +2018,7 @@ mod tests {
     const SMALL: Options = Options {
         max_recent_records: 20,
         max_recent_bytes: 2_000,
+        max_recent_memory: 20_000,
         max_log_growth: 3_000,
         max_open_files: 3,
         max_quick_merge: 10,
@@ -2153,6 +2275,82 @@ mod tests {
         ids.sort_by_key(|id| format!("{}.sst", id));
         let expected: Vec<String> = ids.iter().map(|id| format!("{}.sst", id)).collect();
         assert_eq!(data_files(dir).into_keys().collect::<Vec<_>>(), expected);
+    }
+
+    /// Main goes on after each branch, so each keeps records that no other one has.
+    #[tokio::test]
+    async fn many_branches_together_stay_within_the_memory_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        const FEW: Options = Options {
+            max_recent_records: 100,
+            max_recent_bytes: 1024 * 1024,
+            max_recent_memory: 100_000,
+            max_log_growth: 50_000,
+            max_open_files: 100,
+            max_quick_merge: 10,
+            recover: false,
+        };
+        let engine = LsmEngine::open_with(dir.path(), FEW).unwrap();
+        let mut model = empty_model();
+        let main = engine.branch(BranchName::main());
+        for i in 0..200 {
+            for j in 0..7 {
+                let key = format!("k{:02}", (i * 7 + j) % 60);
+                let value = Value::from(format!("{} {}", i, j).as_str());
+                main.put(to_key(key.clone()), value.clone()).await.unwrap();
+                let main = model.get_mut(&BranchName::main()).unwrap();
+                main.values.insert(key, value);
+            }
+            let name = named(&format!("b{:03}", i));
+            main.create_branch(name.clone()).await.unwrap();
+            let values = model[&BranchName::main()].values.clone();
+            let created = ModelBranch {
+                parent: Some(u64::MAX),
+                values: values.clone(),
+                base: values,
+                id: i,
+            };
+            model.insert(name.clone(), created);
+            if i % 3 == 0 {
+                let key = format!("k{:02}", i % 60);
+                let value = Value::from("own");
+                let branch = engine.branch(name.clone());
+                branch
+                    .put(to_key(key.clone()), value.clone())
+                    .await
+                    .unwrap();
+                model.get_mut(&name).unwrap().values.insert(key, value);
+            }
+            let used = engine.branches.read().unwrap().memory.used();
+            assert!(used < 250_000, "{} after {} branches", used, i);
+        }
+        engine.settle().await;
+        let used = engine.branches.read().unwrap().memory.used();
+        assert!(used <= 100_000, "{}", used);
+        check(&engine, &model).await;
+        check_files(&engine, dir.path()).await;
+        let written: u64 = data_files(dir.path())
+            .values()
+            .map(|f| f.len() as u64)
+            .sum();
+        println!(
+            "{} files, {} bytes, {} in memory",
+            data_files(dir.path()).len(),
+            written,
+            used
+        );
+
+        drop(main);
+        drop(engine);
+        let engine = LsmEngine::open_with(dir.path(), FEW).unwrap();
+        check(&engine, &model).await;
+        for name in model.keys().filter(|name| **name != BranchName::main()) {
+            engine
+                .branch(name.clone())
+                .refresh(OnConflict::UseBranch)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
