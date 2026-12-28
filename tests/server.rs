@@ -7,10 +7,13 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod client;
+
+use client::command;
 use openssl::ssl::{SslConnector, SslMethod};
 use tempfile::TempDir;
 
-fn command(dir: &Path) -> Command {
+fn server_command(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
     command
         .env("TORTOISE_ADDR", "127.0.0.1:0")
@@ -35,7 +38,7 @@ impl Server {
     }
 
     fn start_in(dir: TempDir, settings: &[(&str, &str)]) -> Server {
-        let mut process = command(dir.path())
+        let mut process = server_command(dir.path())
             .envs(settings.iter().copied())
             .spawn()
             .unwrap();
@@ -79,12 +82,10 @@ impl Server {
         )))
     }
 
-    fn request(&self, method: &str, path: &str, body: &str) -> String {
-        let length = body.len();
-        read(self.send(&format!(
-            "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
-             Content-Length: {length}\r\n\r\n{body}"
-        )))
+    /// Sends commands on a connection of their own, and returns all of the answers.
+    fn commands(&self, commands: &[&[&str]]) -> String {
+        let commands: Vec<_> = commands.iter().map(|parts| command(parts)).collect();
+        read(self.send_resp(&(commands.concat() + &command(&["QUIT"]))))
     }
 
     fn signal(&self, name: &str) {
@@ -129,35 +130,26 @@ fn read_some(stream: &mut TcpStream) -> String {
 const PING: &str = "*1\r\n$4\r\nPING\r\n";
 
 /// A write whose client has sent only the first of the two bytes of the value.
-const HALF_A_WRITE: &str = "PUT /kv/slow HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\
-                            Connection: close\r\n\r\na";
+const HALF_A_WRITE: &str = "*3\r\n$3\r\nSET\r\n$4\r\nslow\r\n$2\r\na";
 
 #[test]
-fn metrics_describe_requests_without_naming_keys_or_branches() {
+fn metrics_describe_commands_without_naming_keys_or_branches() {
     let server = Server::start(&[]);
     assert!(server.get("/health").starts_with("HTTP/1.1 200"));
-    read(server.send(
-        "PUT /branches/secret-branch HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
-         Content-Length: 0\r\n\r\n",
-    ));
-    server.get("/branches/secret-branch/kv/secret-key");
-    server.get("/secret-path");
-    let mut resp =
-        server.send_resp("*2\r\n$3\r\nget\r\n$10\r\nsecret-key\r\n*1\r\n$14\r\nsecret-command\r\n");
-    let mut answers = String::new();
-    while !answers.contains("-ERR") {
-        answers += &read_some(&mut resp);
-    }
+    server.commands(&[
+        &["BRANCH.CREATE", "secret-branch"],
+        &["BRANCH.USE", "secret-branch"],
+        &["get", "secret-key"],
+        &["secret-command"],
+    ]);
+    let mut idle = server.send_resp(PING);
+    assert_eq!(read_some(&mut idle), "+PONG\r\n");
 
     let metrics = server.get("/metrics");
     for line in [
-        r#"tortoise_http_requests_total{method="GET",route="/health",status="200"} 1"#,
-        r#"tortoise_http_requests_total{method="PUT",route="/branches/{branch}",status="201"} 1"#,
-        r#"tortoise_http_requests_total{method="GET",route="none",status="404"} 1"#,
         r#"tortoise_resp_commands_total{command="GET",result="ok"} 1"#,
         r#"tortoise_resp_commands_total{command="unknown",result="ERR"} 1"#,
         r#"tortoise_resp_command_seconds_count{command="GET"} 1"#,
-        "tortoise_resp_connections 1",
         "tortoise_branches 2",
         "tortoise_writable 1",
         "tortoise_log_write_seconds_count 1",
@@ -168,27 +160,65 @@ fn metrics_describe_requests_without_naming_keys_or_branches() {
 }
 
 #[test]
-fn stopping_finishes_a_request_and_does_not_wait_for_idle_clients() {
+fn silent_clients_do_not_hold_up_the_health_check() {
+    rlimit::increase_nofile_limit(4096).unwrap();
+    let server = Server::start(&[]);
+    // More than the server lets in at once.
+    let silent: Vec<_> = (0..1100)
+        .map(|i| server.send(if i % 2 == 0 { "" } else { "GET /hea" }))
+        .collect();
+    let started = Instant::now();
+    assert!(server.get("/health").starts_with("HTTP/1.1 200"));
+    // The health check of the container image waits for 3 seconds.
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(2500), "{took:?}");
+    drop(silent);
+}
+
+#[test]
+fn http_only_serves_monitoring() {
+    let admin = "an-admin-token-for-tests";
+    let server = Server::start(&[("TORTOISE_ADMIN_TOKEN", admin)]);
+    let login: &[&str] = &["AUTH", admin];
+    let made = server.commands(&[login, &["TOKEN.CREATE", "main", "write"]]);
+    let one_branch = made
+        .split("\r\n")
+        .find(|part| part.starts_with("tortoise_"));
+    let get = |path: &str, token: &str| {
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+             Authorization: Bearer {token}\r\n\r\n"
+        );
+        read(server.send(&request))[9..12].to_string()
+    };
+    assert_eq!(server.get("/health")[9..12], *"200");
+    assert_eq!(server.get("/metrics")[9..12], *"401");
+    assert_eq!(get("/metrics", "wrong"), "401");
+    assert_eq!(get("/metrics", one_branch.unwrap()), "403");
+    assert_eq!(get("/metrics", admin), "200");
+    for path in ["/kv", "/kv/a", "/branches", "/tokens", "/backups"] {
+        assert_eq!(get(path, admin), "404", "{path}");
+    }
+}
+
+#[test]
+fn stopping_finishes_a_command_and_does_not_wait_for_idle_clients() {
     for signal in ["-TERM", "-INT"] {
         let mut server = Server::start(&[]);
-        let mut idle = server.send("GET /health HTTP/1.1\r\nHost: test\r\n\r\n");
-        assert!(read_some(&mut idle).starts_with("HTTP/1.1 200"));
-        let mut slow = server.send(HALF_A_WRITE);
-        let mut idle_resp = server.send_resp(PING);
-        assert_eq!(read_some(&mut idle_resp), "+PONG\r\n");
-        let mut slow_resp = server.send_resp("*3\r\n$3\r\nSET\r\n$1\r\na\r\n$2\r\na");
+        let mut idle_http = server.send("GET /health HTTP/1.1\r\nHost: test\r\n\r\n");
+        assert!(read_some(&mut idle_http).starts_with("HTTP/1.1 200"));
+        let mut idle = server.send_resp(PING);
+        assert_eq!(read_some(&mut idle), "+PONG\r\n");
+        let mut slow = server.send_resp(HALF_A_WRITE);
         std::thread::sleep(Duration::from_millis(300));
 
         server.signal(signal);
         std::thread::sleep(Duration::from_millis(300));
         assert!(TcpStream::connect(&server.address).is_err());
         assert!(TcpStream::connect(&server.resp_address).is_err());
-        assert_eq!(read(idle_resp), "");
-        slow_resp.write_all(b"b\r\n").unwrap();
-        assert_eq!(read(slow_resp), "+OK\r\n");
-        slow.write_all(b"b").unwrap();
-        let response = read(slow);
-        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+        assert_eq!(read(idle), "");
+        slow.write_all(b"b\r\n").unwrap();
+        assert_eq!(read(slow), "+OK\r\n");
 
         let answered = Instant::now();
         assert!(server.wait());
@@ -200,7 +230,10 @@ fn stopping_finishes_a_request_and_does_not_wait_for_idle_clients() {
 #[test]
 fn stops_even_if_nobody_reads_its_output() {
     let dir = tempfile::tempdir().unwrap();
-    let mut process = command(dir.path()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut process = server_command(dir.path())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let log = BufReader::new(process.stdout.take().unwrap()).lines();
     let listening = log.filter(|line| line.as_ref().unwrap().contains("://"));
     assert_eq!(listening.take(2).count(), 2);
@@ -219,8 +252,7 @@ fn stops_even_if_nobody_reads_its_output() {
 #[test]
 fn a_second_signal_stops_at_once() {
     let mut server = Server::start(&[]);
-    let _slow = server.send(HALF_A_WRITE);
-    let _slow_resp = server.send_resp("*1\r\n");
+    let _slow = server.send_resp(HALF_A_WRITE);
     std::thread::sleep(Duration::from_millis(300));
     server.signal("-INT");
     std::thread::sleep(Duration::from_millis(300));
@@ -228,56 +260,6 @@ fn a_second_signal_stops_at_once() {
     server.signal("-INT");
     server.wait();
     assert!(started.elapsed() < Duration::from_secs(3));
-}
-
-#[test]
-fn refuses_requests_above_the_limit_but_still_reports_its_health() {
-    let server = Server::start(&[("TORTOISE_MAX_REQUESTS", "1")]);
-    let mut slow = server.send(HALF_A_WRITE);
-    std::thread::sleep(Duration::from_millis(300));
-
-    let refused = server.get("/kv/a").to_lowercase();
-    assert!(refused.starts_with("http/1.1 503"), "{refused}");
-    assert!(refused.contains("retry-after: 1"), "{refused}");
-    assert!(server.get("/health").starts_with("HTTP/1.1 200"));
-    assert!(server
-        .get("/metrics")
-        .contains(r#"method="GET",route="/kv/{key:.+}",status="503"} 1"#));
-
-    slow.write_all(b"b").unwrap();
-    assert!(read(slow).starts_with("HTTP/1.1 204"));
-    assert!(server.get("/kv/slow").ends_with("ab"));
-}
-
-#[test]
-fn requests_without_a_token_take_no_place_and_health_stays_open() {
-    let server = Server::start(&[
-        ("TORTOISE_ADMIN_TOKEN", "an-admin-token-for-tests"),
-        ("TORTOISE_MAX_REQUESTS", "1"),
-    ]);
-    // Answered without waiting for the rest of the body.
-    let mut slow = server.send(HALF_A_WRITE);
-    assert!(read_some(&mut slow).starts_with("HTTP/1.1 401"));
-    // The paths that need no token don't wait for a body either.
-    let open = ["/", "/health"].map(|path| {
-        let request = HALF_A_WRITE.replace("PUT /kv/slow", &format!("POST {path}"));
-        let mut slow = server.send(&request);
-        assert!(!read_some(&mut slow).starts_with("HTTP/1.1 408"), "{path}");
-        slow
-    });
-    let admin = "GET /kv HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
-                 Authorization: Bearer an-admin-token-for-tests\r\n\r\n";
-    assert!(read(server.send(admin)).starts_with("HTTP/1.1 200"));
-    drop(open);
-    assert!(server.get("/health").starts_with("HTTP/1.1 200"));
-    for path in ["/metrics", "/kv/a", "/tokens", "/no-such-path"] {
-        assert!(server.get(path).starts_with("HTTP/1.1 401"), "{path}");
-    }
-    let metrics = read(server.send(
-        "GET /metrics HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
-         Authorization: Bearer an-admin-token-for-tests\r\n\r\n",
-    ));
-    assert!(metrics.starts_with("HTTP/1.1 200"), "{metrics}");
 }
 
 /// Makes a certificate for `localhost` and its key, and returns their paths.
@@ -346,20 +328,22 @@ fn a_backup_can_be_checked_and_started() {
     let backups = tempfile::tempdir().unwrap();
     let setting = [("TORTOISE_BACKUP_DIR", backups.path().to_str().unwrap())];
     let server = Server::start(&setting);
-    server.request("PUT", "/kv/a", "before");
-    server.request("PUT", "/branches/b", "");
-    server.request("PUT", "/branches/b/kv/a", "in b");
-    let made = server.request("POST", "/backups", "");
-    assert!(made.starts_with("HTTP/1.1 201"), "{made}");
-    let made: serde_json::Value =
-        serde_json::from_str(made.split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(made["branches"], 2);
-    server.request("PUT", "/kv/a", "after");
-    let name = made["name"].as_str().unwrap();
+    let made = server.commands(&[
+        &["SET", "a", "before"],
+        &["BRANCH.CREATE", "b"],
+        &["BRANCH.USE", "b"],
+        &["SET", "a", "in b"],
+        &["BACKUP.CREATE"],
+    ]);
+    assert!(made.contains("$8\r\nbranches\r\n:2\r\n"), "{made}");
+    let name = made.split("$4\r\nname\r\n").nth(1).unwrap();
+    let name = name.split("\r\n").nth(1).unwrap();
     // As a crash would leave it.
     std::fs::create_dir(backups.path().join("unfinished.partial")).unwrap();
-    let listed = server.request("GET", "/backups", "");
-    assert!(listed.ends_with(&format!(r#"{{"items":[{{"name":"{name}"}}]}}"#)));
+    let listed = server.commands(&[&["SET", "a", "after"], &["BACKUP.LIST"]]);
+    let length = name.len();
+    let expected = format!("+OK\r\n*1\r\n${length}\r\n{name}\r\n+OK\r\n");
+    assert_eq!(listed, expected);
 
     let backup = backups.path().join(name);
     assert!(check(&backup));
@@ -370,9 +354,10 @@ fn a_backup_can_be_checked_and_started() {
         std::fs::copy(backup.join(file), copy.path().join(file)).unwrap();
     }
     let restored = Server::start_in(copy, &[]);
-    assert!(restored.get("/kv/a").ends_with("before"));
-    assert!(restored.get("/branches/b/kv/a").ends_with("in b"));
-    assert!(server.get("/kv/a").ends_with("after"));
+    let both: &[&[&str]] = &[&["GET", "a"], &["BRANCH.USE", "b"], &["GET", "a"]];
+    let values = restored.commands(both);
+    assert_eq!(values, "$6\r\nbefore\r\n+OK\r\n$4\r\nin b\r\n+OK\r\n");
+    assert!(server.commands(&[&["GET", "a"]]).contains("after"));
 
     let log = backup.join("wal.log");
     let mut bytes = std::fs::read(&log).unwrap();
@@ -385,9 +370,8 @@ fn a_backup_can_be_checked_and_started() {
 #[test]
 fn backups_need_a_folder() {
     let server = Server::start(&[]);
-    for method in ["GET", "POST"] {
-        let response = server.request(method, "/backups", "");
-        assert!(response.starts_with("HTTP/1.1 409"), "{response}");
-        assert!(response.contains("TORTOISE_BACKUP_DIR"));
+    for command in ["BACKUP.LIST", "BACKUP.CREATE"] {
+        let answer = server.commands(&[&[command]]);
+        assert!(answer.starts_with("-ERR") && answer.contains("TORTOISE_BACKUP_DIR"));
     }
 }

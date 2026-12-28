@@ -21,29 +21,29 @@ wait_until_healthy() {
     exit 1
 }
 
-# Runs curl inside the container, so the test needs no free port.
-request() {
-    docker exec "$name" curl -fsS -H "Authorization: Bearer $token" \
-        "http://127.0.0.1:8088$1" "${@:2}"
+# Sends each line of the input as a command, and prints the answers on one line. There is no Redis
+# client in the image, but bash can open a connection itself.
+commands() {
+    (echo "AUTH $token" && cat && echo QUIT) | docker exec --interactive "$name" bash -c '
+        exec 3<> /dev/tcp/127.0.0.1/8089
+        while read -r -a words; do
+            printf "*%d\r\n" "${#words[@]}"
+            for word in "${words[@]}"; do printf "$%d\r\n%s\r\n" "${#word}" "$word"; done
+        done >&3
+        timeout 5 cat <&3' | tr -d '\r' | tr '\n' ' '
+}
+
+expect() {
+    if [ "$1" != "$2" ]; then
+        echo "Expected \"$2\" but got \"$1\"" >&2
+        exit 1
+    fi
 }
 
 docker run --detach --name "$name" --volume "$name:/data" \
     --env TORTOISE_ADMIN_TOKEN="$token" "$1" > /dev/null
 wait_until_healthy
-request /kv/a -X PUT -d saved
-
-# There is no Redis client in the image, but bash can open a connection itself.
-answer=$(docker exec "$name" bash -c '
-    exec 3<> /dev/tcp/127.0.0.1/8089
-    printf "AUTH %s\nGET a\nQUIT\n" "$1" | while read -r -a words; do
-        printf "*%d\r\n" "${#words[@]}"
-        for word in "${words[@]}"; do printf "$%d\r\n%s\r\n" "${#word}" "$word"; done
-    done >&3
-    timeout 5 cat <&3' - "$token" | tr -d '\r' | tr '\n' ' ')
-if [ "$answer" != '+OK $5 saved +OK ' ]; then
-    echo "Unexpected answer to a Redis client: $answer" >&2
-    exit 1
-fi
+expect "$(echo "SET a saved" | commands)" "+OK +OK +OK "
 
 docker stop "$name" > /dev/null
 code=$(docker inspect --format '{{.State.ExitCode}}' "$name")
@@ -55,5 +55,5 @@ fi
 
 docker start "$name" > /dev/null
 wait_until_healthy
-[ "$(request /kv/a)" = saved ]
+expect "$(echo "GET a" | commands)" "+OK \$5 saved +OK "
 echo "The container works"

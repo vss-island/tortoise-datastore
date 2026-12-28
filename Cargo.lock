@@ -1402,7 +1402,6 @@ dependencies = [
  "imbl",
  "libc",
  "openssl",
- "percent-encoding",
  "prometheus",
  "rand",
  "rlimit",

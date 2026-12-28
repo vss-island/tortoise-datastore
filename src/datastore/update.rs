@@ -4,8 +4,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
-
 use super::{Record, Value};
 use crate::error::DatastoreError;
 use crate::Result;
@@ -15,8 +13,7 @@ use crate::Result;
 ///
 /// Within a branch the timestamps of a key only go up. The checksum is for versions from
 /// elsewhere, such as another branch, that happen to have the same timestamp.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Version {
     timestamp: u128,
     checksum: u32,
@@ -25,12 +22,6 @@ pub struct Version {
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:x}-{:08x}", self.timestamp, self.checksum)
-    }
-}
-
-impl From<Version> for String {
-    fn from(version: Version) -> String {
-        version.to_string()
     }
 }
 
@@ -48,14 +39,6 @@ impl FromStr for Version {
         parse()
             .filter(|version| version.to_string() == text)
             .ok_or(DatastoreError::InvalidVersion)
-    }
-}
-
-impl TryFrom<String> for Version {
-    type Error = DatastoreError;
-
-    fn try_from(text: String) -> Result<Version> {
-        text.parse()
     }
 }
 
@@ -146,7 +129,7 @@ pub enum Updated {
     Refused(Vec<KeyVersion>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyVersion {
     pub key: String,
     /// `None` if the key doesn't exist.

@@ -8,7 +8,6 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
@@ -141,7 +140,7 @@ pub enum Merged {
 }
 
 /// The values of a key that both branches changed. `None` means that the key doesn't exist.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
     pub key: String,
     /// When the branch was made or last merged.
