@@ -621,7 +621,7 @@ struct Writer {
     merging: Option<JoinHandle<()>>,
     /// Large merges of branches, and those that wait for their turn.
     planning: Vec<Planning>,
-    waiting: VecDeque<MergeRequest>,
+    waiting: VecDeque<(u64, MergeRequest)>,
     /// Branches whose list of files may have become too long.
     check_for_merges: Vec<u64>,
     commands: mpsc::UnboundedSender<Command>,
@@ -775,11 +775,18 @@ impl Writer {
                 batch.answer(answer, outcome);
             }
             Command::Merge(request) => {
-                if self.must_plan(batch, &request.name) {
-                    self.waiting.push_back(request);
-                } else {
-                    let outcome = merge(batch, &request.name, request.on_conflict);
-                    batch.answer(request.answer, outcome);
+                // From here on by number, because the branch could be deleted and another one
+                // made with its name while this waits.
+                let found = batch.branches.find(&request.name).cloned();
+                match found {
+                    Ok(branch) if self.must_plan(&branch) => {
+                        self.waiting.push_back((branch.id, request));
+                    }
+                    Ok(branch) => {
+                        let outcome = merge(batch, branch.id, &request);
+                        batch.answer(request.answer, outcome);
+                    }
+                    Err(e) => batch.answer(request.answer, Err(e)),
                 }
             }
             Command::Planned(branch, plan) => {
@@ -879,32 +886,32 @@ impl Writer {
 
     /// Whether a merge would hold up writes for long, or has to wait for one that is on its way,
     /// because that changes what the branch is compared with.
-    fn must_plan(&self, batch: &Batch, name: &str) -> bool {
-        let planned = self.planning.iter().map(|planning| &planning.request);
-        planned.chain(&self.waiting).any(|other| other.name == name)
-            || batch.branches.find(name).is_ok_and(|branch| {
-                branch
-                    .state
-                    .is_far_from(&branch.base, self.options.max_quick_merge)
-            })
+    fn must_plan(&self, branch: &BranchData) -> bool {
+        self.planning
+            .iter()
+            .any(|planning| planning.branch == branch.id)
+            || self.waiting.iter().any(|(id, _)| *id == branch.id)
+            || branch
+                .state
+                .is_far_from(&branch.base, self.options.max_quick_merge)
     }
 
     /// Starts to work out what large merges change. Changes go on meanwhile.
     fn start_plans(&mut self) {
         while self.planning.len() < MAX_PLANS {
-            let planned = |name: &str| self.planning.iter().any(|p| p.request.name == name);
-            let next = self.waiting.iter().position(|next| !planned(&next.name));
-            let Some(request) = next.and_then(|i| self.waiting.remove(i)) else {
+            let planned = |id: u64| self.planning.iter().any(|p| p.branch == id);
+            let next = self.waiting.iter().position(|(id, _)| !planned(*id));
+            let Some((id, request)) = next.and_then(|i| self.waiting.remove(i)) else {
                 return;
             };
-            let (branch, parent) = match to_merge(&self.branches, &request.name) {
+            let (branch, parent) = match to_merge(&self.branches, id, &request.name) {
                 Ok(found) => found,
                 Err(e) => {
                     drop(request.answer.send(Err(e)));
                     continue;
                 }
             };
-            let (id, parent_id) = (branch.id, parent.id);
+            let parent_id = parent.id;
             let (on_conflict, stop) = (request.on_conflict, self.stop.clone());
             let commands = self.commands.clone();
             let thread = thread::Builder::new()
@@ -965,7 +972,10 @@ impl Writer {
         };
         self.due.len() > MAX_DUE_BRANCHES
             || self.has_outgrown(flushing)
-            || self.due.iter().any(|id| self.is_due(*id, MAX_OVERDUE))
+            || self
+                .due
+                .iter()
+                .any(|id| *id != flushing.branch && self.is_due(*id, MAX_OVERDUE))
     }
 
     /// Starts writing the recent records of a branch to a data file, if that is due and no
@@ -1198,21 +1208,27 @@ fn create(batch: &Batch, name: String, parent: &str) -> Outcome<()> {
     Ok(((), Some(Entry::Create { id, name, parent })))
 }
 
-fn merge(batch: &mut Batch, name: &str, on_conflict: OnConflict) -> Outcome<Merged> {
-    let (branch, parent) = to_merge(&batch.branches, name)?;
+fn merge(batch: &mut Batch, id: u64, request: &MergeRequest) -> Outcome<Merged> {
+    let (branch, parent) = to_merge(&batch.branches, id, &request.name)?;
     let plan = MergePlan::new(
         &branch.state,
         &branch.base,
         &parent.state,
-        on_conflict,
+        request.on_conflict,
         &AtomicBool::new(false),
     )?;
     Ok(to_entry(batch, plan, &branch))
 }
 
-/// The branch with this name and its parent.
-fn to_merge(branches: &Branches, name: &str) -> Result<(Arc<BranchData>, Arc<BranchData>)> {
-    let branch = branches.find(name)?;
+/// The branch with this number and its parent. The name is for errors.
+fn to_merge(
+    branches: &Branches,
+    id: u64,
+    name: &str,
+) -> Result<(Arc<BranchData>, Arc<BranchData>)> {
+    let branch = branches
+        .by_id(id)
+        .ok_or_else(|| DatastoreError::NoBranch(name.to_string()))?;
     if branch.id == MAIN {
         return Err(DatastoreError::MainBranch);
     }
@@ -1230,11 +1246,7 @@ fn finish_plan(
     id: u64,
     mut touched: Vec<(u64, String)>,
 ) -> Outcome<Merged> {
-    let (branch, parent) = to_merge(&batch.branches, name)?;
-    if branch.id != id {
-        // The branch was deleted, and this is a new one with the same name.
-        return Err(DatastoreError::NoBranch(name.to_string()));
-    }
+    let (branch, parent) = to_merge(&batch.branches, id, name)?;
     touched.extend(batch.touched.iter().cloned());
     touched.retain(|(written, key)| *written == id || (*written == parent.id && plan.has(key)));
     let keys: BTreeSet<String> = touched.into_iter().map(|(_, key)| key).collect();
@@ -2019,6 +2031,54 @@ mod tests {
                 let found = read(&engine, &format!("{}-{}", writer, key)).await;
                 assert_eq!(found, Some(last.to_string()));
             }
+        }
+    }
+
+    /// Merges wait here because others take both places.
+    #[tokio::test]
+    async fn a_waiting_merge_never_merges_a_later_branch_of_the_same_name() {
+        let options = Options {
+            max_recent_records: 100_000,
+            max_quick_merge: 10,
+            ..Options::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+        let main = engine.main();
+        let fill = |branch: Branch, count: usize| async move {
+            for i in 0..count.div_ceil(1000) {
+                let keys = (0..count.min(1000)).map(|j| (format!("{}-{}", i, j), Some("v".into())));
+                let update = Update {
+                    changes: keys.collect(),
+                    ..Update::default()
+                };
+                branch.update(update).await.unwrap();
+            }
+        };
+        for name in ["one", "two"] {
+            fill(main.create_branch(name).await.unwrap(), 20_000).await;
+        }
+        for same in [false, true] {
+            // Waits for the two others, or for an earlier merge of the same branch.
+            let first = if same { "x" } else { "one" };
+            let x = main.create_branch("x").await.unwrap();
+            fill(x.clone(), if same { 20_000 } else { 100 }).await;
+            let (one, two) = (engine.branch(first), engine.branch("two"));
+            let (_, _, merged, dropped, created, written) = tokio::join!(
+                one.merge(OnConflict::Fail),
+                two.merge(OnConflict::Fail),
+                x.merge(OnConflict::Fail),
+                x.drop_branch(),
+                main.create_branch("x"),
+                x.put("unasked".into(), "v".into()),
+            );
+            dropped.unwrap();
+            created.unwrap();
+            written.unwrap();
+            assert!(matches!(merged, Err(DatastoreError::NoBranch(_))));
+            engine.settle().await;
+            assert_eq!(read(&engine, "unasked").await, None);
+            x.drop_branch().await.unwrap();
         }
     }
 
