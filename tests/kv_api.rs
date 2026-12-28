@@ -5,7 +5,6 @@ use actix_web::{
     App,
 };
 use serde_json::{json, Value};
-use std::fs::{self, File};
 use tempfile::TempDir;
 use tortoise_datastore::{
     delete_key, get_key, get_probe, put_key, scan_keys, update_probe, LsmEngine,
@@ -13,8 +12,6 @@ use tortoise_datastore::{
 
 fn new_store() -> (TempDir, LsmEngine) {
     let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join("sst")).unwrap();
-    File::create(dir.path().join("wal.log")).unwrap();
     let engine = LsmEngine::open(dir.path()).unwrap();
     (dir, engine)
 }
@@ -189,15 +186,7 @@ async fn probe_routes_still_work_and_probes_can_be_deleted() {
         .to_request();
     assert_eq!(call_service(&app, request).await.status(), StatusCode::OK);
 
-    // The probe route answers before its write is applied.
-    let mut response = send!(app, get, "/probe/p1/latest");
-    for _ in 0..100 {
-        if response.status() == StatusCode::OK {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        response = send!(app, get, "/probe/p1/latest");
-    }
+    let response = send!(app, get, "/probe/p1/latest");
     let body: Value = read_body_json(response).await;
     assert_eq!(body["eventId"], "e1");
     assert_eq!(body["eventTransmissionTime"], 1000);

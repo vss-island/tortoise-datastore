@@ -34,6 +34,7 @@ mod index;
 mod lsm;
 mod memtable;
 mod scan;
+mod wal;
 
 pub use self::index::Index;
 pub use self::lsm::LsmEngine;

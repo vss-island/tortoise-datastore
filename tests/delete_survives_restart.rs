@@ -1,15 +1,9 @@
-use std::fs::{self, File};
 use std::ops::Bound;
 use tortoise_datastore::LsmEngine;
 
-// The engine finds its data files relative to the working directory, which the whole process
-// shares, so this test has a file to itself.
 #[actix_web::test]
 async fn deletes_hold_across_flush_and_restart() {
     let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join("sst")).unwrap();
-    File::create(dir.path().join("wal.log")).unwrap();
-    std::env::set_current_dir(dir.path()).unwrap();
 
     let key = |i: usize| format!("k{:04}", i);
     let engine = LsmEngine::open(dir.path()).unwrap();
@@ -48,4 +42,30 @@ async fn check(engine: &LsmEngine, deleted: usize) {
     assert_eq!(records.len(), 1500 - deleted);
     assert_eq!(records[0].key, format!("k{:04}", deleted));
     assert!(records.windows(2).all(|pair| pair[0].key < pair[1].key));
+}
+
+#[actix_web::test]
+async fn an_unsorted_log_with_overwrites_and_deletes_is_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LsmEngine::open(dir.path()).unwrap();
+    for (key, value) in [("c", "1"), ("a", "1"), ("b", "1"), ("c", "2")] {
+        engine.put(key.into(), value.into()).await.unwrap();
+    }
+    engine.delete("a".into()).await.unwrap();
+    engine.delete("b".into()).await.unwrap();
+    engine.put("b".into(), "2".into()).await.unwrap();
+    drop(engine);
+
+    let engine = LsmEngine::open(dir.path()).unwrap();
+    let records = engine
+        .scan(Bound::Unbounded, Bound::Unbounded, 10)
+        .await
+        .unwrap();
+    let found: Vec<_> = records
+        .iter()
+        .map(|r| (r.key.as_str(), r.value.as_deref().unwrap()))
+        .collect();
+    assert_eq!(found, [("b", "2"), ("c", "2")]);
+    // Already deleted before the restart.
+    assert!(!engine.delete("a".into()).await.unwrap());
 }

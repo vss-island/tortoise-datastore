@@ -10,6 +10,9 @@ pub enum DatastoreError {
 
     #[error("Join error")]
     Join(#[from] tokio::task::JoinError),
+
+    #[error("Write failed: {0}")]
+    WriteFailed(String),
 }
 
 pub type Result<T> = std::result::Result<T, DatastoreError>;
