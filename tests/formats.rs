@@ -1,8 +1,9 @@
 //! Stores as earlier versions left them, which every later version has to read.
 //!
 //! Add one for each version that changes what is stored, and never change the ones that are
-//! there. This writes two for the current version, to `tests/formats/NAME` and `NAME-long-log`.
-//! The log of the second has never been shortened, so it has all kinds of changes in it:
+//! there. This writes three for the current version, to `tests/formats/NAME`, `NAME-long-log` and
+//! `NAME-emptied`. The log of the second has never been shortened, so it has all kinds of changes
+//! in it. In the third everything was deleted, which leaves a data file without records:
 //!
 //! ```sh
 //! TORTOISE_FORMAT=NAME cargo test --test formats -- --ignored
@@ -12,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tortoise_datastore::{Edit, LsmEngine, OnConflict, Options, Update};
@@ -90,7 +92,7 @@ async fn reads_the_stores_of_earlier_versions() {
         assert_eq!(contents(&engine).await, expected, "{}", store.display());
         stores += 1;
     }
-    assert!(stores >= 10);
+    assert!(stores >= 11);
 }
 
 #[tokio::test]
@@ -102,7 +104,35 @@ async fn write_stores() {
         max_log_growth: 1 << 30,
         ..options()
     };
-    write(&folder().join(name + "-long-log"), long_log).await;
+    write(&folder().join(format!("{}-long-log", name)), long_log).await;
+    write_emptied(&folder().join(format!("{}-emptied", name))).await;
+}
+
+async fn write_emptied(store: &Path) {
+    assert!(!store.exists(), "never change a store that is there");
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LsmEngine::open_with(dir.path(), options()).unwrap();
+    for i in 0..51 {
+        let value = "v".repeat(1000).into();
+        engine.put(format!("key{:03}", i), value).await.unwrap();
+    }
+    for i in 0..51 {
+        engine.delete(format!("key{:03}", i)).await.unwrap();
+    }
+    // The files are written and merged in the background, until only an empty one is left.
+    let is_emptied = || {
+        let files = fs::read_dir(dir.path().join("sst")).unwrap();
+        let sizes = files.map(|file| file.unwrap().metadata().unwrap().len());
+        sizes.sum::<u64>() < 1000
+    };
+    while !is_emptied() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let expected = contents(&engine).await;
+    drop(engine);
+    copy(dir.path(), store);
+    let expected = serde_json::to_string(&expected).unwrap();
+    fs::write(store.join("expected.json"), expected + "\n").unwrap();
 }
 
 async fn write(store: &Path, options: Options) {
