@@ -1,0 +1,20 @@
+[package]
+name = "tortoise_branches"
+version = "0.1.0"
+edition = "2021"
+
+# Kept out of the server's build on purpose.
+[workspace]
+
+[dependencies]
+crc32fast = "1"
+imbl = "7"
+thiserror = "1"
+
+[dev-dependencies]
+rand = "0.8"
+tempfile = "3"
+
+[[bench]]
+name = "branches"
+harness = false
