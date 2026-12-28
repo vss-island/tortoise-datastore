@@ -1,7 +1,8 @@
 //! What the test asks the server and what it can answer, whatever protocol carries it. To test
-//! another protocol, replace `http.rs`.
+//! another protocol, replace `resp.rs`.
 
 use std::collections::BTreeMap;
+use std::fmt::{self, Debug, Write};
 
 use crate::model::{Change, Conflict, OnConflict, Text};
 
@@ -115,4 +116,32 @@ pub enum Answer {
     IsMain,
     /// Anything else, which is always wrong.
     Unexpected(String),
+}
+
+/// At most `len` characters of what `{:?}` gives. Stops there, because answers can be long and
+/// this is done for each of them.
+pub fn short(value: &impl Debug, len: usize) -> String {
+    let mut short = Short {
+        text: String::new(),
+        left: len,
+    };
+    if write!(short, "{value:?}").is_err() {
+        short.text.push_str("...");
+    }
+    short.text
+}
+
+struct Short {
+    text: String,
+    left: usize,
+}
+
+impl Write for Short {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for c in text.chars() {
+            self.left = self.left.checked_sub(1).ok_or(fmt::Error)?;
+            self.text.push(c);
+        }
+        Ok(())
+    }
 }

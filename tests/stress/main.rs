@@ -33,9 +33,9 @@
 
 mod api;
 mod check;
-mod http;
 mod model;
 mod race;
+mod resp;
 mod server;
 mod worker;
 
@@ -51,8 +51,8 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use api::{Answer, Ask};
 use check::{matching, Problem, SHARED};
-use http::Client;
 use model::{Model, Text, MAIN};
+use resp::Client;
 use server::Server;
 use worker::{common_moment, moment, History, Moment, Worker};
 

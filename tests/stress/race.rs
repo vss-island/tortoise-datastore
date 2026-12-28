@@ -8,9 +8,9 @@ use std::collections::HashSet;
 use std::thread;
 use std::time::Instant;
 
-use crate::api::{Answer, Ask, Failure};
-use crate::http::Client;
+use crate::api::{short, Answer, Ask, Failure};
 use crate::model::{Merge, Model, MAIN};
+use crate::resp::Client;
 
 /// Makes the change in the model, and returns what the answer should be.
 fn apply(ask: &Ask, model: &mut Model) -> Answer {
@@ -79,7 +79,7 @@ pub struct Sent {
 impl Sent {
     fn describe(&self) -> String {
         let answer = self.answer.as_ref().map(|(_, answer)| answer);
-        format!("{:.200?} -> {answer:.100?}", self.ask)
+        format!("{} -> {}", short(&self.ask, 300), short(&answer, 100))
     }
 }
 

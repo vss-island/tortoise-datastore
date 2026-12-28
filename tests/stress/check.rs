@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::api::{Answer, Ask, Failure, Item};
-use crate::http::Client;
+use crate::api::{short, Answer, Ask, Failure, Item};
 use crate::model::{changes, hash_of, Change, Model, Text, MAIN};
+use crate::resp::Client;
 
 /// Keys that all workers change, and their prefix.
 pub const SHARED: &str = "shared/";
@@ -50,8 +50,8 @@ fn read_all<T>(
     let mut start = None;
     loop {
         let ask = ask(start);
-        let (items, next) =
-            page(client.ask(&ask)?).map_err(|answer| format!("{ask:?} got {answer:.300?}"))?;
+        let (items, next) = page(client.ask(&ask)?)
+            .map_err(|answer| format!("{ask:?} got {}", short(&answer, 300)))?;
         all.extend(items);
         match next {
             Some(_) => start = next,
@@ -144,7 +144,7 @@ pub fn matching(
 ) -> Result<Vec<Model>, Problem> {
     let mut branches = match client.ask(&Ask::Branches)? {
         Answer::Branches(branches) => branches,
-        other => return Err(format!("the list of branches is {other:.300?}").into()),
+        other => return Err(format!("the list of branches is {}", short(&other, 300)).into()),
     };
     branches.retain(|name, _| {
         let mine = name.starts_with(&branches_of(worker)) && *name != transfer_branch(worker);
@@ -214,7 +214,8 @@ pub fn matching(
             let (count, wanted) = (found.len(), expected.len());
             let first = found.iter().zip(&expected).find(|(a, b)| a != b);
             Err(format!(
-                "{name} lists {count} changes, expected {wanted}. First difference: {first:.300?}"
+                "{name} lists {count} changes, expected {wanted}. First difference: {}",
+                short(&first, 300)
             ))
         })?;
     }

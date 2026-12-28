@@ -7,15 +7,16 @@ use std::time::Instant;
 
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 
-use crate::api::{Answer, Ask, Condition, Failure};
+use crate::api::{short, Answer, Ask, Condition, Failure};
 use crate::check::{branches_of, matching, prefix_of, transfer_branch, Accounts, Problem};
-use crate::http::Client;
 use crate::model::{changes, first_page, Held, Merge, Model, OnConflict, Text, MAIN};
 use crate::race;
+use crate::resp::Client;
 use crate::{Config, Shared};
 
-/// Limits of the server.
+/// The limit of the server.
 const MAX_CHANGES: usize = 1000;
+/// Far below the limit, so that this doesn't take too long.
 const MAX_UPDATE_BYTES: usize = 256 * 1024;
 
 /// A state that the store may have been in, from when it could first have been true until it
@@ -73,11 +74,15 @@ fn same<T: PartialEq + std::fmt::Debug>(found: T, expected: T) -> Checked {
     if found == expected {
         return Ok(());
     }
-    Err(format!("got {found:.300?}, expected {expected:.300?}"))
+    Err(format!(
+        "got {}, expected {}",
+        short(&found, 300),
+        short(&expected, 300)
+    ))
 }
 
 fn wrong(answer: &Answer) -> Checked {
-    Err(format!("got {answer:.300?}"))
+    Err(format!("got {}", short(answer, 300)))
 }
 
 /// Versions of a key only go up in a branch.
@@ -96,7 +101,7 @@ fn newer(version: &str, old: Option<&Text>) -> Checked {
 
 impl Worker {
     pub fn new(number: usize, seed: u64, shared: Arc<Shared>, history: History) -> Worker {
-        // Keys that are hard to put into a URL, or to sort.
+        // Keys that are hard to escape, or to sort.
         let endings = [
             "",
             "/",
@@ -403,6 +408,10 @@ impl Worker {
                 break;
             }
             list.push((key, value));
+        }
+        if list.is_empty() {
+            // The first value was too long. The server refuses to change nothing.
+            return Ok(());
         }
         self.send_update(branch, list)
     }
@@ -864,11 +873,11 @@ impl Worker {
     }
 
     fn send(&mut self, ask: &Ask) -> Result<Answer, Failure> {
-        self.note(format!("{ask:.300?}"));
+        self.note(short(ask, 300));
         let started = Instant::now();
         let sent = self.client.ask(ask);
         if let (Ok(answer), Some(last)) = (&sent, self.recent.back_mut()) {
-            last.push_str(&format!(" -> {answer:.100?}"));
+            last.push_str(&format!(" -> {}", short(answer, 100)));
             self.shared.answered(started.elapsed(), ask.is_write());
         }
         sent

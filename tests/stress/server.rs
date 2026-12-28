@@ -1,16 +1,18 @@
 //! Starts, stops and kills the real server.
 
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::http::Client;
-
 pub struct Server {
     process: Child,
+    /// For Redis clients.
     pub address: String,
+    /// For HTTP, which has the metrics.
+    http_address: String,
     /// Warnings and errors that it logged.
     pub problems: Arc<Mutex<Vec<String>>>,
 }
@@ -20,7 +22,6 @@ fn command(data: &Path) -> Command {
     command
         .env("TORTOISE_ADDR", "127.0.0.1:0")
         .env("TORTOISE_DATA_DIR", data)
-        // For a second listener, which must not have the same port in two servers.
         .env("TORTOISE_RESP_ADDR", "127.0.0.1:0")
         .env("NO_COLOR", "1")
         .env_remove("RUST_LOG")
@@ -47,11 +48,15 @@ impl Server {
                 }
             }
         };
-        let address = lines.by_ref().map_while(Result::ok).find_map(|line| {
-            note(&line);
-            Some(line.split_once("http://")?.1.to_string())
-        });
-        let Some(address) = address else {
+        let mut address_after = |scheme: &str| {
+            lines.by_ref().map_while(Result::ok).find_map(|line| {
+                note(&line);
+                Some(line.split_once(scheme)?.1.to_string())
+            })
+        };
+        let http_address = address_after("http://");
+        let address = http_address.and_then(|http| Some((http, address_after("redis://")?)));
+        let Some((http_address, address)) = address else {
             let status = process.wait().map_err(|e| e.to_string())?;
             let problems = problems.lock().unwrap().join("\n");
             return Err(format!("the server did not start: {status}\n{problems}"));
@@ -61,6 +66,7 @@ impl Server {
         Ok(Server {
             process,
             address,
+            http_address,
             problems,
         })
     }
@@ -106,7 +112,17 @@ impl Server {
 
     /// The value of a metric, or 0.
     pub fn metric(&self, name: &str) -> f64 {
-        Client::new(&self.address).metric(name)
+        let read = || {
+            let mut stream = TcpStream::connect(&self.http_address)?;
+            stream
+                .write_all(b"GET /metrics HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")?;
+            io::read_to_string(stream)
+        };
+        let metrics = read().unwrap_or_default();
+        let mut lines = metrics.lines();
+        lines
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+            .unwrap_or(0.0)
     }
 
     /// Memory in MB, where the system tells.
