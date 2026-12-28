@@ -1,12 +1,13 @@
 use std::ops::Bound;
 
-use actix_web::{web, HttpResponse, Responder};
+use actix_web::{web, HttpResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::error_response;
 use super::kv::{page_size, BranchPath};
-use crate::{Change, LsmEngine, Merged, OnConflict};
+use crate::auth::{Access, AccessError, Caller};
+use crate::{Change, Merged, OnConflict};
 
 #[derive(Deserialize)]
 pub struct CreateQuery {
@@ -41,47 +42,53 @@ enum Resolve {
     Parent,
 }
 
-pub async fn list(engine: web::Data<LsmEngine>) -> impl Responder {
-    HttpResponse::Ok().json(json!({ "items": engine.branches() }))
+pub async fn list(caller: Caller) -> Result<HttpResponse, AccessError> {
+    let items = caller.store(Access::Read)?.branches();
+    Ok(HttpResponse::Ok().json(json!({ "items": items })))
 }
 
 pub async fn create(
+    caller: Caller,
     path: web::Path<BranchPath>,
     query: web::Query<CreateQuery>,
-    engine: web::Data<LsmEngine>,
-) -> impl Responder {
+) -> Result<HttpResponse, AccessError> {
+    let engine = caller.store(Access::Write)?;
     let parent = match &query.from {
         Some(name) => engine.branch(name),
         None => engine.main(),
     };
-    match parent.create_branch(&path.branch).await {
+    Ok(match parent.create_branch(&path.branch).await {
         Ok(branch) => {
             HttpResponse::Created().json(json!({ "name": branch.name(), "parent": parent.name() }))
         }
         Err(e) => error_response(e),
-    }
+    })
 }
 
-pub async fn delete(path: web::Path<BranchPath>, engine: web::Data<LsmEngine>) -> impl Responder {
-    match engine.branch(&path.branch).drop_branch().await {
+pub async fn delete(
+    caller: Caller,
+    path: web::Path<BranchPath>,
+) -> Result<HttpResponse, AccessError> {
+    Ok(match caller.delete_branch(&path.branch).await? {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(e) => error_response(e),
-    }
+    })
 }
 
 pub async fn changes(
+    caller: Caller,
     path: web::Path<BranchPath>,
     query: web::Query<ChangesQuery>,
-    engine: web::Data<LsmEngine>,
-) -> impl Responder {
+) -> Result<HttpResponse, AccessError> {
+    let branch = caller.branch(&path.branch, Access::Read)?;
     let query = query.into_inner();
     let limit = match page_size(query.limit) {
         Ok(limit) => limit,
-        Err(response) => return response,
+        Err(response) => return Ok(response),
     };
     let start = Bound::Included(query.start.unwrap_or_default());
     // One extra change tells us whether there is another page, and where it starts.
-    match engine.branch(&path.branch).changes(start, limit + 1).await {
+    Ok(match branch.changes(start, limit + 1).await {
         Ok(mut items) => {
             let next = (items.len() > limit)
                 .then(|| items.pop())
@@ -90,24 +97,26 @@ pub async fn changes(
             HttpResponse::Ok().json(ChangesResponse { items, next })
         }
         Err(e) => error_response(e),
-    }
+    })
 }
 
 pub async fn merge(
+    caller: Caller,
     path: web::Path<BranchPath>,
     query: web::Query<MergeQuery>,
-    engine: web::Data<LsmEngine>,
-) -> impl Responder {
+) -> Result<HttpResponse, AccessError> {
+    // A merge changes the branch's parent too, so access to the branch isn't enough.
+    let engine = caller.store(Access::Write)?;
     let on_conflict = match query.on_conflict {
         Resolve::Fail => OnConflict::Fail,
         Resolve::Branch => OnConflict::UseBranch,
         Resolve::Parent => OnConflict::UseParent,
     };
-    match engine.branch(&path.branch).merge(on_conflict).await {
+    Ok(match engine.branch(&path.branch).merge(on_conflict).await {
         Ok(Merged::Done(count)) => HttpResponse::Ok().json(json!({ "merged": count })),
         Ok(Merged::Conflicts(conflicts)) => {
             HttpResponse::Conflict().json(json!({ "conflicts": conflicts }))
         }
         Err(e) => error_response(e),
-    }
+    })
 }

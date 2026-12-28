@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tortoise_datastore::{LsmEngine, Merged, OnConflict, Options};
+use tortoise_datastore::{Expected, LsmEngine, Merged, OnConflict, Options, Update, Updated};
 
 const DIR_VARIABLE: &str = "TORTOISE_CRASH_TEST_DIR";
 const ROUND_VARIABLE: &str = "TORTOISE_CRASH_TEST_ROUND";
@@ -210,4 +210,77 @@ async fn count_keys(engine: &LsmEngine, branch: &str) -> HashMap<String, usize> 
         *counts.entry(name).or_default() += 1;
     }
     counts
+}
+
+/// Not a test by itself: `updates_survive_a_kill_whole` runs it in a new process.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs as the child process of the crash test"]
+async fn crash_test_updater() {
+    let dir = std::env::var(DIR_VARIABLE).expect("started by the crash test");
+    let engine = open_small(dir);
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let main = engine.main();
+            tokio::spawn(async move {
+                let keys: Vec<_> = (0..KEYS_PER_BRANCH)
+                    .map(|k| format!("{}/{}", writer, k))
+                    .collect();
+                // Goes on from where the last round was killed.
+                let found = main.get(keys[0].clone()).await.unwrap();
+                let mut expected = found
+                    .as_ref()
+                    .and_then(|record| record.version())
+                    .map_or(Expected::Missing, Expected::Version);
+                let last = found.map_or(0, |r| r.value.unwrap().parse::<u64>().unwrap());
+                for i in last + 1.. {
+                    let update = Update {
+                        conditions: vec![(keys[0].clone(), expected)],
+                        changes: keys
+                            .iter()
+                            .map(|key| (key.clone(), Some(i.to_string())))
+                            .collect(),
+                    };
+                    let updated = main.update(update).await.unwrap();
+                    let Updated::Done { versions, .. } = updated else {
+                        panic!("nobody else writes these keys: {:?}", updated);
+                    };
+                    confirm(format!("{} {}", writer, i));
+                    expected = Expected::Version(versions[0].version.unwrap());
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn updates_survive_a_kill_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut confirmed: HashMap<String, u64> = HashMap::new();
+    for round in 0..ROUNDS / 2 {
+        let run_for = Duration::from_millis(100 + 37 * round as u64);
+        let lines = write_until_killed("crash_test_updater", dir.path(), round, run_for);
+        assert!(!lines.is_empty(), "round {} confirmed nothing", round);
+        for line in lines {
+            let (writer, i) = line.split_once(' ').unwrap();
+            let last = confirmed.entry(writer.to_string()).or_default();
+            *last = (*last).max(i.parse().unwrap());
+        }
+
+        let main = open_small(dir.path()).main();
+        for (writer, last) in &confirmed {
+            let mut found = HashSet::new();
+            for k in 0..KEYS_PER_BRANCH {
+                let record = main.get(format!("{}/{}", writer, k)).await.unwrap();
+                found.insert(record.unwrap().value.unwrap().parse::<u64>().unwrap());
+            }
+            assert_eq!(found.len(), 1, "half of an update by {}", writer);
+            assert!(found.iter().all(|i| i >= last), "lost one by {}", writer);
+        }
+    }
+    let count: u64 = confirmed.values().sum();
+    assert!(count > 200, "only {} updates", count);
+    println!("{} confirmed updates, none lost or split", count);
 }

@@ -37,6 +37,15 @@ pub enum DatastoreError {
 
     #[error("The key {0} is changed more than once in the same update")]
     RepeatedKey(String),
+
+    #[error("Tokens need a server that was started with TORTOISE_ADMIN_TOKEN")]
+    NoAdminToken,
+
+    #[error("expires_in must be a number of seconds above 0")]
+    TokenLifetime,
+
+    #[error("Could not get random bytes: {0}")]
+    Random(String),
 }
 
 pub type Result<T> = std::result::Result<T, DatastoreError>;

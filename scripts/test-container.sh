@@ -4,6 +4,7 @@
 set -euo pipefail
 
 name="tortoise-test-$$"
+token=$(openssl rand -hex 32)
 cleanup() {
     docker rm --force "$name" > /dev/null 2>&1 || true
     docker volume rm "$name" > /dev/null 2>&1 || true
@@ -22,10 +23,12 @@ wait_until_healthy() {
 
 # Runs curl inside the container, so the test needs no free port.
 request() {
-    docker exec "$name" curl -fsS "http://127.0.0.1:8088$1" "${@:2}"
+    docker exec "$name" curl -fsS -H "Authorization: Bearer $token" \
+        "http://127.0.0.1:8088$1" "${@:2}"
 }
 
-docker run --detach --name "$name" --volume "$name:/data" "$1" > /dev/null
+docker run --detach --name "$name" --volume "$name:/data" \
+    --env TORTOISE_ADMIN_TOKEN="$token" "$1" > /dev/null
 wait_until_healthy
 request /kv/a -X PUT -d saved
 

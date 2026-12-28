@@ -1,5 +1,6 @@
 use std::env;
 use std::fs::{self, OpenOptions};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,7 +10,8 @@ use actix_web::{get, web::Data, App, HttpResponse, HttpServer, Responder};
 use anyhow::{bail, Context, Result};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod};
 use tortoise_datastore::{
-    configure, limit_requests, record_requests, HttpMetrics, Limits, LsmEngine, Options,
+    configure, limit_requests, record_requests, require_token, AccessControl, HttpMetrics, Limits,
+    LsmEngine, Options,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -35,6 +37,8 @@ struct Config {
     addr: String,
     data_dir: PathBuf,
     tls: Option<TlsConfig>,
+    admin_token: Option<String>,
+    allow_no_auth: bool,
     recover: bool,
     max_requests: usize,
 }
@@ -51,6 +55,11 @@ impl Config {
             (None, None) => None,
             _ => bail!("set both TORTOISE_TLS_CERT and TORTOISE_TLS_KEY to use TLS, or neither"),
         };
+        let allow_no_auth = match var("TORTOISE_ALLOW_NO_AUTH").as_deref() {
+            None | Some("0") => false,
+            Some("1") => true,
+            Some(other) => bail!("TORTOISE_ALLOW_NO_AUTH must be 0 or 1, not {other}"),
+        };
         let max_requests = match var("TORTOISE_MAX_REQUESTS") {
             None => DEFAULT_MAX_REQUESTS,
             Some(value) => match value.parse() {
@@ -64,6 +73,8 @@ impl Config {
                 .unwrap_or_else(|| DEFAULT_DATA_DIR.to_string())
                 .into(),
             tls,
+            admin_token: var("TORTOISE_ADMIN_TOKEN"),
+            allow_no_auth,
             recover: match var("TORTOISE_RECOVER").as_deref() {
                 None | Some("0") => false,
                 Some("1") => true,
@@ -83,6 +94,26 @@ fn tls_acceptor(tls: &TlsConfig) -> Result<SslAcceptorBuilder> {
         .set_private_key_file(&tls.key, SslFiletype::PEM)
         .with_context(|| format!("could not load TLS key {}", tls.key.display()))?;
     Ok(builder)
+}
+
+/// Refuses to give everyone on the network access, unless that is what the settings ask for.
+fn check_exposure(addrs: &[SocketAddr], config: &Config, access: &AccessControl) -> Result<()> {
+    let Some(addr) = addrs.iter().find(|addr| !addr.ip().is_loopback()) else {
+        return Ok(());
+    };
+    if !access.is_enabled() {
+        if !config.allow_no_auth {
+            bail!(
+                "other machines may be able to reach {addr}, and could read and change \
+                 everything. Set TORTOISE_ADMIN_TOKEN to require access tokens, or \
+                 TORTOISE_ALLOW_NO_AUTH=1 if you trust everyone who can reach it"
+            );
+        }
+        warn!("Everyone who can reach {addr} can read and change everything");
+    } else if config.tls.is_none() {
+        warn!("Access tokens are sent to {addr} unencrypted. Use TLS, here or in a proxy");
+    }
+    Ok(())
 }
 
 /// Creates the files and folders that the storage engine expects to find.
@@ -184,17 +215,22 @@ async fn main() -> Result<()> {
     };
     let engine = LsmEngine::open_with(&data_dir, options)
         .with_context(|| format!("could not open data in {}", data_dir.display()))?;
+    let access = AccessControl::open(&data_dir, config.admin_token.as_deref())?;
 
+    let access_data = Data::new(access.clone());
     let metrics = Data::new(HttpMetrics::default());
     let limits = Data::new(Limits::new(config.max_requests));
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let server = HttpServer::new(move || {
         App::new()
             .app_data(Data::new(engine.clone()))
+            .app_data(access_data.clone())
             .app_data(metrics.clone())
             .app_data(limits.clone())
-            // The last one runs first, so refused requests are counted too.
+            // The last one runs first. So refused requests are counted too, and those without
+            // a token take no place from others.
             .wrap(from_fn(limit_requests))
+            .wrap(from_fn(require_token))
             .wrap(from_fn(record_requests))
             .service(hello)
             .configure(configure)
@@ -208,6 +244,8 @@ async fn main() -> Result<()> {
         None => (server.bind(&config.addr), "http"),
     };
     let server = server.with_context(|| format!("could not listen on {}", config.addr))?;
+    // The server only answers requests once it runs, below.
+    check_exposure(&server.addrs(), &config, &access)?;
     for addr in server.addrs() {
         info!("Listening on {}://{}", scheme, addr);
     }
@@ -238,6 +276,8 @@ mod tests {
             addr: "127.0.0.1:8088".to_string(),
             data_dir: "data".into(),
             tls: None,
+            admin_token: None,
+            allow_no_auth: false,
             recover: false,
             max_requests: 1024,
         };
@@ -252,6 +292,8 @@ mod tests {
             ("TORTOISE_DATA_DIR", "/var/lib/tortoise"),
             ("TORTOISE_TLS_CERT", "cert.pem"),
             ("TORTOISE_TLS_KEY", "key.pem"),
+            ("TORTOISE_ADMIN_TOKEN", "secret"),
+            ("TORTOISE_ALLOW_NO_AUTH", "1"),
             ("TORTOISE_RECOVER", "1"),
             ("TORTOISE_MAX_REQUESTS", "50"),
         ])
@@ -265,10 +307,29 @@ mod tests {
                     cert: "cert.pem".into(),
                     key: "key.pem".into(),
                 }),
+                admin_token: Some("secret".to_string()),
+                allow_no_auth: true,
                 recover: true,
                 max_requests: 50,
             }
         );
+    }
+
+    #[test]
+    fn refuses_to_give_the_network_access_by_accident() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = AccessControl::disabled();
+        let limited = AccessControl::open(dir.path(), Some("a-long-enough-admin-token")).unwrap();
+        let config = load(&[]).unwrap();
+        let local = ["127.0.0.1:1".parse().unwrap(), "[::1]:1".parse().unwrap()];
+        let exposed = ["127.0.0.1:1".parse().unwrap(), "0.0.0.0:1".parse().unwrap()];
+        assert!(check_exposure(&local, &config, &open).is_ok());
+        assert!(check_exposure(&exposed, &config, &open).is_err());
+        assert!(check_exposure(&exposed, &config, &limited).is_ok());
+        let config = load(&[("TORTOISE_ALLOW_NO_AUTH", "1")]).unwrap();
+        assert!(check_exposure(&exposed, &config, &open).is_ok());
+        // Someone who writes "false" doesn't want it on.
+        assert!(load(&[("TORTOISE_ALLOW_NO_AUTH", "false")]).is_err());
     }
 
     #[test]

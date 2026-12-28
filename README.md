@@ -34,6 +34,7 @@ curl -X DELETE http://127.0.0.1:8088/kv/user:1
 | `GET /kv/{key}` | Returns the value, or 404. |
 | `DELETE /kv/{key}` | Returns 204 once the delete is saved to disk, or 404 if the key doesn't exist. |
 | `GET /kv` | Lists keys and values in key order. |
+| `POST /kv` | [Changes several keys at once](#change-several-keys-at-once). |
 
 Keys and values are UTF-8 text, and anything else gets a 400. Percent-encode special characters in keys. A value can be up to 256 KiB (262,144 bytes), and a larger one gets a 413.
 
@@ -45,10 +46,63 @@ Keys and values are UTF-8 text, and anything else gets a 400. Percent-encode spe
 - `limit`: how many to return, from 1 to 1000. The default is 100.
 
 ```json
-{"items": [{"key": "user:1", "value": "Ada"}], "next": "user:2"}
+{"items": [{"key": "user:1", "value": "Ada", "version": "1a2be031368-3df5cf7e"}], "next": "user:2"}
 ```
 
 `next` is null on the last page. Otherwise, send it as `start` to get the next page.
+
+## Safe updates
+
+When several agents work on the same keys, one can overwrite what another just wrote. These requests prevent that. They work the same way on every branch.
+
+### Change a key only if nobody else did
+
+Every write gives a key a new version. Reading a key returns its version in the `ETag` header, and so does storing it. Send that back in `If-Match`:
+
+```sh
+curl -i http://127.0.0.1:8088/kv/user:1
+curl -X PUT http://127.0.0.1:8088/kv/user:1 -H 'If-Match: "1a2be031368-3df5cf7e"' -d 'Ada Lovelace'
+```
+
+If the key was written or deleted in the meantime, nothing changes and you get a 412. Read the key again and decide what to do.
+
+| Header on `PUT` or `DELETE` | The change is made only if the key |
+| --- | --- |
+| `If-Match: "{version}"` | still has this version. |
+| `If-Match: *` | exists. |
+| `If-None-Match: *` | doesn't exist. |
+
+Anything else in these headers gets a 400.
+
+### Change several keys at once
+
+`POST /kv` makes all of its changes or none, even if the server crashes. No other request sees only some of them.
+
+```sh
+curl http://127.0.0.1:8088/kv -d '{
+  "if": [{"key": "stock", "version": "1a2be031368-1ad5be0d"}, {"key": "order:7", "version": null}],
+  "changes": [{"key": "stock", "value": "2"}, {"key": "order:7", "value": "1 book"}, {"key": "cart:7", "value": null}]
+}'
+```
+
+- `changes`: the new value of each key, or null to delete it. A key can only be listed once.
+- `if`: optional. The version that each of these keys must still have, or null if it must not exist. They can be keys that you only read.
+
+It returns the new version of every changed key, or null for the deleted ones:
+
+```json
+{"items": [{"key": "stock", "version": "1a2be03138c-1ad5be0d"}, {"key": "order:7", "version": "1a2be03138c-8cdc1683"}, {"key": "cart:7", "version": null}]}
+```
+
+If a condition doesn't hold, nothing changes and you get a 412 with the current versions of the keys that are in the way:
+
+```json
+{"refused": [{"key": "stock", "version": "1a2be0312f0-6dd28e9b"}]}
+```
+
+An update can have up to 1,000 changes and 1,000 conditions, keys of up to 16 KiB, and 256 KiB in total. For more than that, make the changes in a branch and merge it, which is also all or nothing.
+
+If you get no answer or a 500, the change may still have been saved, and sending it again can then get a 412. Read the keys to find out.
 
 ## Branches
 
@@ -71,7 +125,7 @@ curl -X DELETE http://127.0.0.1:8088/branches/try-1
 | `POST /branches/{name}/merge` | Makes the branch's changes in the branch it was made from, all at once. |
 | `DELETE /branches/{name}` | Deletes the branch and its unmerged changes. |
 
-To keep an agent away from `main`, give it `http://127.0.0.1:8088/branches/try-1` as the address of its store. This prevents mistakes, not attacks.
+To keep an agent away from `main`, give it `http://127.0.0.1:8088/branches/try-1` as the address of its store. On its own this prevents mistakes, not attacks. To enforce it, also give the agent [a token for that branch](#limit-access).
 
 If both sides set a key to different values, a merge changes nothing and returns 409 with each such key and its values:
 
@@ -83,6 +137,50 @@ Merge with `?on_conflict=branch` or `?on_conflict=parent` to pick a side for all
 
 Names have up to 100 letters, digits, dots, dashes and underscores, and can't start with a dot.
 
+## Limit access
+
+Out of the box the server has no access control, and only your own machine can reach it. Set an admin token to require a token for every request except `/health`:
+
+```sh
+export TORTOISE_ADMIN_TOKEN=$(openssl rand -hex 32)
+cargo run --bin server
+```
+
+The admin token allows everything. Use it to make a token for each agent, limited to the agent's branch:
+
+```sh
+curl -H "Authorization: Bearer $TORTOISE_ADMIN_TOKEN" -X PUT http://127.0.0.1:8088/branches/try-1
+curl -H "Authorization: Bearer $TORTOISE_ADMIN_TOKEN" http://127.0.0.1:8088/tokens \
+  -d '{"branch": "try-1", "access": "write", "expires_in": 3600}'
+```
+
+```json
+{"token": "tortoise_5f0c…", "id": "5f0c…", "branch": "try-1", "access": "write", "created_at": 1798480000, "expires_at": 1798483600}
+```
+
+The agent sends its token in the same header. The server only stores a hash, so this is the only time you see it.
+
+- `branch`: the one branch that the token works for, which has to exist, or `*` for all of them.
+- `access`: `read`, or `write` for both reading and writing.
+- `expires_in`: seconds until the token stops working. Leave it out for a token that works until you revoke it.
+
+| A token for | allows |
+| --- | --- |
+| One branch, `read` | Reading that branch's keys and its changes. |
+| One branch, `write` | Also storing and deleting keys in that branch. Not merging it, since that changes the parent, and not making or deleting branches. |
+| `*`, `read` | Reading every branch, and listing them. |
+| `*`, `write` | Everything except managing tokens. |
+
+| Request | Result |
+| --- | --- |
+| `POST /tokens` | Makes a token. Returns 201. |
+| `GET /tokens` | Lists the tokens that work now, without their secrets. |
+| `DELETE /tokens/{id}` | Revokes a token. Returns 204. |
+
+These three need the admin token. Once a token is revoked or has expired, a request that is still being sent with it fails too. Deleting a branch also revokes the tokens limited to it. A request without a valid token gets a 401, and one that its token doesn't allow gets a 403.
+
+To replace the admin token, restart the server with a new one. The other tokens keep working, and are kept in `tokens.json` in the data folder.
+
 ## Configure it
 
 Settings are environment variables, and all of them are optional.
@@ -93,6 +191,8 @@ Settings are environment variables, and all of them are optional.
 | `TORTOISE_DATA_DIR` | `data` | Folder for the data files. Created if it is missing. |
 | `TORTOISE_TLS_CERT` | not set | Certificate chain file, in PEM format. Set it together with the key to serve HTTPS. |
 | `TORTOISE_TLS_KEY` | not set | Private key file, in PEM format. |
+| `TORTOISE_ADMIN_TOKEN` | not set | [Requires tokens](#limit-access), and is the one that allows everything. At least 20 characters. |
+| `TORTOISE_ALLOW_NO_AUTH` | `0` | Set to `1` to let other machines reach a server without an admin token. |
 | `TORTOISE_RECOVER` | `0` | Set to `1` to open a store with a damaged log. See [Damaged files](#damaged-files). |
 | `TORTOISE_MAX_REQUESTS` | `1024` | Requests to work on at once. Any more get a 503. |
 | `RUST_LOG` | `warn,server=info` | Log filter. For example, `info` also logs how data files are merged. |
@@ -103,7 +203,7 @@ For example:
 TORTOISE_ADDR=127.0.0.1:9000 TORTOISE_DATA_DIR=/tmp/tortoise cargo run --bin server
 ```
 
-The server has no authentication. By default only your own machine can reach it. Before you listen on `0.0.0.0`, make sure you trust everyone on the network.
+By default only your own machine can reach the server. To listen on another address, such as `0.0.0.0`, set an admin token, or the server won't start. Use HTTPS as well, because anyone who can watch the traffic can otherwise read the tokens. If you trust everyone who can reach the server, set `TORTOISE_ALLOW_NO_AUTH=1` instead.
 
 ### HTTPS
 
@@ -123,21 +223,22 @@ Run the last command in a second terminal.
 ### In a container
 
 ```sh
+export TORTOISE_ADMIN_TOKEN=$(openssl rand -hex 32)
 docker build -t tortoise .
-docker run -d --name tortoise --restart unless-stopped \
+docker run -d --name tortoise --restart unless-stopped -e TORTOISE_ADMIN_TOKEN \
   -p 127.0.0.1:8088:8088 -v tortoise-data:/data tortoise
 ```
 
 The data is in the volume, and the server doesn't run as root. A folder of your own that you mount at `/data` must be writable for user 10001. The image has its own health check, but Docker only reports the result and doesn't restart an unhealthy container. Kubernetes does, with `/health` as the liveness probe.
 
-`-p 127.0.0.1:8088:8088` keeps the server reachable from your own machine only. Read the note on authentication above before you change that.
+`-p 127.0.0.1:8088:8088` keeps the server reachable from your own machine only. Read the note on HTTPS above before you change that. In a container the server always needs an [admin token](#limit-access), because it can't tell who can reach it. Keep the token, as you need it for every request.
 
 ### Health and metrics
 
 | Request | Result |
 | --- | --- |
 | `GET /health` | Returns 200, or 503 if changes can't be saved until the server is restarted. |
-| `GET /metrics` | Numbers for [Prometheus](https://prometheus.io), without any keys or branch names. |
+| `GET /metrics` | Numbers for [Prometheus](https://prometheus.io), without any keys or branch names. With [tokens](#limit-access) on, it needs one that can read `*`. |
 
 Worth an alert:
 
@@ -148,7 +249,7 @@ Worth an alert:
 
 ### Overload
 
-Above `TORTOISE_MAX_REQUESTS`, a request gets a 503 with a `Retry-After` header right away and has no effect, so it is safe to send again. `/health` and `/metrics` are always answered. A client has 30 seconds to send the body of a request, or gets a 408. Up to 10,000 clients can be connected, or fewer if the system allows less than 20,000 open files.
+Above `TORTOISE_MAX_REQUESTS`, a request gets a 503 with a `Retry-After` header right away and has no effect, so it is safe to send again. `/`, `/health` and `/metrics` are always answered. A client has 30 seconds to send the body of a request, or gets a 408. Up to 10,000 clients can be connected, or fewer if the system allows less than 20,000 open files.
 
 ### Stopping
 
@@ -167,7 +268,7 @@ The log, `wal.log`, and the data files have checksums, so damage is reported and
 Earlier versions always used HTTPS on `0.0.0.0:8088`, with `key.pem` and `cert.pem`, and stored data in the folder the server was started from. To keep that setup:
 
 ```sh
-TORTOISE_ADDR=0.0.0.0:8088 TORTOISE_DATA_DIR=. \
+TORTOISE_ADDR=0.0.0.0:8088 TORTOISE_DATA_DIR=. TORTOISE_ALLOW_NO_AUTH=1 \
   TORTOISE_TLS_CERT=cert.pem TORTOISE_TLS_KEY=key.pem cargo run --bin server
 ```
 
