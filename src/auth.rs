@@ -1,5 +1,5 @@
-//! Who may do what. Whoever sends a command or a request is a [`Caller`], which is the only way they get at the data, so
-//! each of them has to say what access it needs.
+//! Who may do what. Whoever sends a command or a request is a [`Caller`], which is the only way
+//! they get at the data, so each of them has to say what access it needs.
 
 use std::collections::HashMap;
 use std::fmt;

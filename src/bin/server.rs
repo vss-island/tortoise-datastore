@@ -1,11 +1,12 @@
 use std::env;
 use std::fs::{self, OpenOptions};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use actix_web::dev::ServerHandle;
-use actix_web::{web::Data, App, HttpServer};
+use actix_web::{http::KeepAlive, web::Data, App, HttpServer};
 use anyhow::{bail, Context, Result};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod};
 use tokio::sync::watch;
@@ -25,7 +26,10 @@ const DEFAULT_MAX_REQUESTS: usize = 1024;
 const MB: usize = 1024 * 1024;
 /// More clients wait until others disconnect. Fewer fit if the system allows few open files.
 const MAX_CONNECTIONS: usize = 10_000;
-const MAX_HTTP_CONNECTIONS: usize = 100;
+const MAX_HTTP_CONNECTIONS: usize = 1000;
+/// How long a client may take to send a request over HTTP. Short, because silent clients that take
+/// all connections hold up the health check for this long, and a failed check can mean a restart.
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long requests that have started may take when the server is stopped. Docker kills a
 /// container 10 seconds after asking it to stop.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
@@ -171,60 +175,74 @@ fn has_old_data(dir: &Path) -> bool {
 }
 
 /// Raises the limit on open files as far as the system allows. Connections count towards it, like
-/// data files, so they get half of it.
-fn max_connections() -> usize {
+/// data files, so they get half of it. Returns how many there can be for HTTP and for commands.
+fn max_connections() -> (usize, usize) {
     let open_files = rlimit::increase_nofile_limit(rlimit::INFINITY).unwrap_or(1024);
-    MAX_CONNECTIONS.min(open_files as usize / 2)
+    let connections = open_files as usize / 2;
+    let http = MAX_HTTP_CONNECTIONS.min(connections / 4).max(1);
+    (http, MAX_CONNECTIONS.min(connections - http))
 }
 
 /// Lets requests in progress finish when the server is asked to stop. A second request to
 /// stop ends it at once.
+///
+/// From the moment this returns, no signal ends the process halfway any more.
 #[cfg(unix)]
-async fn stop_on_signal(
+fn stop_on_signal(
     server: ServerHandle,
     resp: AbortHandle,
     stop: watch::Sender<bool>,
-) -> Result<()> {
+) -> Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let mut graceful = true;
-    loop {
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
+    Ok(async move {
+        let mut graceful = true;
+        loop {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            if graceful {
+                info!("Stopping, once the requests in progress are done");
+            } else {
+                warn!("Stopping at once");
+                resp.abort();
+            }
+            // Not awaited, because that would block the next signal.
+            drop(server.stop(graceful));
+            stop.send_replace(true);
+            graceful = false;
         }
-        if graceful {
-            info!("Stopping, once the requests in progress are done");
-        } else {
-            warn!("Stopping at once");
-            resp.abort();
-        }
-        // Not awaited, because that would block the next signal.
-        drop(server.stop(graceful));
-        stop.send_replace(true);
-        graceful = false;
-    }
+    })
 }
 
 #[cfg(not(unix))]
-async fn stop_on_signal(
+fn stop_on_signal(
     server: ServerHandle,
     _resp: AbortHandle,
     stop: watch::Sender<bool>,
-) -> Result<()> {
-    tokio::signal::ctrl_c().await?;
-    info!("Stopping, once the requests in progress are done");
-    stop.send_replace(true);
-    server.stop(true).await;
-    Ok(())
+) -> Result<impl Future<Output = ()>> {
+    Ok(async move {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            warn!("Ctrl+C can't stop the server: {}", e);
+            return std::future::pending().await;
+        }
+        info!("Stopping, once the requests in progress are done");
+        stop.send_replace(true);
+        server.stop(true).await;
+    })
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        // They go to stderr, and if nobody reads that any more either, the thread would panic.
+        .log_internal_errors(false)
+        .init();
 
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     match &arguments[..] {
@@ -260,7 +278,7 @@ async fn main() -> Result<()> {
     // The storage engine opens some of its files relative to the current directory.
     env::set_current_dir(&data_dir)?;
     // First, because it also raises the limit on open files that the storage engine goes by.
-    let max_connections = max_connections();
+    let (max_http_connections, max_connections) = max_connections();
     if config.recover {
         warn!(
             "TORTOISE_RECOVER is set, so damage to the log is skipped. Unset it after this start"
@@ -293,7 +311,13 @@ async fn main() -> Result<()> {
     })
     // Only monitoring uses it.
     .workers(1)
-    .max_connections(MAX_HTTP_CONNECTIONS)
+    .max_connections(max_http_connections)
+    .client_request_timeout(HTTP_REQUEST_TIMEOUT)
+    .tls_handshake_timeout(HTTP_REQUEST_TIMEOUT)
+    // How many TLS handshakes there can be at once.
+    .max_connection_rate(max_http_connections)
+    // An idle connection would take up a place, and monitoring needs few requests.
+    .keep_alive(KeepAlive::Disabled)
     .shutdown_timeout(SHUTDOWN_TIMEOUT.as_secs())
     .disable_signals();
     let (server, scheme) = match tls {
@@ -307,22 +331,24 @@ async fn main() -> Result<()> {
         .with_context(|| format!("could not listen on {}", config.resp_addr))?;
     let addrs = [server.addrs(), resp.addrs()?].concat();
     check_exposure(&addrs, &config, &access)?;
-    for addr in server.addrs() {
-        info!("Listening on {}://{}", scheme, addr);
-    }
-    for addr in resp.addrs()? {
-        let scheme = if config.tls.is_some() {
-            "rediss"
-        } else {
-            "redis"
-        };
-        info!("Listening on {}://{}", scheme, addr);
-    }
-    info!("Storing data in {}", data_dir.display());
+    let resp_scheme = if config.tls.is_some() {
+        "rediss"
+    } else {
+        "redis"
+    };
+    let http_addrs = server.addrs().into_iter().map(|addr| (scheme, addr));
+    let resp_addrs = resp.addrs()?.into_iter().map(|addr| (resp_scheme, addr));
+    let listening: Vec<_> = http_addrs.chain(resp_addrs).collect();
     let server = server.run();
     let (stop, stopped) = watch::channel(false);
     let resp = tokio::spawn(resp.run(store, stopped, SHUTDOWN_TIMEOUT));
-    let signals = tokio::spawn(stop_on_signal(server.handle(), resp.abort_handle(), stop));
+    let signals = tokio::spawn(stop_on_signal(server.handle(), resp.abort_handle(), stop)?);
+    // Whoever reads this may stop the server right away.
+    for (scheme, addr) in listening {
+        info!("Listening on {}://{}", scheme, addr);
+    }
+    info!("Storing data in {}", data_dir.display());
+
     server.await?;
     match resp.await {
         Err(e) if !e.is_cancelled() => return Err(e.into()),
