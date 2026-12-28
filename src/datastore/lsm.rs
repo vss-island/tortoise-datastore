@@ -210,8 +210,7 @@ impl LsmEngine {
             branches
         };
         if contents.must_replace {
-            let lines = branches.save()?;
-            wal.replace(&lines)?;
+            wal.replace(&branches.save(u64::MAX)?)?;
         }
         if !has_guard(&dir) {
             write_guard(&dir)?;
@@ -1099,9 +1098,9 @@ impl Writer {
             let thread = thread::Builder::new()
                 .name("log-rewrite".to_string())
                 .spawn(move || {
-                    let written = branches.save().and_then(|lines| {
-                        rewrite.run(&lines)?;
-                        Ok((rewrite, lines.len() as u64))
+                    let written = branches.save(rewrite.max_batches()).and_then(|batches| {
+                        rewrite.run(&batches)?;
+                        Ok((rewrite, batches.iter().map(Vec::len).sum::<usize>() as u64))
                     });
                     let _ = commands.send(Command::Rewritten);
                     written
@@ -1495,6 +1494,82 @@ mod tests {
         drop(engine);
         // The log is in order again, so recovering is only needed once.
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
+    }
+
+    #[tokio::test]
+    async fn damage_to_the_saved_state_costs_only_the_records_in_that_part() {
+        let options = |recover| Options {
+            max_recent_records: 1_000_000,
+            recover,
+            ..Options::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), options(false)).unwrap();
+        let main = engine.main();
+        let write = |branch: Branch, value: &'static str, range: std::ops::Range<usize>| async move {
+            for chunk in range.collect::<Vec<_>>().chunks(1000) {
+                let update = Update {
+                    changes: chunk
+                        .iter()
+                        .map(|i| (format!("key{:05}", i), Some(value.repeat(100))))
+                        .collect(),
+                    ..Update::default()
+                };
+                branch.update(update).await.unwrap();
+            }
+        };
+        write(main.clone(), "m", 0..10_000).await;
+        let child = main.create_branch("child").await.unwrap();
+        write(child.clone(), "c", 5_000..10_000).await;
+        let backups = tempfile::tempdir().unwrap();
+        let saved = backups.path().join("b");
+        engine.backup(&saved).await.unwrap();
+        let log = saved.join("wal.log");
+        let bytes = fs::read(&log).unwrap();
+        let starts: Vec<usize> = (0..bytes.len()).filter(|i| bytes[*i] == b'\t').collect();
+        // Fewer batches hold the same, for a log whose numbers don't go back far enough.
+        for max in 1..5 {
+            let batches = engine.branches.read().unwrap().save(max).unwrap();
+            assert_eq!(batches.len() as u64, max);
+            fs::remove_file(&log).unwrap();
+            Wal::create(&log, &batches).unwrap();
+            assert_eq!(crate::check_store(&saved).unwrap().branches, 2);
+        }
+        assert!(starts.len() > 6, "only {} batches", starts.len());
+
+        for (batch, start) in starts.iter().enumerate() {
+            let mut damaged = bytes.clone();
+            damaged[start + 150] ^= 1;
+            fs::write(&log, &damaged).unwrap();
+            assert!(LsmEngine::open_with(&saved, options(false)).is_err());
+            let engine = LsmEngine::open_with(&saved, options(true));
+            if batch == 0 || batch == starts.len() - 1 {
+                // Without the list of branches or files, only a backup helps.
+                assert!(engine.is_err());
+                continue;
+            }
+            let engine = engine.unwrap();
+            let mut missing = 0;
+            for (name, changed) in [("main", "m"), ("child", "c")] {
+                let branch = engine.branch(name);
+                let found: BTreeMap<_, _> = branch
+                    .scan(Bound::Unbounded, Bound::Unbounded, 20_000)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|record| (record.key, record.value.unwrap()))
+                    .collect();
+                for i in 0..10_000 {
+                    let right = if i < 5_000 { "m" } else { changed };
+                    match found.get(&format!("key{:05}", i)) {
+                        Some(value) if value.starts_with(right) => {}
+                        _ => missing += 1,
+                    }
+                }
+            }
+            // A part has about 1,600 records, and the child has those of main too.
+            assert!((1..4_000).contains(&missing), "{} missing", missing);
+        }
     }
 
     #[tokio::test]
