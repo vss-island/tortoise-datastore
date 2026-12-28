@@ -1,0 +1,177 @@
+//! Runs the real server and checks how it reports on itself and how it stops.
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+struct Server {
+    process: Child,
+    address: String,
+    _dir: TempDir,
+}
+
+impl Server {
+    fn start(settings: &[(&str, &str)]) -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let mut process = Command::new(env!("CARGO_BIN_EXE_server"))
+            .env("TORTOISE_ADDR", "127.0.0.1:0")
+            .env("TORTOISE_DATA_DIR", dir.path())
+            .env("NO_COLOR", "1")
+            .env_remove("RUST_LOG")
+            .envs(settings.iter().copied())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = BufReader::new(process.stdout.take().unwrap()).lines();
+        let address = log
+            .find_map(|line| Some(line.unwrap().split_once("http://")?.1.to_string()))
+            .expect("the server says where it listens");
+        // Keeps reading, else the server could not log any more.
+        std::thread::spawn(move || log.for_each(drop));
+        Server {
+            process,
+            address,
+            _dir: dir,
+        }
+    }
+
+    fn send(&self, request: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(&self.address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        stream
+    }
+
+    fn get(&self, path: &str) -> String {
+        read(self.send(&format!(
+            "GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+        )))
+    }
+
+    fn signal(&self, name: &str) {
+        let pid = self.process.id().to_string();
+        let sent = Command::new("kill").args([name, &pid]).status().unwrap();
+        assert!(sent.success());
+    }
+
+    /// Waits for the server to end by itself, and returns whether it reported success.
+    fn wait(&mut self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                return status.success();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the server did not stop");
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn read(mut stream: TcpStream) -> String {
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+/// Reads until the server has answered, and leaves the connection open.
+fn read_some(stream: &mut TcpStream) -> String {
+    let mut buffer = [0; 1024];
+    let count = stream.read(&mut buffer).unwrap();
+    String::from_utf8_lossy(&buffer[..count]).into_owned()
+}
+
+/// A write whose client has sent only the first of the two bytes of the value.
+const HALF_A_WRITE: &str = "PUT /kv/slow HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\
+                            Connection: close\r\n\r\na";
+
+#[test]
+fn metrics_describe_requests_without_naming_keys_or_branches() {
+    let server = Server::start(&[]);
+    assert!(server.get("/health").starts_with("HTTP/1.1 200"));
+    read(server.send(
+        "PUT /branches/secret-branch HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+         Content-Length: 0\r\n\r\n",
+    ));
+    server.get("/branches/secret-branch/kv/secret-key");
+    server.get("/secret-path");
+
+    let metrics = server.get("/metrics");
+    for line in [
+        r#"tortoise_http_requests_total{method="GET",route="/health",status="200"} 1"#,
+        r#"tortoise_http_requests_total{method="PUT",route="/branches/{branch}",status="201"} 1"#,
+        r#"tortoise_http_requests_total{method="GET",route="none",status="404"} 1"#,
+        "tortoise_branches 2",
+        "tortoise_writable 1",
+        "tortoise_log_write_seconds_count 1",
+    ] {
+        assert!(metrics.lines().any(|l| l == line), "no {line} in {metrics}");
+    }
+    assert!(!metrics.contains("secret"), "{metrics}");
+}
+
+#[test]
+fn stopping_finishes_a_request_and_does_not_wait_for_idle_clients() {
+    for signal in ["-TERM", "-INT"] {
+        let mut server = Server::start(&[]);
+        let mut idle = server.send("GET /health HTTP/1.1\r\nHost: test\r\n\r\n");
+        assert!(read_some(&mut idle).starts_with("HTTP/1.1 200"));
+        let mut slow = server.send(HALF_A_WRITE);
+        std::thread::sleep(Duration::from_millis(300));
+
+        server.signal(signal);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(TcpStream::connect(&server.address).is_err());
+        slow.write_all(b"b").unwrap();
+        let response = read(slow);
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+        let answered = Instant::now();
+        assert!(server.wait());
+        assert!(answered.elapsed() < Duration::from_secs(3));
+    }
+}
+
+#[test]
+fn a_second_signal_stops_at_once() {
+    let mut server = Server::start(&[]);
+    let _slow = server.send(HALF_A_WRITE);
+    std::thread::sleep(Duration::from_millis(300));
+    server.signal("-INT");
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    server.signal("-INT");
+    server.wait();
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn refuses_requests_above_the_limit_but_still_reports_its_health() {
+    let server = Server::start(&[("TORTOISE_MAX_REQUESTS", "1")]);
+    let mut slow = server.send(HALF_A_WRITE);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let refused = server.get("/kv/a").to_lowercase();
+    assert!(refused.starts_with("http/1.1 503"), "{refused}");
+    assert!(refused.contains("retry-after: 1"), "{refused}");
+    assert!(server.get("/health").starts_with("HTTP/1.1 200"));
+    assert!(server
+        .get("/metrics")
+        .contains(r#"method="GET",route="/kv/{key:.+}",status="503"} 1"#));
+
+    slow.write_all(b"b").unwrap();
+    assert!(read(slow).starts_with("HTTP/1.1 204"));
+    assert!(server.get("/kv/slow").ends_with("ab"));
+}

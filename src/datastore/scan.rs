@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn passes_errors_on() {
-        let failed = || Err(std::io::Error::new(std::io::ErrorKind::Other, "disk").into());
+        let failed = || Err(std::io::Error::other("disk").into());
         let result: Result<Vec<Record>> = merge(
             vec![Ok(record("a", Some("1"), 1))].into_iter(),
             vec![failed()].into_iter(),

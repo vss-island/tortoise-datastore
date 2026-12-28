@@ -249,6 +249,15 @@ impl Branches {
         self.by_id.keys().copied()
     }
 
+    pub fn count(&self) -> usize {
+        self.by_id.len()
+    }
+
+    /// The size of each data file in use.
+    pub fn file_sizes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.files.values().map(|used| used.file.table().size())
+    }
+
     pub fn uses_file(&self, id: u64) -> bool {
         self.files.contains_key(&id)
     }

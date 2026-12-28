@@ -32,6 +32,7 @@ where
 
 mod branches;
 mod lsm;
+mod metrics;
 mod scan;
 mod table;
 mod tables;
