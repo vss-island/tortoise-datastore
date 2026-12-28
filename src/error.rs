@@ -16,6 +16,21 @@ pub enum DatastoreError {
 
     #[error("Write failed: {0}")]
     WriteFailed(String),
+
+    #[error("There is no branch named {0}")]
+    NoBranch(String),
+
+    #[error("There already is a branch named {0}")]
+    BranchExists(String),
+
+    #[error("The branch that {0} was made from has been deleted")]
+    NoParent(String),
+
+    #[error("The main branch can't be merged or deleted")]
+    MainBranch,
+
+    #[error("Branch names have 1 to 100 letters, digits, dots, dashes and underscores")]
+    BranchName,
 }
 
 pub type Result<T> = std::result::Result<T, DatastoreError>;

@@ -1,272 +1,107 @@
-//! The set of data files on disk: reads across them, adds new ones, and merges
-//! old ones in the background.
+//! The data files on disk: reads across a list of them, merging, and converting old ones.
 //!
-//! Files are numbered in the order they were written. For one key the highest
-//! timestamp wins, and on a tie the copy in the higher-numbered file wins.
-//! Timestamps come from clients, so a newer file can hold an older record, and
-//! a read can't simply stop at the first file that has the key.
+//! A data file never changes once it is written, and its number is never used again. That
+//! is what lets branches share files. Which files belong to which branch, and in what
+//! order, is only recorded in the log (see `wal.rs`), never in the names of the files.
 //!
-//! There is no manifest. Compaction merges a run of neighbouring files and
-//! renames the result over the newest of them, then removes the others. After
-//! a crash in between, the leftovers lose to the merged file on every key, so
-//! they are only wasted space until the next merge. That holds only while
-//! compaction keeps delete markers: dropping one would let an older write that
-//! arrives later, or is still in the log, bring the key back.
+//! For one key the highest timestamp wins, and on a tie the copy in the later file of the
+//! list wins. Files from earlier versions can hold an older record in a later file, so a
+//! read can't simply stop at the first file that has the key.
+//!
+//! Merging keeps delete markers, because they also hide records in older files.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::fs::{self, File};
-use std::ops::Bound;
+use std::fs;
+use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, RwLock};
-use std::thread::JoinHandle;
+use std::sync::{Arc, OnceLock};
 
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use super::table::{sync_dir, Table, TableBuilder, TableIter};
 use super::Record;
 use crate::error::DatastoreError;
 use crate::Result;
 
-/// How many neighbouring files of similar size trigger a merge.
+/// How many neighbouring files are merged at once, at least.
 const MERGE_WIDTH: usize = 4;
-/// Files up to this size count as the smallest tier. Each tier above it is
-/// `MERGE_WIDTH` times larger.
-const SMALLEST_TIER: u64 = 256 * 1024;
+/// Above this many files in a branch, a merge may also combine files that other branches
+/// share with files that they don't. That costs disk space but keeps reads fast.
+const MAX_SPLIT_FILES: usize = 16;
 /// How many old JSON files are combined into one new file on startup.
 const LEGACY_BATCH: usize = 64;
 
-/// Oldest first.
-type Snapshot = Arc<Vec<Arc<Table>>>;
+/// Oldest first. Branches with the same files usually point to the same list.
+pub type FileList = Arc<Vec<Arc<DataFile>>>;
 
-pub struct TableSet {
-    inner: Arc<Inner>,
-    next_id: Mutex<u64>,
-    compactor: Mutex<Option<JoinHandle<()>>>,
-    /// Held so that a second process can't open the same folder.
-    _lock: File,
+/// A data file, which is opened only once it is known to be needed. While the log is read
+/// at startup, it can mention files that a later line makes obsolete and that are gone.
+pub struct DataFile {
+    pub id: u64,
+    path: PathBuf,
+    table: OnceLock<Arc<Table>>,
 }
 
-struct Inner {
-    dir: PathBuf,
-    tables: RwLock<Snapshot>,
-    stop: AtomicBool,
-}
-
-impl TableSet {
-    /// Opens the data files in `dir`, creating it if needed. Clears leftovers
-    /// of an interrupted flush or merge, and converts old `N.log` files.
-    pub fn open(dir: impl Into<PathBuf>) -> Result<TableSet> {
-        let dir = dir.into();
-        fs::create_dir_all(&dir)?;
-        let lock = File::create(dir.join("LOCK"))?;
-        lock.try_lock().map_err(std::io::Error::from)?;
-
-        for path in files_with_extension(&dir, "tmp")? {
-            fs::remove_file(path)?;
-        }
-        let mut tables = Vec::new();
-        for (id, path) in numbered_files(&dir, "sst")? {
-            tables.push(Arc::new(Table::open(id, &path)?));
-        }
-        convert_legacy_files(&dir, &mut tables)?;
-
-        let next_id = tables.last().map_or(1, |table| table.id + 1);
-        let set = TableSet {
-            inner: Arc::new(Inner {
-                dir,
-                tables: RwLock::new(Arc::new(tables)),
-                stop: AtomicBool::new(false),
-            }),
-            next_id: Mutex::new(next_id),
-            compactor: Mutex::new(None),
-            _lock: lock,
-        };
-        set.compact_in_background();
-        Ok(set)
-    }
-
-    /// Writes `records`, sorted by key without duplicates, to a new data file.
-    ///
-    /// Once this returns `Ok` the records are durable and visible to reads, so
-    /// the caller may drop them from its log and from memory, in any order.
-    pub fn flush(&self, records: Vec<Record>) -> Result<()> {
-        if records.is_empty() {
-            return Ok(());
-        }
-        // Held throughout, so files become visible in the order of their ids.
-        let mut next_id = self.next_id.lock().unwrap();
-        let table = write_table(&self.inner.dir, *next_id, &records)?;
-        *next_id += 1;
-        {
-            let mut tables = self.inner.tables.write().unwrap();
-            let mut updated = tables.to_vec();
-            updated.push(Arc::new(table));
-            *tables = Arc::new(updated);
-        }
-        drop(next_id);
-        self.compact_in_background();
-        Ok(())
-    }
-
-    /// The winning record for `key` across all files, delete markers included.
-    pub fn get(&self, key: &str) -> Result<Option<Record>> {
-        get_from(&self.inner.snapshot(), key)
-    }
-
-    /// Streams the winning record of each key in the range, in key order,
-    /// delete markers included. Later flushes and merges don't affect a scan
-    /// that has started.
-    pub fn scan(&self, start: Bound<String>, end: Bound<String>) -> Scan {
-        Scan::new(&self.inner.snapshot(), start, end)
-    }
-
-    /// Starts a merge if one is due and none is running. If one is running, it
-    /// looks for more work itself before it ends.
-    fn compact_in_background(&self) {
-        let mut compactor = self.compactor.lock().unwrap();
-        if compactor
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
-            || pick_merge(&self.inner.snapshot()).is_none()
-        {
-            return;
-        }
-        let inner = self.inner.clone();
-        let thread = std::thread::Builder::new()
-            .name("compaction".to_string())
-            .spawn(move || {
-                if let Err(error) = inner.compact() {
-                    // The input files are untouched, so reads still work. The
-                    // next flush tries again.
-                    warn!("Compaction failed: {}", error);
-                }
-            });
-        match thread {
-            Ok(thread) => *compactor = Some(thread),
-            Err(error) => warn!("Could not start compaction: {}", error),
+impl DataFile {
+    pub fn unopened(dir: &Path, id: u64) -> DataFile {
+        DataFile {
+            id,
+            path: path_of(dir, id),
+            table: OnceLock::new(),
         }
     }
 
-    #[cfg(test)]
-    fn wait_for_compaction(&self) {
-        if let Some(thread) = self.compactor.lock().unwrap().take() {
-            thread.join().unwrap();
-        }
-    }
-
-    #[cfg(test)]
-    fn ids(&self) -> Vec<u64> {
-        self.inner.snapshot().iter().map(|table| table.id).collect()
-    }
-}
-
-impl Drop for TableSet {
-    /// Stops a running merge before the folder lock is released.
-    fn drop(&mut self) {
-        self.inner.stop.store(true, SeqCst);
-        if let Some(thread) = self.compactor.lock().unwrap().take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-impl Inner {
-    fn snapshot(&self) -> Snapshot {
-        self.tables.read().unwrap().clone()
-    }
-
-    fn compact(&self) -> Result<()> {
-        while !self.stop.load(SeqCst) {
-            let tables = self.snapshot();
-            let Some(range) = pick_merge(&tables) else {
-                return Ok(());
-            };
-            self.merge(&tables[range])?;
+    pub fn open(&self) -> Result<()> {
+        if self.table.get().is_none() {
+            let table = Table::open(self.id, &self.path)
+                .map_err(|e| DatastoreError::Corrupt(format!("{}: {}", self.path.display(), e)))?;
+            let _ = self.table.set(Arc::new(table));
         }
         Ok(())
     }
 
-    /// Merges neighbouring files into one that takes the newest one's place.
-    fn merge(&self, inputs: &[Arc<Table>]) -> Result<()> {
-        let (Some(oldest), Some(newest)) = (inputs.first(), inputs.last()) else {
-            return Ok(());
-        };
-        let temporary = self.dir.join(format!("{}.merge.tmp", newest.id));
-        let expected = inputs.iter().map(|table| table.count()).sum();
-        let mut builder = TableBuilder::create(temporary.clone(), expected)?;
-        for record in Scan::new(inputs, Bound::Unbounded, Bound::Unbounded) {
-            if self.stop.load(SeqCst) {
-                drop(builder);
-                fs::remove_file(temporary)?;
-                return Ok(());
-            }
-            builder.add(&record?)?;
-        }
-        let merged = Arc::new(builder.finish(newest.id, newest.path())?);
-        info!(
-            "Merged data files {} to {}: {} records, {} bytes",
-            oldest.id,
-            newest.id,
-            merged.count(),
-            merged.size()
-        );
+    pub fn table(&self) -> &Arc<Table> {
+        self.table.get().expect("startup opens every file in use")
+    }
 
-        {
-            let mut tables = self.tables.write().unwrap();
-            let updated = tables
-                .iter()
-                .filter(|table| table.id < oldest.id || table.id >= newest.id)
-                .map(|table| {
-                    if table.id == newest.id {
-                        merged.clone()
-                    } else {
-                        table.clone()
-                    }
-                })
-                .collect();
-            *tables = Arc::new(updated);
+    /// Reads that started earlier keep the file open, so they still finish.
+    pub fn delete(&self) {
+        // Tests put these files back to see what a crash just before this would leave.
+        #[cfg(test)]
+        let _ = fs::copy(&self.path, self.path.with_extension("deleted"));
+        if let Err(e) = fs::remove_file(&self.path) {
+            // Only wasted space. The next start tries again.
+            warn!("Could not delete {}: {}", self.path.display(), e);
         }
-        // Reads that started earlier keep these files open until they finish.
-        for table in &inputs[..inputs.len() - 1] {
-            fs::remove_file(table.path())?;
-        }
-        Ok(())
     }
 }
 
-fn tier(size: u64) -> u32 {
-    (size / SMALLEST_TIER)
-        .checked_ilog(MERGE_WIDTH as u64)
-        .map_or(0, |tier| tier + 1)
-}
-
-/// Finds a run of at least `MERGE_WIDTH` neighbouring files, preferring small
-/// ones. Merging similar sizes keeps both the number of files a read checks
-/// and the number of times a record is rewritten logarithmic in the data size.
-fn pick_merge(tables: &[Arc<Table>]) -> Option<std::ops::Range<usize>> {
-    let tiers: Vec<u32> = tables.iter().map(|table| tier(table.size())).collect();
-    let mut limits = tiers.clone();
-    limits.sort_unstable();
-    limits.dedup();
-    for limit in limits {
-        let mut start = 0;
-        for end in 0..=tiers.len() {
-            if end == tiers.len() || tiers[end] > limit {
-                if end - start >= MERGE_WIDTH {
-                    return Some(start..end);
-                }
-                start = end + 1;
-            }
+impl From<Table> for DataFile {
+    fn from(table: Table) -> DataFile {
+        DataFile {
+            id: table.id,
+            path: table.path().to_path_buf(),
+            table: OnceLock::from(Arc::new(table)),
         }
     }
-    None
 }
 
-fn get_from(tables: &[Arc<Table>], key: &str) -> Result<Option<Record>> {
-    let mut best: Option<Record> = None;
-    for table in tables.iter().rev() {
+fn path_of(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{}.sst", id))
+}
+
+/// The winning record for `key` across `recent` and all files, delete markers included.
+/// `recent` is newer than the files, so it wins a tie.
+pub fn get_from(
+    files: &[Arc<DataFile>],
+    key: &str,
+    recent: Option<Record>,
+) -> Result<Option<Record>> {
+    let mut best = recent;
+    for file in files.iter().rev() {
+        let table = file.table();
         if best
             .as_ref()
             .is_some_and(|best| best.timestamp >= table.max_timestamp())
@@ -283,6 +118,128 @@ fn get_from(tables: &[Arc<Table>], key: &str) -> Result<Option<Record>> {
         }
     }
     Ok(best)
+}
+
+/// Finds a run of at least `MERGE_WIDTH` neighbouring files to merge. `sizes` are the files
+/// of one branch. `split[i]` says that some other branch has only one of the files `i` and
+/// `i + 1`.
+///
+/// The largest file of a run may be no larger than the others together. So a record moves to
+/// a file of at least twice the size each time it is rewritten. This bounds both how often
+/// that happens and how much space is taken up by old files that some branch still needs.
+pub fn pick_merge(sizes: &[u64], split: &[bool]) -> Option<Range<usize>> {
+    let pick = |across_splits: bool| {
+        let mut best: Option<(f64, Range<usize>)> = None;
+        for start in 0..sizes.len() {
+            let (mut total, mut largest) = (0, 0);
+            for end in start..sizes.len() {
+                if end > start && split[end - 1] && !across_splits {
+                    break;
+                }
+                total += sizes[end];
+                largest = largest.max(sizes[end]);
+                let count = end - start + 1;
+                if count < MERGE_WIDTH || largest > total - largest {
+                    continue;
+                }
+                let average = total as f64 / count as f64;
+                if best.as_ref().is_none_or(|(least, _)| average < *least) {
+                    best = Some((average, start..end + 1));
+                }
+            }
+        }
+        best.map(|(_, run)| run)
+    };
+    pick(false).or_else(|| (sizes.len() > MAX_SPLIT_FILES).then(|| pick(true))?)
+}
+
+/// Merges neighbouring files into a new one. Returns `None` if `stop` was set meanwhile.
+pub fn merge_files(
+    dir: &Path,
+    id: u64,
+    inputs: &[Arc<DataFile>],
+    stop: &AtomicBool,
+) -> Result<Option<DataFile>> {
+    let temporary = dir.join(format!("{}.sst.tmp", id));
+    let expected = inputs.iter().map(|file| file.table().count()).sum();
+    let mut builder = TableBuilder::create(temporary.clone(), expected)?;
+    for record in Scan::new(inputs, Bound::Unbounded, Bound::Unbounded) {
+        if stop.load(SeqCst) {
+            drop(builder);
+            fs::remove_file(temporary)?;
+            return Ok(None);
+        }
+        builder.add(&record?)?;
+    }
+    let merged = builder.finish(id, &path_of(dir, id))?;
+    info!(
+        "Merged {} data files into {}: {} records, {} bytes",
+        inputs.len(),
+        id,
+        merged.count(),
+        merged.size()
+    );
+    Ok(Some(merged.into()))
+}
+
+/// The data files of a store from a version without branches, oldest first. Converts the
+/// even older `N.log` files.
+pub fn open_unbranched(dir: &Path) -> Result<Vec<Arc<DataFile>>> {
+    let mut tables = Vec::new();
+    for (id, path) in numbered_files(dir, "sst")? {
+        tables.push(Arc::new(Table::open(id, &path)?));
+    }
+    convert_legacy_files(dir, &mut tables)?;
+    Ok(tables
+        .into_iter()
+        .map(|table| {
+            Arc::new(DataFile {
+                id: table.id,
+                path: table.path().to_path_buf(),
+                table: OnceLock::from(table),
+            })
+        })
+        .collect())
+}
+
+pub fn holds_data(dir: &Path) -> Result<bool> {
+    Ok(!numbered_files(dir, "sst")?.is_empty() || !numbered_files(dir, "log")?.is_empty())
+}
+
+pub fn remove_temporary_files(dir: &Path) -> Result<()> {
+    for path in files_with_extension(dir, "tmp")? {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Clears data files that no branch uses, such as the output of an interrupted merge.
+/// `set_aside` renames them instead, for when the log was damaged and may have mentioned
+/// them. Returns the highest file number seen.
+pub fn clear_unused_files(
+    dir: &Path,
+    is_used: impl Fn(u64) -> bool,
+    set_aside: bool,
+) -> Result<u64> {
+    let mut highest = 0;
+    for (id, path) in numbered_files(dir, "sst")? {
+        highest = highest.max(id);
+        if is_used(id) {
+            continue;
+        }
+        if set_aside {
+            let kept = path.with_extension("sst.unused");
+            error!(
+                "No branch uses {}, moving it to {}",
+                path.display(),
+                kept.display()
+            );
+            fs::rename(&path, kept)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(highest)
 }
 
 /// The next record of one file. The heap pops the smallest key first and, for
@@ -327,11 +284,13 @@ pub struct Scan {
 }
 
 impl Scan {
-    fn new(tables: &[Arc<Table>], start: Bound<String>, end: Bound<String>) -> Scan {
+    /// Streams the winning record of each key in the range, in key order, delete markers
+    /// included.
+    pub fn new(files: &[Arc<DataFile>], start: Bound<String>, end: Bound<String>) -> Scan {
         let mut scan = Scan {
-            sources: tables
+            sources: files
                 .iter()
-                .map(|table| table.iter_from(start.clone()))
+                .map(|file| file.table().iter_from(start.clone()))
                 .collect(),
             heads: BinaryHeap::new(),
             end,
@@ -381,7 +340,9 @@ impl Iterator for Scan {
     }
 }
 
-fn write_table<'a>(
+/// Writes records, sorted by key without duplicates, to a new data file. Once this returns
+/// `Ok` the file is durable, but it belongs to no branch until the log says so.
+pub fn write_table<'a>(
     dir: &Path,
     id: u64,
     records: impl IntoIterator<Item = &'a Record, IntoIter: ExactSizeIterator>,
@@ -392,7 +353,7 @@ fn write_table<'a>(
     for record in records {
         builder.add(record)?;
     }
-    builder.finish(id, &dir.join(format!("{}.sst", id)))
+    builder.finish(id, &path_of(dir, id))
 }
 
 fn files_with_extension(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
@@ -534,36 +495,25 @@ mod tests {
         }
     }
 
-    fn check(set: &TableSet, model: &Model, keys: usize) {
+    fn check(files: &[Arc<DataFile>], model: &Model, keys: usize) {
         for i in 0..keys {
             let key = format!("k{:05}", i);
-            assert_eq!(set.get(&key).unwrap().as_ref(), model.get(&key), "{}", key);
+            let found = get_from(files, &key, None).unwrap();
+            assert_eq!(found.as_ref(), model.get(&key), "{}", key);
         }
-        let scanned: Vec<Record> = set
-            .scan(Bound::Unbounded, Bound::Unbounded)
+        let scanned: Vec<Record> = Scan::new(files, Bound::Unbounded, Bound::Unbounded)
             .map(|record| record.unwrap())
             .collect();
         assert_eq!(scanned, model.values().cloned().collect::<Vec<_>>());
     }
 
-    /// Flushes random batches with out-of-order and tied timestamps.
-    fn fill(set: &TableSet, model: &mut Model, rng: &mut StdRng, flushes: usize, keys: usize) {
-        for flush in 0..flushes {
-            let mut batch = Model::new();
-            for _ in 0..rng.gen_range(1..300) {
-                let key = format!("k{:05}", rng.gen_range(0..keys));
-                let value = format!("{}-{}", flush, "x".repeat(rng.gen_range(0..200)));
-                let mut record = record(&key, &value, rng.gen_range(0..50));
-                if rng.gen_bool(0.2) {
-                    record.value = None;
-                }
-                apply(&mut batch, record);
-            }
-            set.flush(batch.values().cloned().collect()).unwrap();
-            for record in batch.into_values() {
-                apply(model, record);
-            }
-        }
+    fn file(dir: &TempDir, id: u64, records: &[Record]) -> Arc<DataFile> {
+        Arc::new(write_table(dir.path(), id, records).unwrap().into())
+    }
+
+    fn merge(dir: &TempDir, id: u64, inputs: &[Arc<DataFile>]) -> Arc<DataFile> {
+        let merged = merge_files(dir.path(), id, inputs, &AtomicBool::new(false));
+        Arc::new(merged.unwrap().unwrap())
     }
 
     fn file_names(dir: &TempDir) -> Vec<String> {
@@ -586,116 +536,96 @@ mod tests {
     }
 
     #[test]
-    fn matches_a_model_across_flushes_merges_and_restarts() {
+    fn a_merge_changes_nothing_for_reads() {
         for seed in 0..5 {
             let dir = tempdir().unwrap();
             let mut rng = StdRng::seed_from_u64(seed);
             let mut model = Model::new();
-            for _ in 0..4 {
-                let set = TableSet::open(dir.path()).unwrap();
-                check(&set, &model, 2000);
-                fill(&set, &mut model, &mut rng, 15, 2000);
-                check(&set, &model, 2000);
-                set.compact_in_background();
-                set.wait_for_compaction();
-                check(&set, &model, 2000);
-                assert!(set.ids().len() < 15, "nothing was merged");
-                assert_eq!(file_names(&dir).len(), set.ids().len());
-            }
-        }
-    }
-
-    #[test]
-    fn reads_stay_correct_while_merging() {
-        let dir = tempdir().unwrap();
-        let set = TableSet::open(dir.path()).unwrap();
-        let done = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            for _ in 0..2 {
-                scope.spawn(|| {
-                    while !done.load(SeqCst) {
-                        if let Some(first) = set.get("a").unwrap() {
-                            let second = set.get("a").unwrap().unwrap();
-                            assert!(second.timestamp >= first.timestamp);
-                        }
-                        for record in set.scan(Bound::Unbounded, Bound::Unbounded) {
-                            record.unwrap();
-                        }
+            let mut files = Vec::new();
+            // Timestamps are out of order and often tied, as earlier versions allowed.
+            for id in 1..=12 {
+                let mut batch = Model::new();
+                for _ in 0..rng.gen_range(1..300) {
+                    let key = format!("k{:05}", rng.gen_range(0..2000));
+                    let value = format!("{}-{}", id, "x".repeat(rng.gen_range(0..200)));
+                    let mut record = record(&key, &value, rng.gen_range(0..50));
+                    if rng.gen_bool(0.2) {
+                        record.value = None;
                     }
-                });
+                    apply(&mut batch, record);
+                }
+                let records: Vec<Record> = batch.into_values().collect();
+                files.push(file(&dir, id, &records));
+                for record in records {
+                    apply(&mut model, record);
+                }
             }
-            for i in 1..200 {
-                set.flush(vec![
-                    record("a", "v", i),
-                    record(&format!("b{}", i), "v", i),
-                ])
-                .unwrap();
+            check(&files, &model, 2000);
+            for id in 13..16 {
+                let start = rng.gen_range(0..files.len() - 3);
+                let merged = merge(&dir, id, &files[start..start + 4]);
+                files.splice(start..start + 4, [merged]);
+                check(&files, &model, 2000);
             }
-            done.store(true, SeqCst);
-        });
-        assert_eq!(set.get("a").unwrap().unwrap().timestamp, 199);
-    }
-
-    #[test]
-    fn an_older_timestamp_in_a_newer_file_loses_and_a_tie_goes_to_the_newer_file() {
-        let dir = tempdir().unwrap();
-        let set = TableSet::open(dir.path()).unwrap();
-        set.flush(vec![record("late", "right", 9), record("tie", "wrong", 5)])
-            .unwrap();
-        set.flush(vec![record("late", "wrong", 3), record("tie", "right", 5)])
-            .unwrap();
-        for _ in 0..2 {
-            assert_eq!(
-                set.get("late").unwrap().unwrap().value.as_deref(),
-                Some("right")
-            );
-            assert_eq!(
-                set.get("tie").unwrap().unwrap().value.as_deref(),
-                Some("right")
-            );
-            let tables = set.inner.snapshot();
-            set.inner.merge(&tables).unwrap();
         }
     }
 
     #[test]
-    fn a_delete_marker_survives_a_merge_and_hides_older_values_that_arrive_later() {
+    fn a_merge_that_is_stopped_leaves_no_file() {
         let dir = tempdir().unwrap();
-        let set = TableSet::open(dir.path()).unwrap();
-        let deleted = Record {
-            key: "k".to_string(),
-            value: None,
-            timestamp: 2,
-        };
-        set.flush(vec![record("k", "old", 1)]).unwrap();
-        set.flush(vec![deleted.clone()]).unwrap();
-        set.inner.merge(&set.inner.snapshot()).unwrap();
-        assert_eq!(set.get("k").unwrap(), Some(deleted.clone()));
-        drop(set);
+        let inputs = [file(&dir, 1, &[record("a", "", 1)])];
+        let stopped = merge_files(dir.path(), 2, &inputs, &AtomicBool::new(true)).unwrap();
+        assert!(stopped.is_none());
+        assert_eq!(file_names(&dir), ["1.sst"]);
+    }
 
-        let set = TableSet::open(dir.path()).unwrap();
-        set.flush(vec![record("k", "late", 1)]).unwrap();
-        for _ in 0..2 {
-            assert_eq!(set.get("k").unwrap(), Some(deleted.clone()));
-            let scanned: Result<Vec<Record>> =
-                set.scan(Bound::Unbounded, Bound::Unbounded).collect();
-            assert_eq!(scanned.unwrap(), [deleted.clone()]);
-            set.inner.merge(&set.inner.snapshot()).unwrap();
+    #[test]
+    fn picks_runs_of_similar_files_and_respects_splits() {
+        let none = [false; 20];
+        assert_eq!(pick_merge(&[1, 1, 1], &none), None);
+        assert_eq!(pick_merge(&[1, 1, 1, 1], &none), Some(0..4));
+        // Rewriting the large file to add three small ones would not pay off.
+        assert_eq!(pick_merge(&[100, 1, 1, 1], &none), None);
+        assert_eq!(pick_merge(&[100, 1, 1, 1, 1], &none), Some(1..5));
+        assert_eq!(pick_merge(&[4, 1, 1, 1, 1], &none), Some(1..5));
+        assert_eq!(pick_merge(&[4, 4, 1, 1, 1], &none), Some(0..5));
+
+        // Another branch has only the first two files.
+        let mut split = none;
+        split[1] = true;
+        assert_eq!(pick_merge(&[1, 1, 1, 1], &split), None);
+        assert_eq!(pick_merge(&[1, 1, 1, 1, 1, 1], &split), Some(2..6));
+        // Too many files for fast reads.
+        assert!(pick_merge(&[1; 17], &[true; 16]).is_some());
+    }
+
+    #[test]
+    fn file_counts_and_rewrites_stay_logarithmic() {
+        let mut sizes: Vec<u64> = Vec::new();
+        let mut rewritten = 0;
+        for _ in 0..10_000 {
+            sizes.push(1);
+            while let Some(run) = pick_merge(&sizes, &vec![false; sizes.len()]) {
+                let total = sizes[run.clone()].iter().sum();
+                rewritten += total;
+                sizes.splice(run, [total]);
+            }
+            assert!(sizes.len() <= 20, "{:?}", sizes);
         }
+        assert!(rewritten < 10_000 * 14, "rewrote {}", rewritten);
     }
 
     #[test]
     fn scans_respect_their_bounds() {
         let dir = tempdir().unwrap();
-        let set = TableSet::open(dir.path()).unwrap();
         // Enough records to span several blocks.
         let records: Vec<Record> = (0..1000)
             .map(|i| record(&format!("k{:05}", i), &"v".repeat(50), 1))
             .collect();
-        set.flush(records).unwrap();
+        let files = [file(&dir, 1, &records)];
         let key = |i: usize| format!("k{:05}", i);
         for i in [0, 1, 57, 500, 998] {
-            let count = |start, end| set.scan(start, end).count();
+            let count = |start, end| Scan::new(&files, start, end).count();
             let (a, b) = (key(i), key(i + 1));
             assert_eq!(
                 count(Bound::Included(a.clone()), Bound::Included(b.clone())),
@@ -711,47 +641,26 @@ mod tests {
     }
 
     #[test]
-    fn recovers_from_a_merge_that_stopped_before_removing_its_inputs() {
-        let dir = tempdir().unwrap();
-        let mut model = Model::new();
-        let set = TableSet::open(dir.path()).unwrap();
-        fill(&set, &mut model, &mut StdRng::seed_from_u64(1), 3, 500);
-        let tables = set.inner.snapshot();
-        let saved: Vec<(PathBuf, Vec<u8>)> = tables[..2]
-            .iter()
-            .map(|table| (table.path().to_path_buf(), fs::read(table.path()).unwrap()))
-            .collect();
-        set.inner.merge(&tables).unwrap();
-        drop(set);
-        for (path, bytes) in saved {
-            fs::write(path, bytes).unwrap();
-        }
-        fs::write(dir.path().join("3.merge.tmp"), "half a merge").unwrap();
-        fs::write(dir.path().join("4.sst.tmp"), "half a flush").unwrap();
-
-        let set = TableSet::open(dir.path()).unwrap();
-        assert_eq!(file_names(&dir), ["1.sst", "2.sst", "3.sst"]);
-        check(&set, &model, 500);
-    }
-
-    #[test]
     fn reports_damage_instead_of_returning_wrong_data() {
         let dir = tempdir().unwrap();
-        let set = TableSet::open(dir.path()).unwrap();
-        set.flush(vec![record("k", "value", 1)]).unwrap();
-        drop(set);
+        file(&dir, 1, &[record("k", "value", 1)]);
         let path = dir.path().join("1.sst");
         let good = fs::read(&path).unwrap();
+        let read = || {
+            let file = Arc::new(DataFile::unopened(dir.path(), 1));
+            file.open()?;
+            get_from(&[file], "k", None)
+        };
+        assert!(read().unwrap().is_some());
         for position in 0..good.len() {
             let mut bad = good.clone();
             bad[position] ^= 1;
             fs::write(&path, bad).unwrap();
-            let result = TableSet::open(dir.path()).and_then(|set| set.get("k"));
-            assert!(result.is_err(), "flipped byte {} went unnoticed", position);
+            assert!(read().is_err(), "flipped byte {} went unnoticed", position);
         }
         for len in 0..good.len() {
             fs::write(&path, &good[..len]).unwrap();
-            assert!(TableSet::open(dir.path()).is_err());
+            assert!(read().is_err());
         }
     }
 
@@ -776,10 +685,14 @@ mod tests {
         apply(&mut model, record("last", "v", 1));
 
         for _ in 0..2 {
-            let set = TableSet::open(dir.path()).unwrap();
-            check(&set, &model, 200);
+            let files = open_unbranched(dir.path()).unwrap();
+            check(&files, &model, 200);
             assert_eq!(
-                set.get("shared").unwrap().unwrap().value.as_deref(),
+                get_from(&files, "shared", None)
+                    .unwrap()
+                    .unwrap()
+                    .value
+                    .as_deref(),
                 Some("150")
             );
             assert_eq!(
@@ -793,19 +706,23 @@ mod tests {
     fn repeats_an_interrupted_conversion_without_losing_later_files() {
         let dir = tempdir().unwrap();
         write_legacy(&dir, 1, &[record("k", "first", 1)], "");
-        drop(TableSet::open(dir.path()).unwrap());
+        open_unbranched(dir.path()).unwrap();
 
         // The old file was not removed in time.
         write_legacy(&dir, 1, &[record("k", "first", 1)], "");
-        drop(TableSet::open(dir.path()).unwrap());
+        open_unbranched(dir.path()).unwrap();
         assert_eq!(file_names(&dir), ["1.sst"]);
 
         // An earlier version ran again and reused the number.
         write_legacy(&dir, 1, &[record("k", "second", 2)], "");
-        let set = TableSet::open(dir.path()).unwrap();
+        let files = open_unbranched(dir.path()).unwrap();
         assert_eq!(file_names(&dir), ["1.sst", "2.sst"]);
         assert_eq!(
-            set.get("k").unwrap().unwrap().value.as_deref(),
+            get_from(&files, "k", None)
+                .unwrap()
+                .unwrap()
+                .value
+                .as_deref(),
             Some("second")
         );
     }
@@ -814,27 +731,14 @@ mod tests {
     fn refuses_an_old_file_damaged_in_the_middle() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("1.log"), "nonsense\n{}\n").unwrap();
-        assert!(TableSet::open(dir.path()).is_err());
+        assert!(open_unbranched(dir.path()).is_err());
         assert_eq!(file_names(&dir), ["1.log"]);
-    }
-
-    #[test]
-    fn refuses_a_folder_that_is_already_open() {
-        let dir = tempdir().unwrap();
-        let set = TableSet::open(dir.path()).unwrap();
-        assert!(TableSet::open(dir.path()).is_err());
-        drop(set);
-        assert!(TableSet::open(dir.path()).is_ok());
     }
 
     #[test]
     fn rejects_unsorted_records() {
         let dir = tempdir().unwrap();
-        let set = TableSet::open(dir.path()).unwrap();
-        assert!(set
-            .flush(vec![record("b", "", 1), record("a", "", 1)])
-            .is_err());
-        assert!(set.flush(vec![record("a", "", 1)]).is_ok());
-        assert_eq!(set.get("b").unwrap(), None);
+        let unsorted = [record("b", "", 1), record("a", "", 1)];
+        assert!(write_table(dir.path(), 1, &unsorted).is_err());
     }
 }

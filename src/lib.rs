@@ -2,6 +2,8 @@ mod datastore;
 mod error;
 mod routes;
 
-pub use datastore::{LsmEngine, Operations};
+pub use datastore::{
+    Branch, BranchInfo, Change, Conflict, LsmEngine, Merged, OnConflict, Operations, Options,
+};
 pub use error::Result;
-pub use routes::{delete_key, get_key, put_key, scan_keys};
+pub use routes::configure;

@@ -30,15 +30,15 @@ where
     Option::deserialize(deserializer)
 }
 
+mod branches;
 mod lsm;
-mod memtable;
 mod scan;
 mod table;
 mod tables;
 mod wal;
 
-pub use self::lsm::LsmEngine;
-pub use self::tables::TableSet;
+pub use self::branches::{BranchInfo, Change};
+pub use self::lsm::{Branch, Conflict, LsmEngine, Merged, OnConflict, Options};
 
 #[cfg(test)]
 mod tests {

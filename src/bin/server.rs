@@ -2,7 +2,7 @@ use std::env::current_dir;
 
 use actix_web::{get, web::Data, App, HttpResponse, HttpServer, Responder};
 use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod};
-use tortoise_datastore::{delete_key, get_key, put_key, scan_keys, LsmEngine};
+use tortoise_datastore::{configure, LsmEngine};
 use tracing::info;
 use tracing_subscriber;
 
@@ -26,10 +26,7 @@ async fn main() -> std::io::Result<()> {
         App::new()
             .app_data(Data::new(engine.clone()))
             .service(hello)
-            .service(scan_keys)
-            .service(get_key)
-            .service(put_key)
-            .service(delete_key)
+            .configure(configure)
     })
     .bind_openssl("0.0.0.0:8088", builder)?
     .run()
