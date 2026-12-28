@@ -124,6 +124,14 @@ impl State {
 
     fn add(&mut self, records: Vec<Record>) {
         for record in records {
+            // Earlier versions could log an older record after a newer one.
+            let superseded = self
+                .recent
+                .get(record.key.as_str())
+                .is_some_and(|current| current.timestamp > record.timestamp);
+            if superseded {
+                continue;
+            }
             self.written +=
                 (record.key.len() + record.value.as_ref().map_or(0, String::len)) as u64;
             self.recent

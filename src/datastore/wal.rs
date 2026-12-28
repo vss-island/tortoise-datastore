@@ -2,18 +2,19 @@
 //!
 //! ```text
 //! log    : batch*
-//! batch  : 0x1E, header, entry*
-//! header : number, length of the entries, crc32 of both and the entries, newline
+//! batch  : tab, header, entry*
+//! header : JSON with the batch's number, length and checksum, newline
 //! entry  : JSON, newline
 //! ```
-//!
-//! The three fields of the header are in hexadecimal, with leading zeros and a space between.
 //!
 //! A batch is written and synced as a whole before the next one starts. So after a crash or a
 //! power loss only the last batch can be incomplete, and nothing in it was confirmed. Damage
 //! before that means that confirmed changes are lost.
 //!
-//! JSON escapes the byte 0x1E, so it only ever appears at the start of a batch.
+//! JSON strings escape tabs, so one only ever appears at the start of a batch.
+//!
+//! Versions without batches drop lines that they can't read before they check the version.
+//! So that they refuse this log and leave it alone, a header also passes for a bare record.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -34,9 +35,18 @@ pub const VERSION: u32 = 2;
 /// Had branches, but no batches.
 const VERSION_WITHOUT_BATCHES: u32 = 1;
 
-const BATCH_START: u8 = 0x1E;
-/// The start byte, 16 + 16 + 8 digits, two spaces and a newline.
-const HEADER_LEN: usize = 44;
+const BATCH_START: u8 = b'\t';
+const HEADER_LEN: usize = 108;
+/// Where the two numbers are in a header.
+const NUMBER_AT: usize = 47;
+const LEN_AT: usize = 72;
+
+fn header(number: u64, len: u64, crc: u32) -> String {
+    format!(
+        "\t{{\"key\":\"\",\"value\":null,\"timestamp\":0,\
+         \"batch\":\"{number:016x}\",\"len\":\"{len:016x}\",\"crc\":\"{crc:08x}\"}}\n"
+    )
+}
 
 /// One line of the log. Each line takes effect completely or, after a crash, not at all.
 ///
@@ -260,15 +270,28 @@ impl Wal {
     pub fn replace(&mut self, lines: &[u8]) -> Result<()> {
         self.check_usable()?;
         let batch = to_batch(self.next_batch, lines);
-        let temporary = write_temporary(&self.path, &batch)?;
+        // Opens all it needs first. Failing to once the log has been replaced, because too many
+        // files are open, would stop all writes.
+        let folder = open_parent_dir(&self.path)?;
+        let temporary = self.path.with_extension("tmp");
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&temporary)?;
+        file.set_len(0)?;
+        file.write_all(&batch)?;
+        file.sync_all()?;
         fs::rename(&temporary, &self.path)?;
-        // From here on the open file is no longer the log, so nothing may be appended to it.
-        self.failed = true;
-        sync_parent_dir(&self.path)?;
-        self.file = OpenOptions::new().append(true).open(&self.path)?;
+        self.file = file;
         self.synced_len = batch.len() as u64;
         self.next_batch += 1;
-        self.failed = false;
+        if let Some(folder) = folder {
+            if let Err(e) = folder.sync_all() {
+                // After a power loss, the old log could be back.
+                self.failed = true;
+                return Err(e.into());
+            }
+        }
         Ok(())
     }
 
@@ -283,18 +306,17 @@ impl Wal {
 }
 
 fn to_batch(number: u64, lines: &[u8]) -> Vec<u8> {
-    let fields = format!("{:016x} {:016x}", number, lines.len());
-    let mut batch = Vec::with_capacity(HEADER_LEN + lines.len());
-    batch.push(BATCH_START);
-    batch.extend_from_slice(fields.as_bytes());
-    batch.extend_from_slice(format!(" {:08x}\n", checksum(fields.as_bytes(), lines)).as_bytes());
+    let len = lines.len() as u64;
+    let mut batch = header(number, len, checksum(number, len, lines)).into_bytes();
+    debug_assert_eq!(batch.len(), HEADER_LEN);
     batch.extend_from_slice(lines);
     batch
 }
 
-fn checksum(fields: &[u8], lines: &[u8]) -> u32 {
+fn checksum(number: u64, len: u64, lines: &[u8]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
-    hasher.update(fields);
+    hasher.update(&number.to_le_bytes());
+    hasher.update(&len.to_le_bytes());
     hasher.update(lines);
     hasher.finalize()
 }
@@ -314,24 +336,24 @@ fn read_batch(bytes: &[u8]) -> Batch<'_> {
     if bytes[0] != BATCH_START {
         return Batch::Damaged;
     }
-    let Some((header, rest)) = bytes.split_at_checked(HEADER_LEN) else {
+    let Some((start, rest)) = bytes.split_at_checked(HEADER_LEN) else {
         return Batch::CutOff;
     };
-    let number = |digits: &[u8]| u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok();
-    let (Some(batch), Some(len)) = (number(&header[1..17]), number(&header[18..34])) else {
+    let field = |at: usize| {
+        let digits = std::str::from_utf8(&start[at..at + 16]).ok()?;
+        u64::from_str_radix(digits, 16).ok()
+    };
+    let (Some(number), Some(len)) = (field(NUMBER_AT), field(LEN_AT)) else {
         return Batch::Damaged;
     };
     let Some(lines) = usize::try_from(len).ok().and_then(|len| rest.get(..len)) else {
         return Batch::CutOff;
     };
-    // Compares the text, so that every byte of the header counts.
-    if header[34..] != *format!(" {:08x}\n", checksum(&header[1..34], lines)).as_bytes() {
+    // Compares the whole header, so that every byte of it counts.
+    if start != header(number, len, checksum(number, len, lines)).as_bytes() {
         return Batch::Damaged;
     }
-    Batch::Complete {
-        number: batch,
-        lines,
-    }
+    Batch::Complete { number, lines }
 }
 
 #[derive(Default)]
@@ -435,29 +457,21 @@ pub fn add_line(lines: &mut Vec<u8>, line: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-/// Writes and syncs a file next to `path`, ready to be renamed over it.
-fn write_temporary(path: &Path, contents: &[u8]) -> Result<PathBuf> {
-    let temporary = path.with_extension("tmp");
-    let mut file = File::create(&temporary)?;
-    file.write_all(contents)?;
-    file.sync_all()?;
-    Ok(temporary)
-}
-
 /// Makes a created or renamed file survive a power loss.
 pub fn sync_parent_dir(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        File::open(parent)?.sync_all()?;
+    if let Some(folder) = open_parent_dir(path)? {
+        folder.sync_all()?;
     }
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
+}
+
+/// The folder that `path` is in, where the system can sync one.
+fn open_parent_dir(path: &Path) -> Result<Option<File>> {
+    if !cfg!(unix) {
+        return Ok(None);
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    Ok(Some(File::open(parent.unwrap_or(Path::new(".")))?))
 }
 
 #[cfg(test)]
@@ -575,6 +589,7 @@ mod tests {
                 0x80,
                 full[position],
                 full[position] ^ BATCH_START,
+                full[position] ^ b' ',
             ] {
                 let mut changed = full.clone();
                 changed[position] ^= change;
@@ -591,6 +606,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Versions without batches drop lines that they can't parse, so there may be none.
+    #[test]
+    fn earlier_versions_find_no_damage_but_not_the_start_they_need_either() {
+        let (full, _) = log(&[&[START], &[write("a")]]);
+        let parsed = parse_without_batches(&full);
+        assert_eq!(parsed.damaged_at, None);
+        assert!(matches!(parsed.entries[0], Entry::Write { .. }));
+        assert_ne!(parsed.bare_records, parsed.entries.len());
     }
 
     #[test]
@@ -626,7 +651,7 @@ mod tests {
                 timestamp: 1,
             }],
         };
-        let (full, _) = log(&[&[START], &[entry.clone()]]);
+        let (full, _) = log(&[&[START], std::slice::from_ref(&entry)]);
         assert_eq!(full.iter().filter(|b| **b == BATCH_START).count(), 2);
         assert_eq!(TestLog::new(&full).entries(), [START, entry]);
     }
