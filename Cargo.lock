@@ -1392,6 +1392,7 @@ dependencies = [
  "crc32fast",
  "futures-util",
  "imbl",
+ "libc",
  "openssl",
  "percent-encoding",
  "prometheus",

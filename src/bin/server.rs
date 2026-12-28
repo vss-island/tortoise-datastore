@@ -99,7 +99,8 @@ fn has_old_data(dir: &Path) -> bool {
     wal_has_data || sst_has_data
 }
 
-/// Connections share the limit on open files with data files, so they get half of it.
+/// Raises the limit on open files as far as the system allows. Connections count towards it, like
+/// data files, so they get half of it.
 fn max_connections() -> usize {
     let open_files = rlimit::increase_nofile_limit(rlimit::INFINITY).unwrap_or(1024);
     MAX_CONNECTIONS.min(open_files as usize / 2)
@@ -164,6 +165,8 @@ async fn main() -> Result<()> {
     let data_dir = config.data_dir.canonicalize()?;
     // The storage engine opens some of its files relative to the current directory.
     env::set_current_dir(&data_dir)?;
+    // First, because it also raises the limit on open files that the storage engine goes by.
+    let max_connections = max_connections();
     let engine = LsmEngine::open(&data_dir)
         .with_context(|| format!("could not open data in {}", data_dir.display()))?;
 
@@ -182,7 +185,7 @@ async fn main() -> Result<()> {
             .configure(configure)
     })
     .workers(workers)
-    .max_connections((max_connections() / workers).max(1))
+    .max_connections((max_connections / workers).max(1))
     .shutdown_timeout(SHUTDOWN_TIMEOUT.as_secs())
     .disable_signals();
     let (server, scheme) = match tls {
