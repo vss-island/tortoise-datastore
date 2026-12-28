@@ -10,7 +10,8 @@
 //! is what the branch changed, and a merge compares the parent with the base to find
 //! conflicts.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::{Bound, Deref};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -33,6 +34,8 @@ use crate::Result;
 
 /// The saved state is split into batches of about this size.
 const BATCH_BYTES: u64 = 256 * 1024;
+/// How many flushes to look for at once, at least.
+const MIN_FLUSHES: usize = 8;
 /// About how much a record takes in the log besides its key and value.
 const RECORD_OVERHEAD: u64 = 60;
 
@@ -317,6 +320,15 @@ impl State {
             recent,
         }
     }
+}
+
+/// Leaves only the first ones in order.
+fn keep_first<T: Ord>(items: &mut Vec<T>, count: usize) {
+    if items.len() > count {
+        items.select_nth_unstable(count);
+        items.truncate(count);
+    }
+    items.sort_unstable();
 }
 
 fn with_file(files: &FileList, file: Arc<DataFile>) -> FileList {
@@ -680,41 +692,60 @@ impl Branches {
             .collect()
     }
 
-    /// What to write to a file next in order to free memory, if there is something worth it.
+    /// What to write to files next in order to free memory, best first. Only what frees at least
+    /// `min_own` bytes, unless a branch started with it.
     ///
     /// Records that a branch started with stay in memory after its parent has moved them to a
     /// file, because the parent's file can have newer ones. They are freed once all branches
     /// from that time have them in files, so this starts with the oldest ones.
-    pub fn pick_flush(&self, min_own: u64) -> Option<(BranchId, Flushed)> {
-        let mut oldest: Option<&BranchData> = None;
-        let mut largest: Option<&BranchData> = None;
+    pub fn find_flushes(&self, min_own: u64) -> VecDeque<(BranchId, Flushed)> {
+        let mut left_behind = Vec::new();
+        let mut own = Vec::new();
         for branch in self.by_id.values() {
             let parent = self.by_id.get(&branch.parent);
-            let left_behind = !branch.base.recent.is_empty()
-                && parent.is_none_or(|parent| parent.state.last_flush != branch.base.last_flush);
-            let age = |branch: &BranchData| (branch.base.last_flush, branch.id);
-            if left_behind && oldest.is_none_or(|oldest| age(branch) < age(oldest)) {
-                oldest = Some(branch);
-            }
-            let own = branch.state.own_memory();
-            if own >= min_own.max(1) && largest.is_none_or(|l| own > l.state.own_memory()) {
-                largest = Some(branch);
-            }
-        }
-        match (oldest, largest) {
-            (Some(oldest), Some(largest)) if oldest.base.memory >= largest.state.own_memory() => {
-                Some((oldest.id, Flushed::Base))
-            }
-            // Else the file would also get what it started with, and that would stay in memory.
-            (_, Some(largest))
-                if !largest.base.recent.is_empty() && largest.state.is_based_on(&largest.base) =>
+            if !branch.base.recent.is_empty()
+                && parent.is_none_or(|parent| parent.state.last_flush != branch.base.last_flush)
             {
-                Some((largest.id, Flushed::Base))
+                left_behind.push((branch.base.last_flush, branch.id, branch.base.memory));
             }
-            (_, Some(largest)) => Some((largest.id, Flushed::State)),
-            (Some(oldest), None) => Some((oldest.id, Flushed::Base)),
-            (None, None) => None,
+            let memory = branch.state.own_memory();
+            if memory >= min_own {
+                own.push((Reverse(memory), branch.id));
+            }
         }
+        // This looked at all branches, so it finds enough for a while. But the order gets worse.
+        let count = MIN_FLUSHES.max(self.by_id.len() / 64);
+        let oldest = left_behind.iter().min();
+        let largest = own.iter().min();
+        let oldest_first = match (oldest, largest) {
+            (Some((_, _, oldest)), Some((Reverse(largest), _))) => oldest >= largest,
+            (oldest, _) => oldest.is_some(),
+        };
+        if oldest_first {
+            keep_first(&mut left_behind, count);
+            let flushes = left_behind.into_iter();
+            flushes.map(|(_, id, _)| (id, Flushed::Base)).collect()
+        } else {
+            keep_first(&mut own, count);
+            let flushes = own.into_iter();
+            flushes.map(|(_, id)| (id, Flushed::State)).collect()
+        }
+    }
+
+    /// Whether what `find_flushes` found is still there.
+    pub fn is_worth_flushing(&self, id: BranchId, what: Flushed, min_own: u64) -> bool {
+        self.by_id(id).is_some_and(|branch| match what {
+            Flushed::State => branch.state.own_memory() >= min_own,
+            Flushed::Base => !branch.base.recent.is_empty(),
+        })
+    }
+
+    /// Whether what the branch started with has to go to a file first. Else the file for its
+    /// current records would get that too, and it would still stay in memory.
+    pub fn has_base_in_memory(&self, id: BranchId) -> bool {
+        self.by_id(id).is_some_and(|branch| {
+            !branch.base.recent.is_empty() && branch.state.is_based_on(&branch.base)
+        })
     }
 
     fn insert(&mut self, branch: BranchData) {

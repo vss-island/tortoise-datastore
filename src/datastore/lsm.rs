@@ -320,6 +320,7 @@ impl LsmEngine {
             flush_pause: 0,
             flushed_base: None,
             not_worth_flushing: None,
+            to_flush: VecDeque::new(),
             merging: None,
             planning: Vec::new(),
             waiting: VecDeque::new(),
@@ -716,6 +717,8 @@ struct Writer {
     flushed_base: Option<FlushedBase>,
     /// With this much memory in use, there was nothing worth writing to a file.
     not_worth_flushing: Option<u64>,
+    /// What to write to files next if that is needed to free memory.
+    to_flush: VecDeque<(BranchId, Flushed)>,
     merging: Option<JoinHandle<()>>,
     /// Large merges of branches, and those that wait for their turn.
     planning: Vec<Planning>,
@@ -1154,20 +1157,33 @@ impl Writer {
             self.not_worth_flushing = None;
             return None;
         }
-        // Looking for something goes through all branches, so not on every write.
+        // Readers may hold the memory. Writing ever smaller files wouldn't free it.
+        let min_own = (max / 65536).max(1);
+        while let Some((id, what)) = self.to_flush.pop_front() {
+            if !self.branches.is_worth_flushing(id, what, min_own) {
+                continue;
+            }
+            if what == Flushed::State && self.branches.has_base_in_memory(id) {
+                self.to_flush.push_front((id, what));
+                return Some((id, Flushed::Base));
+            }
+            return Some((id, what));
+        }
+        // Looking for more goes through all branches, so not on every write.
         if let Some(before) = &mut self.not_worth_flushing {
             *before = used.min(*before);
             if used - *before < max / 64 {
                 return None;
             }
         }
-        // Readers may hold the memory. Writing ever smaller files wouldn't free it.
-        let next = self.branches.pick_flush(max / 65536);
-        self.not_worth_flushing = next.is_none().then_some(used);
-        if next.is_none() {
+        self.to_flush = self.branches.find_flushes(min_own);
+        if self.to_flush.is_empty() {
+            self.not_worth_flushing = Some(used);
             self.flushed_base = None;
+            return None;
         }
-        next
+        self.not_worth_flushing = None;
+        self.next_flush()
     }
 
     /// What the file for `state` can build on, so that it doesn't need all records again.
