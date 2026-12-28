@@ -164,7 +164,7 @@ pub fn matching(
             sum.wrapping_add(hash_of(&item.key, &item.value))
         });
         // Else this would take long for the many states during a backup.
-        let few = possible.len() <= 2;
+        let few = possible.len() <= 100;
         keep(&mut possible, |model| {
             let values = &mut model.branches[name].values;
             if values.hash() != hash {

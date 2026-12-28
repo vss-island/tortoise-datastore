@@ -27,6 +27,8 @@ pub struct Values {
     map: OrdMap<Text, Held>,
     /// Of all keys and values, to compare quickly.
     hash: u64,
+    /// Of all keys and versions that are known.
+    versions: u64,
 }
 
 impl Values {
@@ -54,6 +56,9 @@ impl Values {
         };
         if let Some(old) = &old {
             self.hash = self.hash.wrapping_sub(hash_of(key, &old.value));
+            if let Some(version) = &old.version {
+                self.versions = self.versions.wrapping_sub(hash_of(key, version));
+            }
         }
         value.is_some() || old.is_some()
     }
@@ -68,6 +73,7 @@ impl Values {
                 "{key} has version {version}, but nobody changed it since {known}"
             )),
             (None, Some(version)) => {
+                self.versions = self.versions.wrapping_add(hash_of(key, version));
                 let (value, version) = (held.value.clone(), Some(version.into()));
                 self.map.insert(key.into(), Held { value, version });
                 Ok(())
@@ -164,12 +170,14 @@ impl Model {
             .collect()
     }
 
-    /// The same for models that hold the same, apart from versions.
+    /// The same for models that hold and know the same.
     pub fn fingerprint(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         (self.list(), self.transfers).hash(&mut hasher);
         for branch in self.branches.values() {
-            (branch.values.hash, branch.base.hash).hash(&mut hasher);
+            for values in [&branch.values, &branch.base] {
+                (values.hash, values.versions).hash(&mut hasher);
+            }
             (&branch.shared, branch.transfers).hash(&mut hasher);
         }
         hasher.finish()

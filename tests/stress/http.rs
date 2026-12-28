@@ -3,7 +3,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
@@ -47,7 +47,8 @@ struct Response {
 
 pub struct Client {
     address: String,
-    connection: Option<BufReader<TcpStream>>,
+    /// With the time of its last use.
+    connection: Option<(BufReader<TcpStream>, Instant)>,
 }
 
 impl Client {
@@ -75,12 +76,13 @@ impl Client {
 
     fn send(&mut self, request: &Request) -> Result<Response, Failure> {
         let mut connection = match self.connection.take() {
-            Some(connection) => connection,
-            None => BufReader::new(self.connect().map_err(|_| Failure::NotSent)?),
+            // The server closes those that have been idle for a few seconds.
+            Some((connection, used)) if used.elapsed() < Duration::from_secs(2) => connection,
+            _ => BufReader::new(self.connect().map_err(|_| Failure::NotSent)?),
         };
         let (response, keep) = exchange(&mut connection, request).map_err(|_| Failure::Unknown)?;
         if keep {
-            self.connection = Some(connection);
+            self.connection = Some((connection, Instant::now()));
         }
         Ok(response)
     }

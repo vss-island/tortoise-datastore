@@ -154,7 +154,7 @@ impl Worker {
 
     fn step(&mut self) -> Checked {
         // These take much longer than the others.
-        if self.rng.gen_bool(0.004) {
+        if self.rng.gen_ratio(self.config.races, 1000) {
             return self.race();
         }
         match self.rng.gen_range(0..100) {
@@ -572,19 +572,44 @@ impl Worker {
     fn race(&mut self) -> Checked {
         let name = self.branch();
         let generation = self.generation;
-        for _ in 0..self.rng.gen_range(1..5) {
-            self.change_many(&name)?;
-        }
         let list = self.model.list();
         let Some(Some(parent)) = list.get(&name).cloned() else {
             return Ok(());
         };
+        for _ in 0..self.rng.gen_range(1..5) {
+            self.change_many(&name)?;
+        }
+        // Conflicts show best whether each request has seen the others.
+        let grandparent = list.get(&parent).cloned().flatten();
+        for branch in [Some(parent.clone()), grandparent].into_iter().flatten() {
+            if self.rng.gen() {
+                self.change_many(&branch)?;
+            }
+        }
         if self.generation != generation {
             return Ok(());
         }
         let mut lanes = vec![vec![self.random_merge(&name)]];
         if self.rng.gen_bool(0.3) {
             lanes[0].push(self.random_merge(&name));
+        }
+        if self.rng.gen_bool(0.3) {
+            // The changes are still on their way to a data file when the branch gets others.
+            let update = |changes| Ask::Update {
+                branch: name.clone(),
+                conditions: Vec::new(),
+                changes,
+            };
+            let most = self.keys.chunks(MAX_CHANGES).take(3).map(|keys| {
+                let value: Text = "all".into();
+                let changes = keys.iter().map(|key| (key.clone(), Some(value.clone())));
+                update(changes.collect())
+            });
+            lanes[0].splice(0..0, most);
+        }
+        if parent != MAIN && self.rng.gen_bool(0.5) {
+            // Changes what the other one starts from, or what it changes.
+            lanes.push(vec![self.random_merge(&parent)]);
         }
         for (branch, from) in [(&name, &parent), (&parent, &name)] {
             let mut steps = Vec::new();

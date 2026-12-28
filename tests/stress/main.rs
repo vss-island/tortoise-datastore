@@ -13,6 +13,7 @@
 //! - `TORTOISE_STRESS_BRANCHES=20`: the most branches of each worker.
 //! - `TORTOISE_STRESS_KEYS=2000`: the most keys of each worker in each branch.
 //! - `TORTOISE_STRESS_KILL_EVERY=3`: average seconds between two kills or stops.
+//! - `TORTOISE_STRESS_RACES=4`: how many of 1,000 steps are several requests at once.
 //! - `TORTOISE_STRESS_SEED`: repeats the choices of an earlier run, though not its timing.
 //! - `TORTOISE_STRESS_DIR`: folder for the data, by default the one for temporary files.
 //!
@@ -64,6 +65,7 @@ pub struct Config {
     pub branches: usize,
     pub keys: usize,
     pub kill_every: u64,
+    pub races: u32,
     pub seed: u64,
 }
 
@@ -86,6 +88,7 @@ impl Config {
             branches: setting("BRANCHES", 20).max(1) as usize,
             keys: setting("KEYS", 2000).max(1) as usize,
             kill_every: setting("KILL_EVERY", 3).max(1),
+            races: setting("RACES", 4).min(1000) as u32,
             seed: setting("SEED", now.as_secs()),
         }
     }
