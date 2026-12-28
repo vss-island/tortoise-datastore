@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod};
 use tortoise_datastore::{
     configure, limit_requests, record_requests, require_token, AccessControl, HttpMetrics, Limits,
-    LsmEngine,
+    LsmEngine, Options,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -39,6 +39,7 @@ struct Config {
     tls: Option<TlsConfig>,
     admin_token: Option<String>,
     allow_no_auth: bool,
+    recover: bool,
     max_requests: usize,
 }
 
@@ -55,9 +56,9 @@ impl Config {
             _ => bail!("set both TORTOISE_TLS_CERT and TORTOISE_TLS_KEY to use TLS, or neither"),
         };
         let allow_no_auth = match var("TORTOISE_ALLOW_NO_AUTH").as_deref() {
-            None => false,
+            None | Some("0") => false,
             Some("1") => true,
-            Some(_) => bail!("TORTOISE_ALLOW_NO_AUTH can only be 1, or not set"),
+            Some(other) => bail!("TORTOISE_ALLOW_NO_AUTH must be 0 or 1, not {other}"),
         };
         let max_requests = match var("TORTOISE_MAX_REQUESTS") {
             None => DEFAULT_MAX_REQUESTS,
@@ -74,6 +75,11 @@ impl Config {
             tls,
             admin_token: var("TORTOISE_ADMIN_TOKEN"),
             allow_no_auth,
+            recover: match var("TORTOISE_RECOVER").as_deref() {
+                None | Some("0") => false,
+                Some("1") => true,
+                Some(other) => bail!("TORTOISE_RECOVER must be 0 or 1, not {other}"),
+            },
             max_requests,
         })
     }
@@ -198,7 +204,16 @@ async fn main() -> Result<()> {
     env::set_current_dir(&data_dir)?;
     // First, because it also raises the limit on open files that the storage engine goes by.
     let max_connections = max_connections();
-    let engine = LsmEngine::open(&data_dir)
+    if config.recover {
+        warn!(
+            "TORTOISE_RECOVER is set, so damage to the log is skipped. Unset it after this start"
+        );
+    }
+    let options = Options {
+        recover: config.recover,
+        ..Options::default()
+    };
+    let engine = LsmEngine::open_with(&data_dir, options)
         .with_context(|| format!("could not open data in {}", data_dir.display()))?;
     let access = AccessControl::open(&data_dir, config.admin_token.as_deref())?;
 
@@ -263,6 +278,7 @@ mod tests {
             tls: None,
             admin_token: None,
             allow_no_auth: false,
+            recover: false,
             max_requests: 1024,
         };
         assert_eq!(load(&[]).unwrap(), expected);
@@ -278,6 +294,7 @@ mod tests {
             ("TORTOISE_TLS_KEY", "key.pem"),
             ("TORTOISE_ADMIN_TOKEN", "secret"),
             ("TORTOISE_ALLOW_NO_AUTH", "1"),
+            ("TORTOISE_RECOVER", "1"),
             ("TORTOISE_MAX_REQUESTS", "50"),
         ])
         .unwrap();
@@ -292,6 +309,7 @@ mod tests {
                 }),
                 admin_token: Some("secret".to_string()),
                 allow_no_auth: true,
+                recover: true,
                 max_requests: 50,
             }
         );
@@ -310,7 +328,7 @@ mod tests {
         assert!(check_exposure(&exposed, &config, &limited).is_ok());
         let config = load(&[("TORTOISE_ALLOW_NO_AUTH", "1")]).unwrap();
         assert!(check_exposure(&exposed, &config, &open).is_ok());
-        // Someone who writes "false" or "0" doesn't want it on.
+        // Someone who writes "false" doesn't want it on.
         assert!(load(&[("TORTOISE_ALLOW_NO_AUTH", "false")]).is_err());
     }
 
@@ -325,5 +343,6 @@ mod tests {
     fn rejects_half_configured_tls() {
         assert!(load(&[("TORTOISE_TLS_CERT", "cert.pem")]).is_err());
         assert!(load(&[("TORTOISE_TLS_KEY", "key.pem")]).is_err());
+        assert!(load(&[("TORTOISE_RECOVER", "yes")]).is_err());
     }
 }

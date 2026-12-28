@@ -8,6 +8,8 @@ use actix_web::web::{Bytes, Data};
 use actix_web::{Error, HttpResponse};
 use tokio::sync::Semaphore;
 
+use crate::auth::is_open;
+
 /// How long a client may take to send the body of a request.
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -34,7 +36,7 @@ pub async fn limit_requests(
     next: Next<impl MessageBody + 'static>,
 ) -> Result<ServiceResponse<BoxBody>, Error> {
     // These must work above all when the server is busy, and they are cheap.
-    if matches!(request.path(), "/health" | "/metrics") {
+    if is_open(request.path()) || request.path() == "/metrics" {
         return Ok(next.call(request).await?.map_into_boxed_body());
     }
     let Ok(_permit) = limits.requests.try_acquire() else {

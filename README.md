@@ -138,7 +138,8 @@ Settings are environment variables, and all of them are optional.
 | `TORTOISE_TLS_CERT` | not set | Certificate chain file, in PEM format. Set it together with the key to serve HTTPS. |
 | `TORTOISE_TLS_KEY` | not set | Private key file, in PEM format. |
 | `TORTOISE_ADMIN_TOKEN` | not set | [Requires tokens](#limit-access), and is the one that allows everything. At least 20 characters. |
-| `TORTOISE_ALLOW_NO_AUTH` | not set | Set it to `1` to let other machines reach a server without an admin token. |
+| `TORTOISE_ALLOW_NO_AUTH` | `0` | Set to `1` to let other machines reach a server without an admin token. |
+| `TORTOISE_RECOVER` | `0` | Set to `1` to open a store with a damaged log. See [Damaged files](#damaged-files). |
 | `TORTOISE_MAX_REQUESTS` | `1024` | Requests to work on at once. Any more get a 503. |
 | `RUST_LOG` | `warn,server=info` | Log filter. For example, `info` also logs how data files are merged. |
 
@@ -194,11 +195,19 @@ Worth an alert:
 
 ### Overload
 
-Above `TORTOISE_MAX_REQUESTS`, a request gets a 503 with a `Retry-After` header right away and has no effect, so it is safe to send again. `/health` and `/metrics` are always answered. A client has 30 seconds to send the body of a request, or gets a 408. Up to 10,000 clients can be connected, or fewer if the system allows less than 20,000 open files.
+Above `TORTOISE_MAX_REQUESTS`, a request gets a 503 with a `Retry-After` header right away and has no effect, so it is safe to send again. `/`, `/health` and `/metrics` are always answered. A client has 30 seconds to send the body of a request, or gets a 408. Up to 10,000 clients can be connected, or fewer if the system allows less than 20,000 open files.
 
 ### Stopping
 
 On SIGTERM or Ctrl+C the server accepts no new connections, finishes the requests in progress within 8 seconds, and exits. A second signal stops it at once. Either way, and even if it is killed, every change it confirmed is saved.
+
+## Damaged files
+
+The log, `wal.log`, and the data files have checksums, so damage is reported and never returned as data.
+
+- **Interrupted write:** after a crash or a power loss, the end of the log can hold a write that was never confirmed. The server drops it and starts normally. If it can't rule out damage to a confirmed write, it logs a warning and keeps a copy of the log as `wal.damaged.1`.
+- **Damaged log:** if anything before the last write is damaged, the server doesn't start, because confirmed changes are missing. Restore a backup if you have one. Otherwise start the server once with `TORTOISE_RECOVER=1`. It skips the damaged parts, logs what it skipped, and keeps the original log as `wal.damaged.1` and data files that it can't place as `sst/N.sst.unused`. If the start of the log is damaged, or a data file is missing, only a backup helps.
+- **Damaged data file:** the server doesn't start if it can't open a file. If only some records in it are damaged, reading those returns a 500.
 
 ## Upgrade from an earlier version
 

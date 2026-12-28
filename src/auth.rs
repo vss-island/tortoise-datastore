@@ -299,6 +299,12 @@ impl FromRequest for Caller {
     }
 }
 
+/// Whether a path works without a token. These must not count towards the request limit either,
+/// or anyone could use it up.
+pub(crate) fn is_open(path: &str) -> bool {
+    matches!(path, "/" | "/health")
+}
+
 /// Middleware that turns away requests without a valid token before they take up any room. It
 /// covers every path but the open ones. What a token allows is still up to the handlers.
 pub async fn require_token(
@@ -306,7 +312,7 @@ pub async fn require_token(
     request: ServiceRequest,
     next: Next<impl MessageBody + 'static>,
 ) -> std::result::Result<ServiceResponse<BoxBody>, Error> {
-    if !matches!(request.path(), "/" | "/health") {
+    if !is_open(request.path()) {
         if let Err(e) = access.role(bearer_token(request.request())) {
             return Ok(request.into_response(e.error_response()));
         }
