@@ -344,10 +344,10 @@ async fn tokens_expire() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path());
     let (token, _) = store
-        .token(json!({"branch": "main", "access": "read", "expires_in": 2}))
+        .token(json!({"branch": "main", "access": "read", "expires_in": 5}))
         .await;
     assert_eq!(store.status(&token, "GET", "/kv", "").await, 200);
-    tokio::time::sleep(Duration::from_millis(2100)).await;
+    tokio::time::sleep(Duration::from_millis(5100)).await;
     assert_eq!(store.status(&token, "GET", "/kv", "").await, 401);
     let list = store.json("GET", "/tokens", "").await;
     assert_eq!(list["items"], json!([]));
@@ -473,10 +473,10 @@ async fn a_body_that_arrives_after_the_token_is_gone_is_not_stored() {
     assert_eq!(finish_put(put).await, "401");
     assert_eq!(value().await, 404);
 
-    let expiring = json!({"branch": "try", "access": "write", "expires_in": 2});
+    let expiring = json!({"branch": "try", "access": "write", "expires_in": 5});
     let (token, _) = store.token(expiring).await;
     let put = start_put(addr, &token).await;
-    tokio::time::sleep(Duration::from_millis(2100)).await;
+    tokio::time::sleep(Duration::from_millis(5100)).await;
     assert_eq!(finish_put(put).await, "401");
     assert_eq!(value().await, 404);
 
