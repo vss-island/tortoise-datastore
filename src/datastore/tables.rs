@@ -202,6 +202,28 @@ pub fn open_unbranched(dir: &Path) -> Result<Vec<Arc<DataFile>>> {
         .collect())
 }
 
+/// Marks a store with branches. Versions without them open every numbered data file before
+/// they touch the log, and stop at this one, because it isn't valid. Otherwise they would take
+/// the log for damaged and mix up the branches.
+///
+/// No data file has this name, as their numbers have no leading zeros.
+const GUARD: &str = "00.sst";
+
+pub fn has_guard(dir: &Path) -> bool {
+    dir.join(GUARD).exists()
+}
+
+pub fn write_guard(dir: &Path) -> Result<()> {
+    let temporary = dir.join("guard.tmp");
+    fs::write(
+        &temporary,
+        "This store has branches. Open it with a version of Tortoise that supports them.\n",
+    )?;
+    fs::File::open(&temporary)?.sync_all()?;
+    fs::rename(&temporary, dir.join(GUARD))?;
+    sync_dir(dir)
+}
+
 pub fn remove_temporary_files(dir: &Path) -> Result<()> {
     for path in files_with_extension(dir, "tmp")? {
         fs::remove_file(path)?;
@@ -220,7 +242,7 @@ pub fn clear_unused_files(
     let mut highest = 0;
     for (id, path) in numbered_files(dir, "sst")? {
         highest = highest.max(id);
-        if is_used(id) {
+        if is_used(id) || path.ends_with(GUARD) {
             continue;
         }
         if set_aside {
