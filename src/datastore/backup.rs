@@ -11,8 +11,6 @@ use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
-use serde::Serialize;
-
 use super::branches::Branches;
 use super::disk::{self as fs, File};
 use super::folder::Folder;
@@ -26,7 +24,7 @@ use crate::Result;
 const OPEN_FILES: usize = 4;
 
 /// What a backup or a checked store holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checked {
     pub branches: usize,
     pub data_files: usize,

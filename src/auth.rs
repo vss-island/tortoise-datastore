@@ -1,5 +1,5 @@
-//! Who may do what. Handlers take a [`Caller`], which is the only way they get at the data, so
-//! each of them has to say what access it needs.
+//! Who may do what. Whoever sends a command or a request is a [`Caller`], which is the only way
+//! they get at the data, so each of them has to say what access it needs.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -12,11 +12,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use actix_web::{
-    body::{BoxBody, MessageBody},
-    dev::{Payload, ServiceRequest, ServiceResponse},
+    dev::Payload,
     http::{header, StatusCode},
-    middleware::Next,
-    web, Error, FromRequest, HttpRequest, HttpResponse, ResponseError,
+    web, FromRequest, HttpRequest, HttpResponse, ResponseError,
 };
 use openssl::{memcmp, rand::rand_bytes, sha::sha256};
 use serde::{Deserialize, Serialize};
@@ -132,10 +130,9 @@ impl Grant {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct TokenInfo {
     pub id: String,
-    #[serde(rename = "branch")]
     pub scope: Scope,
     pub access: Access,
     pub created_at: u64,
@@ -336,27 +333,6 @@ impl FromRequest for Caller {
     }
 }
 
-/// Whether a path works without a token. These must not count towards the request limit either,
-/// or anyone could use it up.
-pub(crate) fn is_open(path: &str) -> bool {
-    matches!(path, "/" | "/health")
-}
-
-/// Middleware that turns away requests without a valid token before they take up any room. It
-/// covers every path but the open ones. What a token allows is still up to the handlers.
-pub async fn require_token(
-    access: web::Data<AccessControl>,
-    request: ServiceRequest,
-    next: Next<impl MessageBody + 'static>,
-) -> std::result::Result<ServiceResponse<BoxBody>, Error> {
-    if !is_open(request.path()) {
-        if let Err(e) = access.role(bearer_token(request.request())) {
-            return Ok(request.into_response(e.error_response()));
-        }
-    }
-    Ok(next.call(request).await?.map_into_boxed_body())
-}
-
 impl Caller {
     /// Whoever sent `token`, if that is valid.
     pub(crate) fn new(
@@ -474,8 +450,7 @@ impl Caller {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct NewToken {
     pub branch: String,
     pub access: Access,

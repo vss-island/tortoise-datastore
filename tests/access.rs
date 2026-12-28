@@ -1,287 +1,178 @@
-use std::net::SocketAddr;
-use std::ops::Bound;
-use std::path::Path;
+//! What each token allows, and when it stops.
+
+mod client;
+
 use std::time::Duration;
 
-use actix_web::{
-    body::to_bytes,
-    dev::ServiceResponse,
-    http::{header, Method, StatusCode},
-    test::{call_service, init_service, TestRequest},
-    web::Data,
-    App, HttpServer,
-};
-use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tortoise_datastore::{configure, AccessControl, LsmEngine};
-
-const ADMIN: &str = "an-admin-token-for-tests";
-
-async fn call(
-    engine: &LsmEngine,
-    access: &AccessControl,
-    authorization: Option<&str>,
-    (method, uri, body): (&str, &str, &str),
-) -> ServiceResponse {
-    let app = init_service(
-        App::new()
-            .app_data(Data::new(engine.clone()))
-            .app_data(Data::new(access.clone()))
-            .configure(configure),
-    )
-    .await;
-    let mut request = TestRequest::default()
-        .method(Method::from_bytes(method.as_bytes()).unwrap())
-        .uri(uri)
-        .set_payload(body.to_string());
-    if let Some(value) = authorization {
-        request = request.insert_header((header::AUTHORIZATION, value));
-    }
-    call_service(&app, request.to_request())
-        .await
-        .map_into_boxed_body()
-}
-
-async fn main_is_empty(engine: &LsmEngine) -> bool {
-    let all = engine.scan(Bound::Unbounded, Bound::Unbounded, 1).await;
-    all.unwrap().is_empty()
-}
-
-struct Store {
-    engine: LsmEngine,
-    access: AccessControl,
-}
-
-impl Store {
-    fn open(dir: &Path) -> Store {
-        Store {
-            engine: LsmEngine::open(dir).unwrap(),
-            access: AccessControl::open(dir, Some(ADMIN)).unwrap(),
-        }
-    }
-
-    /// What a restart does to the tokens. The engine stays open, because `call` returns a
-    /// response that outlives its app, and actix then never drops the app's data.
-    fn reload_tokens(&mut self, dir: &Path) {
-        self.access = AccessControl::open(dir, Some(ADMIN)).unwrap();
-    }
-
-    async fn status(&self, token: &str, method: &str, uri: &str, body: &str) -> u16 {
-        let authorization = format!("Bearer {token}");
-        let request = (method, uri, body);
-        call(&self.engine, &self.access, Some(&authorization), request)
-            .await
-            .status()
-            .as_u16()
-    }
-
-    async fn json(&self, method: &str, uri: &str, body: &str) -> Value {
-        let authorization = format!("Bearer {ADMIN}");
-        let request = (method, uri, body);
-        let response = call(&self.engine, &self.access, Some(&authorization), request).await;
-        assert!(response.status().is_success(), "{method} {uri}");
-        let body = to_bytes(response.into_body()).await.unwrap();
-        serde_json::from_slice(&body).unwrap()
-    }
-
-    /// Makes a token and returns it with its id.
-    async fn token(&self, request: Value) -> (String, String) {
-        let made = self.json("POST", "/tokens", &request.to_string()).await;
-        let text = |name: &str| made[name].as_str().unwrap().to_string();
-        (text("token"), text("id"))
-    }
-}
-
-const UPDATE: &str = r#"{"changes": [{"key": "b", "value": "v"}]}"#;
-
-/// Every request of the API, and the least that a token has to allow for it.
-const REQUESTS: [(&str, &str, &str, Needs); 30] = [
-    ("GET", "/kv", "", Needs::ReadMain),
-    ("GET", "/kv/a", "", Needs::ReadMain),
-    ("PUT", "/kv/a", "v", Needs::WriteMain),
-    ("DELETE", "/kv/a", "", Needs::WriteMain),
-    ("POST", "/kv", UPDATE, Needs::WriteMain),
-    ("GET", "/branches/main/kv", "", Needs::ReadMain),
-    ("PUT", "/branches/main/kv/a", "v", Needs::WriteMain),
-    ("GET", "/branches/mine/kv", "", Needs::ReadMine),
-    ("GET", "/branches/mine/kv/a", "", Needs::ReadMine),
-    ("PUT", "/branches/mine/kv/a", "v", Needs::WriteMine),
-    ("DELETE", "/branches/mine/kv/a", "", Needs::WriteMine),
-    ("POST", "/branches/mine/kv", UPDATE, Needs::WriteMine),
-    ("GET", "/branches/mine/changes", "", Needs::ReadMine),
-    ("GET", "/branches/other/kv", "", Needs::ReadAll),
-    ("GET", "/branches/other/kv/a", "", Needs::ReadAll),
-    ("GET", "/branches/other/changes", "", Needs::ReadAll),
-    ("PUT", "/branches/other/kv/a", "v", Needs::WriteAll),
-    ("DELETE", "/branches/other/kv/a", "", Needs::WriteAll),
-    ("POST", "/branches/other/kv", UPDATE, Needs::WriteAll),
-    ("GET", "/branches", "", Needs::ReadAll),
-    ("PUT", "/branches/new?from=mine", "", Needs::WriteAll),
-    ("POST", "/branches/mine/merge", "", Needs::WriteAll),
-    ("POST", "/branches/mine/refresh", "", Needs::WriteAll),
-    ("DELETE", "/branches/new", "", Needs::WriteAll),
-    ("GET", "/metrics", "", Needs::ReadAll),
-    ("GET", "/backups", "", Needs::ReadAll),
-    ("POST", "/backups", "", Needs::WriteAll),
-    ("GET", "/tokens", "", Needs::Admin),
-    (
-        "POST",
-        "/tokens",
-        r#"{"branch": "*", "access": "write"}"#,
-        Needs::Admin,
-    ),
-    ("DELETE", "/tokens/none", "", Needs::Admin),
-];
+use client::{command, Client, Server, ADMIN};
+use tortoise_datastore::{AccessControl, LsmEngine};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Needs {
-    ReadMain,
-    WriteMain,
-    ReadMine,
-    WriteMine,
+    /// On the branch "mine".
+    Read,
+    Write,
     ReadAll,
     WriteAll,
     Admin,
 }
 
-/// The access was fine, even if there was nothing to do.
-fn got_through(status: u16, uri: &str) -> bool {
-    // Without a backup folder, that is a conflict.
-    status < 300 || status == 404 || (uri == "/backups" && status == 409)
-}
+/// Every command that uses data, on the branch "mine", and the least that a token has to allow
+/// for it. The last ones are about another branch.
+const COMMANDS: [(&[&str], Needs); 28] = [
+    (&["GET", "a"], Needs::Read),
+    (&["MGET", "a"], Needs::Read),
+    (&["EXISTS", "a"], Needs::Read),
+    (&["WATCH", "a"], Needs::Read),
+    (&["UNWATCH"], Needs::Read),
+    (&["KV.GET", "a"], Needs::Read),
+    (&["KV.SCAN"], Needs::Read),
+    (&["SET", "a", "1"], Needs::Write),
+    (&["MSET", "a", "1"], Needs::Write),
+    (&["DEL", "a"], Needs::Write),
+    (&["KV.SET", "a", "1"], Needs::Write),
+    (&["KV.DEL", "a"], Needs::Write),
+    (&["KV.UPDATE", "SET", "a", "1"], Needs::Write),
+    (&["BRANCH.USE", "mine"], Needs::Read),
+    (&["BRANCH.CHANGES", "mine"], Needs::Read),
+    (&["BRANCH.LIST"], Needs::ReadAll),
+    (&["BRANCH.CREATE", "new"], Needs::WriteAll),
+    (&["BRANCH.MERGE", "mine"], Needs::WriteAll),
+    (&["BRANCH.REFRESH", "mine"], Needs::WriteAll),
+    (&["BRANCH.DROP", "new"], Needs::WriteAll),
+    (&["BACKUP.LIST"], Needs::ReadAll),
+    (&["BACKUP.CREATE"], Needs::WriteAll),
+    (&["TOKEN.CREATE", "*", "WRITE"], Needs::Admin),
+    (&["TOKEN.LIST"], Needs::Admin),
+    (&["TOKEN.REVOKE", "none"], Needs::Admin),
+    (&["BRANCH.CHANGES", "other"], Needs::ReadAll),
+    (&["BRANCH.USE", "other"], Needs::ReadAll),
+    (&["BRANCH.USE", "main"], Needs::ReadAll),
+];
 
-#[actix_web::test]
-async fn every_request_checks_the_token() {
+#[tokio::test]
+async fn every_command_checks_the_token() {
     use Needs::*;
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path());
+    let server = Server::start(Some(ADMIN)).await;
+    let mut admin = server.log_in(&[ADMIN]).await;
     for branch in ["mine", "other"] {
-        store.json("PUT", &format!("/branches/{branch}"), "").await;
+        admin.expect(&["BRANCH.CREATE", branch], "OK").await;
     }
-    let holders: [(&str, &str, &[Needs]); 6] = [
-        ("main", "read", &[ReadMain]),
-        ("main", "write", &[ReadMain, WriteMain]),
-        ("mine", "read", &[ReadMine]),
-        ("mine", "write", &[ReadMine, WriteMine]),
-        ("*", "read", &[ReadMain, ReadMine, ReadAll]),
-        (
-            "*",
-            "write",
-            &[ReadMain, WriteMain, ReadMine, WriteMine, ReadAll, WriteAll],
-        ),
+    let holders: [(&str, &str, &[Needs]); 4] = [
+        ("mine", "read", &[Read]),
+        ("mine", "write", &[Read, Write]),
+        ("*", "read", &[Read, ReadAll]),
+        ("*", "write", &[Read, Write, ReadAll, WriteAll]),
     ];
     for (branch, access, allowed) in holders {
-        let (token, _) = store
-            .token(json!({"branch": branch, "access": access}))
+        let token = new_token(&mut admin, branch, access).await;
+        for (parts, needs) in COMMANDS {
+            let mut client = server.log_in(&["mine", &token.0]).await;
+            let answer = client.call(parts).await;
+            let refused = answer.starts_with("-NOPERM");
+            assert_eq!(
+                refused,
+                !allowed.contains(&needs),
+                "{parts:?} with {access} on {branch}: {answer}"
+            );
+        }
+        // A transaction needs what its commands need.
+        let mut client = server.log_in(&["mine", &token.0]).await;
+        client.expect(&["MULTI"], "OK").await;
+        client.expect(&["GET", "a"], "QUEUED").await;
+        assert!(client.call(&["EXEC"]).await.starts_with('['));
+        client.expect(&["MULTI"], "OK").await;
+        client.expect(&["SET", "a", "1"], "QUEUED").await;
+        match access {
+            "write" => client.expect(&["EXEC"], "[OK]").await,
+            _ => client.expect_error(&["EXEC"], "NOPERM").await,
+        }
+    }
+    let mut stranger = server.connect().await;
+    for (parts, _) in COMMANDS {
+        stranger.expect_error(parts, "NOAUTH").await;
+    }
+    for parts in [
+        &["PING"][..],
+        &["INFO"],
+        &["HELLO", "3"],
+        &["MULTI"],
+        &["NONSENSE"],
+    ] {
+        stranger.expect_error(parts, "NOAUTH").await;
+    }
+    for login in [
+        &["AUTH", "wrong"][..],
+        &["AUTH", "mine", "wrong"],
+        &["AUTH", ""],
+    ] {
+        stranger.expect_error(login, "WRONGPASS").await;
+    }
+    stranger.expect_error(&["GET", "a"], "NOAUTH").await;
+}
+
+/// Returns the token and its id.
+async fn new_token(admin: &mut Client, branch: &str, access: &str) -> (String, String) {
+    let made = admin
+        .call(&["TOKEN.CREATE", branch, access, "EXPIRESIN", "60"])
+        .await;
+    let mut parts = made.split(' ').skip(1).step_by(2);
+    let token = parts.next().unwrap().to_string();
+    (token, parts.next().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn a_token_leads_to_its_branch_and_stops_working_at_once() {
+    let server = Server::start(Some(ADMIN)).await;
+    let mut admin = server.log_in(&["default", ADMIN]).await;
+    admin.expect(&["SET", "a", "main"], "OK").await;
+    admin.expect(&["BRANCH.CREATE", "mine"], "OK").await;
+    admin.expect(&["BRANCH.CREATE", "other"], "OK").await;
+    let (token, id) = new_token(&mut admin, "mine", "write").await;
+    for login in [
+        &[token.as_str()][..],
+        &["default", &token],
+        &["mine", &token],
+    ] {
+        let mut agent = server.log_in(login).await;
+        agent.expect(&["SET", "a", "mine"], "OK").await;
+        agent
+            .expect_error(&["AUTH", "other", &token], "NOPERM")
             .await;
-        for (method, uri, body, needs) in REQUESTS {
-            let status = store.status(&token, method, uri, body).await;
-            let what = format!("{method} {uri} with {access} on {branch}: {status}");
-            if allowed.contains(&needs) {
-                assert!(got_through(status, uri), "{what}");
-            } else {
-                assert_eq!(status, 403, "{what}");
-            }
-        }
+        // A failed attempt changes nothing.
+        agent.expect_error(&["AUTH", "wrong"], "WRONGPASS").await;
+        agent.expect(&["GET", "a"], "mine").await;
     }
-    for (method, uri, body, _) in REQUESTS {
-        let status = store.status(ADMIN, method, uri, body).await;
-        assert!(got_through(status, uri), "{method} {uri}: {status}");
-    }
+    admin.expect(&["GET", "a"], "main").await;
+    let mut agent = server.connect().await;
+    let hello = agent.call(&["HELLO", "3", "AUTH", "mine", &token]).await;
+    assert!(hello.starts_with("{server tortoise"), "{hello}");
+
+    agent.expect(&["MULTI"], "OK").await;
+    agent.expect(&["SET", "a", "late"], "QUEUED").await;
+    admin.expect(&["TOKEN.REVOKE", &id], "1").await;
+    agent.expect_error(&["EXEC"], "NOAUTH").await;
+    agent.expect_error(&["PING"], "NOAUTH").await;
+    admin.expect(&["TOKEN.REVOKE", &id], "0").await;
+
+    // Deleting a branch takes away its tokens.
+    let (token, _) = new_token(&mut admin, "mine", "write").await;
+    let mut agent = server.log_in(&[&token]).await;
+    admin.expect(&["BRANCH.DROP", "mine"], "OK").await;
+    agent.expect_error(&["SET", "a", "late"], "NOAUTH").await;
 }
 
-#[actix_web::test]
-async fn requests_without_a_valid_token_are_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path());
-    let (token, id) = store
-        .token(json!({"branch": "main", "access": "write"}))
-        .await;
-    let wrong_secret = format!("Bearer tortoise_{id}_{}", "0".repeat(64));
-    let cut_short = format!("Bearer {}", &token[..token.len() - 1]);
-    let wrong_scheme = format!("Basic {token}");
-    let no_scheme = token.clone();
-    for authorization in [
-        None,
-        Some(""),
-        Some("Bearer"),
-        Some("Bearer "),
-        Some("Bearer wrong"),
-        Some("Bearer tortoise_"),
-        Some("Bearer tortoise__"),
-        Some(wrong_secret.as_str()),
-        Some(cut_short.as_str()),
-        Some(wrong_scheme.as_str()),
-        Some(no_scheme.as_str()),
-    ] {
-        for (method, uri, body, _) in REQUESTS {
-            let request = (method, uri, body);
-            let response = call(&store.engine, &store.access, authorization, request).await;
-            assert_eq!(
-                response.status(),
-                StatusCode::UNAUTHORIZED,
-                "{method} {uri} with {authorization:?}"
-            );
-            assert_eq!(
-                response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
-                "Bearer"
-            );
-        }
-    }
-    assert!(main_is_empty(&store.engine).await);
-    // The scheme's case doesn't matter.
-    let lower = format!("bearer {token}");
-    let response = call(
-        &store.engine,
-        &store.access,
-        Some(&lower),
-        ("GET", "/kv", ""),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-}
-
-/// Other spellings of a path must not get past the check that the usual one meets.
-#[actix_web::test]
-async fn odd_paths_do_not_reach_other_branches() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path());
-    store.json("PUT", "/branches/mine", "").await;
-    store.json("PUT", "/branches/other", "").await;
-    let (token, _) = store
-        .token(json!({"branch": "mine", "access": "write"}))
-        .await;
-    for uri in [
-        "/branches/%6Fther/kv/a",
-        "/branches/%6Dain/kv/a",
-        "/branches/mine%2Fkv%2Fx/kv/a",
-        "/branches/mine/../other/kv/a",
-        "/branches/mine%2F..%2Fother/kv/a",
-        "/branches/mine/kv/../../other/kv/a",
-        "/branches//kv/a",
-        "/branches/*/kv/a",
-        "//kv/a",
-        "/kv/branches/mine/kv/a",
-    ] {
-        store.status(&token, "PUT", uri, "v").await;
-        store.status(&token, "GET", uri, "").await;
-    }
-    assert!(main_is_empty(&store.engine).await);
-    let other = store.json("GET", "/branches/other/kv", "").await;
-    assert_eq!(other["items"], json!([]));
-    // A different spelling of its own branch is still its own branch.
-    let status = store.status(&token, "PUT", "/branches/%6Dine/kv/a", "v");
-    assert_eq!(status.await, 204);
-}
-
-#[actix_web::test]
+#[tokio::test]
 async fn tokens_survive_a_restart_until_revoked() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open(dir.path());
-    let (token, id) = store
-        .token(json!({"branch": "main", "access": "read"}))
-        .await;
+    let engine = LsmEngine::open(dir.path()).unwrap();
+    let restart = || async {
+        let access = AccessControl::open(dir.path(), Some(ADMIN)).unwrap();
+        Server::start_with(engine.clone(), access).await
+    };
+    let server = restart().await;
+    let mut admin = server.log_in(&[ADMIN]).await;
+    let (token, id) = new_token(&mut admin, "main", "read").await;
     let secret = token.rsplit('_').next().unwrap();
     let file = dir.path().join("tokens.json");
     assert!(!std::fs::read_to_string(&file).unwrap().contains(secret));
@@ -294,238 +185,99 @@ async fn tokens_survive_a_restart_until_revoked() {
     // The tokens limit access, so the server must not start without checking them.
     assert!(AccessControl::open(dir.path(), None).is_err());
 
-    store.reload_tokens(dir.path());
-    assert_eq!(store.status(&token, "GET", "/kv", "").await, 200);
-    let list = store.json("GET", "/tokens", "").await;
-    assert_eq!(list["items"][0]["id"], json!(id));
-    assert_eq!(list["items"][0]["branch"], "main");
-    assert_eq!(list["items"][0]["access"], "read");
-    assert!(!list.to_string().contains("hash"));
+    let server = restart().await;
+    server.log_in(&[&token]).await;
+    let mut admin = server.log_in(&[ADMIN]).await;
+    let list = admin.call(&["TOKEN.LIST"]).await;
+    let expected = format!("[[id {id} branch main access read created_at ");
+    assert!(list.starts_with(&expected), "{list}");
+    assert!(!list.contains(secret) && !list.contains("hash"));
+    admin.expect(&["TOKEN.REVOKE", &id], "1").await;
 
-    let uri = format!("/tokens/{id}");
-    assert_eq!(store.status(ADMIN, "DELETE", &uri, "").await, 204);
-    assert_eq!(store.status(ADMIN, "DELETE", &uri, "").await, 404);
-    assert_eq!(store.status(&token, "GET", "/kv", "").await, 401);
-    store.reload_tokens(dir.path());
-    assert_eq!(store.status(&token, "GET", "/kv", "").await, 401);
+    let server = restart().await;
+    let mut stranger = server.connect().await;
+    stranger.expect_error(&["AUTH", &token], "WRONGPASS").await;
 }
 
-#[actix_web::test]
-async fn deleting_a_branch_revokes_its_tokens() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path());
-    store.json("PUT", "/branches/try", "").await;
-    let (token, _) = store
-        .token(json!({"branch": "try", "access": "write"}))
-        .await;
-    let (reader, _) = store.token(json!({"branch": "*", "access": "read"})).await;
-    let (main, _) = store
-        .token(json!({"branch": "main", "access": "read"}))
-        .await;
-
-    // Main can't be deleted, so trying to must not revoke its tokens.
-    assert_eq!(
-        store.status(ADMIN, "DELETE", "/branches/main", "").await,
-        400
-    );
-    assert_eq!(store.status(&main, "GET", "/kv", "").await, 200);
-
-    assert_eq!(
-        store.status(ADMIN, "DELETE", "/branches/try", "").await,
-        204
-    );
-    store.json("PUT", "/branches/try", "").await;
-    let uri = "/branches/try/kv";
-    assert_eq!(store.status(&token, "GET", uri, "").await, 401);
-    assert_eq!(store.status(&reader, "GET", uri, "").await, 200);
-}
-
-/// `*` in a token means every branch, but in a path it is only a name that no branch has.
-#[actix_web::test]
-async fn deleting_a_branch_named_like_every_branch_revokes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path());
-    let (token, _) = store.token(json!({"branch": "*", "access": "write"})).await;
-    assert_eq!(store.status(ADMIN, "DELETE", "/branches/*", "").await, 404);
-    assert_eq!(store.status(&token, "GET", "/branches", "").await, 200);
-}
-
-#[actix_web::test]
-async fn invalid_branch_names_are_like_missing_branches() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path());
-    let new_token = r#"{"branch": "a b", "access": "read"}"#;
-    for (method, uri, body, expected) in [
-        ("GET", "/branches/a%20b/kv", "", 404),
-        ("GET", "/branches/a%20b/kv/k", "", 404),
-        ("PUT", "/branches/a%20b/kv/k", "v", 404),
-        ("DELETE", "/branches/a%20b/kv/k", "", 404),
-        ("POST", "/branches/a%20b/kv", UPDATE, 404),
-        ("GET", "/branches/a%20b/changes", "", 404),
-        ("POST", "/branches/a%20b/merge", "", 404),
-        ("POST", "/branches/a%20b/refresh", "", 404),
-        ("DELETE", "/branches/a%20b", "", 404),
-        ("PUT", "/branches/new?from=a%20b", "", 404),
-        ("POST", "/tokens", new_token, 404),
-        ("PUT", "/branches/a%20b", "", 400),
-        // The same name, whether or not it is escaped.
-        ("GET", "/branches/m%61in/kv", "", 200),
-        ("PUT", "/branches/m%61in/kv/k", "v", 204),
-    ] {
-        let status = store.status(ADMIN, method, uri, body).await;
-        assert_eq!(status, expected, "{method} {uri}");
+#[tokio::test]
+async fn dropping_a_branch_only_revokes_its_own_tokens() {
+    let server = Server::start(Some(ADMIN)).await;
+    let mut admin = server.log_in(&[ADMIN]).await;
+    admin.expect(&["BRANCH.CREATE", "try"], "OK").await;
+    let (reader, _) = new_token(&mut admin, "*", "read").await;
+    let (main, _) = new_token(&mut admin, "main", "read").await;
+    // Main can't be dropped. `*` means every branch in a token, but here it is only a name that
+    // no branch has.
+    admin.expect_error(&["BRANCH.DROP", "main"], "ERR").await;
+    admin.expect_error(&["BRANCH.DROP", "*"], "NOBRANCH").await;
+    admin.expect(&["BRANCH.DROP", "try"], "OK").await;
+    for token in [reader, main] {
+        let mut client = server.log_in(&[&token]).await;
+        client.expect(&["EXISTS", "a"], "0").await;
     }
 }
 
-#[actix_web::test]
-async fn tokens_expire() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path());
-    let (token, _) = store
-        .token(json!({"branch": "main", "access": "read", "expires_in": 5}))
-        .await;
-    assert_eq!(store.status(&token, "GET", "/kv", "").await, 200);
-    tokio::time::sleep(Duration::from_millis(5100)).await;
-    assert_eq!(store.status(&token, "GET", "/kv", "").await, 401);
-    let list = store.json("GET", "/tokens", "").await;
-    assert_eq!(list["items"], json!([]));
-}
-
-#[actix_web::test]
+#[tokio::test]
 async fn rejects_wrong_token_requests() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path());
-    for (body, status) in [
-        ("", 400),
-        (r#"{"branch": "main"}"#, 400),
-        (r#"{"access": "read"}"#, 400),
-        (r#"{"branch": "main", "access": "all"}"#, 400),
+    let server = Server::start(Some(ADMIN)).await;
+    let mut admin = server.log_in(&[ADMIN]).await;
+    for wrong in [
+        &["TOKEN.CREATE"][..],
+        &["TOKEN.CREATE", "main"],
+        &["TOKEN.CREATE", "main", "all"],
         // A misspelt limit must not turn into no limit.
-        (r#"{"branch": "main", "access": "read", "expires": 5}"#, 400),
-        (
-            r#"{"branch": "main", "access": "read", "expires_in": 0}"#,
-            400,
-        ),
-        (
-            r#"{"branch": "main", "access": "read", "expires_in": 18446744073709551615}"#,
-            400,
-        ),
-        (r#"{"branch": "none", "access": "read"}"#, 404),
+        &["TOKEN.CREATE", "main", "read", "EXPIRES", "5"],
+        &["TOKEN.CREATE", "main", "read", "EXPIRESIN"],
+        &["TOKEN.CREATE", "main", "read", "EXPIRESIN", "0"],
+        &["TOKEN.CREATE", "main", "read", "EXPIRESIN", "-1"],
+        &[
+            "TOKEN.CREATE",
+            "main",
+            "read",
+            "EXPIRESIN",
+            "18446744073709551615",
+        ],
     ] {
-        assert_eq!(
-            store.status(ADMIN, "POST", "/tokens", body).await,
-            status,
-            "{body}"
-        );
+        admin.expect_error(wrong, "ERR").await;
     }
-    let list = store.json("GET", "/tokens", "").await;
-    assert_eq!(list["items"], json!([]));
-
-    let open = AccessControl::disabled();
-    let body = r#"{"branch": "main", "access": "read"}"#;
-    let response = call(&store.engine, &open, None, ("POST", "/tokens", body)).await;
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    for name in ["none", "a b"] {
+        let request = ["TOKEN.CREATE", name, "read"];
+        admin.expect_error(&request, "NOBRANCH").await;
+    }
+    admin.expect(&["TOKEN.LIST"], "[]").await;
 }
 
-#[actix_web::test]
-async fn unusable_settings_stop_the_server() {
+#[test]
+fn unusable_settings_stop_the_server() {
     let dir = tempfile::tempdir().unwrap();
     for weak in ["short", "has spaces in the middle of it"] {
         assert!(AccessControl::open(dir.path(), Some(weak)).is_err());
     }
     std::fs::write(dir.path().join("tokens.json"), "{\"half").unwrap();
     assert!(AccessControl::open(dir.path(), Some(ADMIN)).is_err());
-
-    // Without access settings nothing is served, rather than everything.
-    let engine = LsmEngine::open(dir.path()).unwrap();
-    let app = init_service(
-        App::new()
-            .app_data(Data::new(engine.clone()))
-            .configure(configure),
-    )
-    .await;
-    let response = call_service(&app, TestRequest::get().uri("/kv").to_request()).await;
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
-/// Sends the headers and half the body, and returns once the server has the headers.
-async fn start_put(addr: SocketAddr, token: &str) -> TcpStream {
-    let mut client = TcpStream::connect(addr).await.unwrap();
-    let head = format!(
-        "PUT /branches/try/kv/a HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
-         Expect: 100-continue\r\nContent-Length: 4\r\n\r\n"
-    );
-    client.write_all(head.as_bytes()).await.unwrap();
-    // The server asks for the body when it starts to read it, after it checked the token.
-    let mut reply = [0; 25];
-    client.read_exact(&mut reply).await.unwrap();
-    assert_eq!(&reply, b"HTTP/1.1 100 Continue\r\n\r\n");
-    client.write_all(b"la").await.unwrap();
-    client
-}
+#[tokio::test]
+async fn a_value_that_arrives_after_the_token_is_gone_is_not_stored() {
+    let server = Server::start(Some(ADMIN)).await;
+    let mut admin = server.log_in(&[ADMIN]).await;
+    let set = command(&["SET", "a", "late"]);
+    let (start, end) = set.split_at(set.len() - 4);
 
-/// Sends the rest of the body and returns the status.
-async fn finish_put(mut client: TcpStream) -> String {
-    client.write_all(b"te").await.unwrap();
-    let mut reply = [0; 12];
-    client.read_exact(&mut reply).await.unwrap();
-    String::from_utf8(reply[9..].to_vec()).unwrap()
-}
+    let (token, id) = new_token(&mut admin, "main", "write").await;
+    let mut revoked = server.log_in(&[&token]).await;
+    revoked.send(start).await;
+    admin.expect(&["TOKEN.REVOKE", &id], "1").await;
+    revoked.send(end).await;
+    assert!(revoked.read().await.starts_with("-NOAUTH"));
 
-#[actix_web::test]
-async fn a_body_that_arrives_after_the_token_is_gone_is_not_stored() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path());
-    store.json("PUT", "/branches/try", "").await;
-    let (engine, access) = (store.engine.clone(), store.access.clone());
-    let server = HttpServer::new(move || {
-        App::new()
-            .app_data(Data::new(engine.clone()))
-            .app_data(Data::new(access.clone()))
-            .configure(configure)
-    })
-    .workers(1)
-    .bind("127.0.0.1:0")
-    .unwrap();
-    let addr = server.addrs()[0];
-    let server = server.run();
-    let handle = server.handle();
-    actix_web::rt::spawn(server);
-    let value = || async {
-        let uri = "/branches/try/kv/a";
-        store.status(ADMIN, "GET", uri, "").await
-    };
-
-    let limited = json!({"branch": "try", "access": "write"});
-    let (token, _) = store.token(limited.clone()).await;
-    let put = start_put(addr, &token).await;
-    assert_eq!(finish_put(put).await, "204");
-    store
-        .status(ADMIN, "DELETE", "/branches/try/kv/a", "")
-        .await;
-
-    let (token, id) = store.token(limited.clone()).await;
-    let put = start_put(addr, &token).await;
-    let uri = format!("/tokens/{id}");
-    assert_eq!(store.status(ADMIN, "DELETE", &uri, "").await, 204);
-    assert_eq!(finish_put(put).await, "401");
-    assert_eq!(value().await, 404);
-
-    let expiring = json!({"branch": "try", "access": "write", "expires_in": 5});
-    let (token, _) = store.token(expiring).await;
-    let put = start_put(addr, &token).await;
-    tokio::time::sleep(Duration::from_millis(5100)).await;
-    assert_eq!(finish_put(put).await, "401");
-    assert_eq!(value().await, 404);
-
-    let (token, _) = store.token(limited).await;
-    let put = start_put(addr, &token).await;
-    assert_eq!(
-        store.status(ADMIN, "DELETE", "/branches/try", "").await,
-        204
-    );
-    store.json("PUT", "/branches/try", "").await;
-    assert_eq!(finish_put(put).await, "401");
-    assert_eq!(value().await, 404);
-    handle.stop(false).await;
+    let made = ["TOKEN.CREATE", "main", "write", "EXPIRESIN", "3"];
+    let made = admin.call(&made).await;
+    let mut expired = server.log_in(&[made.split(' ').nth(1).unwrap()]).await;
+    expired.send(start).await;
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    expired.send(end).await;
+    assert!(expired.read().await.starts_with("-NOAUTH"));
+    admin.expect(&["EXISTS", "a"], "0").await;
+    admin.expect(&["TOKEN.LIST"], "[]").await;
 }

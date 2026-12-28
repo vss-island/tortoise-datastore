@@ -48,7 +48,7 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 pub struct RespStore {
     pub engine: LsmEngine,
     pub access: AccessControl,
-    pub limits: Arc<Limits>,
+    pub limits: Limits,
     pub metrics: Arc<RespMetrics>,
     /// Without it, there are no backups.
     pub backups: Option<BackupFolder>,
@@ -58,7 +58,7 @@ pub struct RespStore {
 struct Shared {
     engine: LsmEngine,
     access: AccessControl,
-    limits: Arc<Limits>,
+    limits: Limits,
     metrics: Arc<RespMetrics>,
     backups: Option<BackupFolder>,
     /// One permit for each byte, like `arriving`.
