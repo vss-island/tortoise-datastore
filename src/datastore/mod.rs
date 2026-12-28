@@ -31,6 +31,7 @@ where
 }
 
 mod branches;
+mod folder;
 mod lsm;
 mod scan;
 mod table;

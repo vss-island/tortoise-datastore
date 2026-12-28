@@ -13,6 +13,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs;
+use std::io::ErrorKind;
 use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -20,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 
 use tracing::{error, info, warn};
 
+use super::folder::Folder;
 use super::table::{sync_dir, Table, TableBuilder, TableIter};
 use super::Record;
 use crate::error::DatastoreError;
@@ -45,17 +47,17 @@ pub struct DataFile {
 }
 
 impl DataFile {
-    pub fn unopened(dir: &Path, id: u64) -> DataFile {
+    pub fn unopened(folder: &Folder, id: u64) -> DataFile {
         DataFile {
             id,
-            path: path_of(dir, id),
+            path: folder.path_of(id),
             table: OnceLock::new(),
         }
     }
 
-    pub fn open(&self) -> Result<()> {
+    pub fn open(&self, folder: &Folder) -> Result<()> {
         if self.table.get().is_none() {
-            let table = Table::open(self.id, &self.path)
+            let table = Table::open(self.id, &self.path, &folder.open_files)
                 .map_err(|e| DatastoreError::Corrupt(format!("{}: {}", self.path.display(), e)))?;
             let _ = self.table.set(Arc::new(table));
         }
@@ -66,15 +68,9 @@ impl DataFile {
         self.table.get().expect("startup opens every file in use")
     }
 
-    /// Reads that started earlier keep the file open, so they still finish.
+    /// Deletes the file once the last read that needs it has ended.
     pub fn delete(&self) {
-        // Tests put these files back to see what a crash just before this would leave.
-        #[cfg(test)]
-        let _ = fs::copy(&self.path, self.path.with_extension("deleted"));
-        if let Err(e) = fs::remove_file(&self.path) {
-            // Only wasted space. The next start tries again.
-            warn!("Could not delete {}: {}", self.path.display(), e);
-        }
+        self.table().delete_when_unused();
     }
 }
 
@@ -86,10 +82,6 @@ impl From<Table> for DataFile {
             table: OnceLock::from(Arc::new(table)),
         }
     }
-}
-
-fn path_of(dir: &Path, id: u64) -> PathBuf {
-    dir.join(format!("{}.sst", id))
 }
 
 /// The winning record for `key` across `recent` and all files, delete markers included.
@@ -155,12 +147,12 @@ pub fn pick_merge(sizes: &[u64], split: &[bool]) -> Option<Range<usize>> {
 
 /// Merges neighbouring files into a new one. Returns `None` if `stop` was set meanwhile.
 pub fn merge_files(
-    dir: &Path,
+    folder: &Folder,
     id: u64,
     inputs: &[Arc<DataFile>],
     stop: &AtomicBool,
 ) -> Result<Option<DataFile>> {
-    let temporary = dir.join(format!("{}.sst.tmp", id));
+    let temporary = folder.path.join(format!("{}.sst.tmp", id));
     let expected = inputs.iter().map(|file| file.table().count()).sum();
     let mut builder = TableBuilder::create(temporary.clone(), expected)?;
     for record in Scan::new(inputs, Bound::Unbounded, Bound::Unbounded) {
@@ -171,7 +163,7 @@ pub fn merge_files(
         }
         builder.add(&record?)?;
     }
-    let merged = builder.finish(id, &path_of(dir, id))?;
+    let merged = builder.finish(id, &folder.path_of(id), &folder.open_files)?;
     info!(
         "Merged {} data files into {}: {} records, {} bytes",
         inputs.len(),
@@ -184,12 +176,12 @@ pub fn merge_files(
 
 /// The data files of a store from a version without branches, oldest first. Converts the
 /// even older `N.log` files.
-pub fn open_unbranched(dir: &Path) -> Result<Vec<Arc<DataFile>>> {
+pub fn open_unbranched(folder: &Folder) -> Result<Vec<Arc<DataFile>>> {
     let mut tables = Vec::new();
-    for (id, path) in numbered_files(dir, "sst")? {
-        tables.push(Arc::new(Table::open(id, &path)?));
+    for (id, path) in numbered_files(&folder.path, "sst")? {
+        tables.push(Arc::new(Table::open(id, &path, &folder.open_files)?));
     }
-    convert_legacy_files(dir, &mut tables)?;
+    convert_legacy_files(folder, &mut tables)?;
     Ok(tables
         .into_iter()
         .map(|table| {
@@ -254,7 +246,11 @@ pub fn clear_unused_files(
             );
             fs::rename(&path, kept)?;
         } else {
-            fs::remove_file(path)?;
+            match fs::remove_file(path) {
+                // A read from before the store was closed can still end and delete it.
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                result => result?,
+            }
         }
     }
     Ok(highest)
@@ -361,17 +357,17 @@ impl Iterator for Scan {
 /// Writes records, sorted by key without duplicates, to a new data file. Once this returns
 /// `Ok` the file is durable, but it belongs to no branch until the log says so.
 pub fn write_table<'a>(
-    dir: &Path,
+    folder: &Folder,
     id: u64,
     records: impl IntoIterator<Item = &'a Record, IntoIter: ExactSizeIterator>,
 ) -> Result<Table> {
     let records = records.into_iter();
-    let temporary = dir.join(format!("{}.sst.tmp", id));
+    let temporary = folder.path.join(format!("{}.sst.tmp", id));
     let mut builder = TableBuilder::create(temporary, records.len() as u64)?;
     for record in records {
         builder.add(record)?;
     }
-    builder.finish(id, &path_of(dir, id))
+    builder.finish(id, &folder.path_of(id), &folder.open_files)
 }
 
 fn files_with_extension(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
@@ -397,8 +393,8 @@ fn numbered_files(dir: &Path, extension: &str) -> Result<Vec<(u64, PathBuf)>> {
 
 /// Converts the JSON files written by earlier versions, many into one, so that
 /// a folder with thousands of them doesn't need thousands of open files.
-fn convert_legacy_files(dir: &Path, tables: &mut Vec<Arc<Table>>) -> Result<()> {
-    let files = numbered_files(dir, "log")?;
+fn convert_legacy_files(folder: &Folder, tables: &mut Vec<Arc<Table>>) -> Result<()> {
+    let files = numbered_files(&folder.path, "log")?;
     if files.is_empty() {
         return Ok(());
     }
@@ -427,7 +423,7 @@ fn convert_legacy_files(dir: &Path, tables: &mut Vec<Arc<Table>>) -> Result<()> 
                 Some(_) => tables.last().map_or(1, |table| table.id + 1),
                 None => last_id,
             };
-            let table = write_table(dir, id, records.values())?;
+            let table = write_table(folder, id, records.values())?;
             let position = tables.partition_point(|table| table.id < id);
             tables.insert(position, Arc::new(table));
         }
@@ -439,7 +435,7 @@ fn convert_legacy_files(dir: &Path, tables: &mut Vec<Arc<Table>>) -> Result<()> 
                 fs::remove_file(path)?;
             }
         }
-        sync_dir(dir)?;
+        sync_dir(&folder.path)?;
     }
     Ok(())
 }
@@ -494,6 +490,11 @@ mod tests {
     use rand::{rngs::StdRng, Rng, SeedableRng};
     use tempfile::{tempdir, TempDir};
 
+    /// So few open files that nearly every read has to open one.
+    fn folder(dir: &TempDir) -> Folder {
+        Folder::new(dir.path(), 2)
+    }
+
     type Model = BTreeMap<String, Record>;
 
     fn record(key: &str, value: &str, timestamp: u128) -> Record {
@@ -526,11 +527,11 @@ mod tests {
     }
 
     fn file(dir: &TempDir, id: u64, records: &[Record]) -> Arc<DataFile> {
-        Arc::new(write_table(dir.path(), id, records).unwrap().into())
+        Arc::new(write_table(&folder(dir), id, records).unwrap().into())
     }
 
     fn merge(dir: &TempDir, id: u64, inputs: &[Arc<DataFile>]) -> Arc<DataFile> {
-        let merged = merge_files(dir.path(), id, inputs, &AtomicBool::new(false));
+        let merged = merge_files(&folder(dir), id, inputs, &AtomicBool::new(false));
         Arc::new(merged.unwrap().unwrap())
     }
 
@@ -589,10 +590,35 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_finishes_after_its_files_are_replaced() {
+        let dir = tempdir().unwrap();
+        // Several blocks in each file, and only two files stay open at once.
+        let records: Vec<Record> = (0..1000)
+            .map(|i| record(&format!("k{:05}", i), &"v".repeat(50), 1))
+            .collect();
+        let inputs: Vec<_> = records
+            .chunks(250)
+            .zip(1..)
+            .map(|(chunk, id)| file(&dir, id, chunk))
+            .collect();
+        let mut scan = Scan::new(&inputs, Bound::Unbounded, Bound::Unbounded);
+        assert!(scan.next().is_some());
+        merge(&dir, 5, &inputs);
+        for input in inputs {
+            input.delete();
+        }
+        assert_eq!(scan.by_ref().filter(|r| r.is_ok()).count(), 999);
+        assert!(dir.path().join("1.sst").exists());
+        drop(scan);
+        assert!(!dir.path().join("1.sst").exists());
+        assert!(dir.path().join("5.sst").exists());
+    }
+
+    #[test]
     fn a_merge_that_is_stopped_leaves_no_file() {
         let dir = tempdir().unwrap();
         let inputs = [file(&dir, 1, &[record("a", "", 1)])];
-        let stopped = merge_files(dir.path(), 2, &inputs, &AtomicBool::new(true)).unwrap();
+        let stopped = merge_files(&folder(&dir), 2, &inputs, &AtomicBool::new(true)).unwrap();
         assert!(stopped.is_none());
         assert_eq!(file_names(&dir), ["1.sst"]);
     }
@@ -665,8 +691,8 @@ mod tests {
         let path = dir.path().join("1.sst");
         let good = fs::read(&path).unwrap();
         let read = || {
-            let file = Arc::new(DataFile::unopened(dir.path(), 1));
-            file.open()?;
+            let file = Arc::new(DataFile::unopened(&folder(&dir), 1));
+            file.open(&folder(&dir))?;
             get_from(&[file], "k", None)
         };
         assert!(read().unwrap().is_some());
@@ -703,7 +729,7 @@ mod tests {
         apply(&mut model, record("last", "v", 1));
 
         for _ in 0..2 {
-            let files = open_unbranched(dir.path()).unwrap();
+            let files = open_unbranched(&folder(&dir)).unwrap();
             check(&files, &model, 200);
             assert_eq!(
                 get_from(&files, "shared", None)
@@ -724,16 +750,16 @@ mod tests {
     fn repeats_an_interrupted_conversion_without_losing_later_files() {
         let dir = tempdir().unwrap();
         write_legacy(&dir, 1, &[record("k", "first", 1)], "");
-        open_unbranched(dir.path()).unwrap();
+        open_unbranched(&folder(&dir)).unwrap();
 
         // The old file was not removed in time.
         write_legacy(&dir, 1, &[record("k", "first", 1)], "");
-        open_unbranched(dir.path()).unwrap();
+        open_unbranched(&folder(&dir)).unwrap();
         assert_eq!(file_names(&dir), ["1.sst"]);
 
         // An earlier version ran again and reused the number.
         write_legacy(&dir, 1, &[record("k", "second", 2)], "");
-        let files = open_unbranched(dir.path()).unwrap();
+        let files = open_unbranched(&folder(&dir)).unwrap();
         assert_eq!(file_names(&dir), ["1.sst", "2.sst"]);
         assert_eq!(
             get_from(&files, "k", None)
@@ -749,7 +775,7 @@ mod tests {
     fn refuses_an_old_file_damaged_in_the_middle() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("1.log"), "nonsense\n{}\n").unwrap();
-        assert!(open_unbranched(dir.path()).is_err());
+        assert!(open_unbranched(&folder(&dir)).is_err());
         assert_eq!(file_names(&dir), ["1.log"]);
     }
 
@@ -757,6 +783,6 @@ mod tests {
     fn rejects_unsorted_records() {
         let dir = tempdir().unwrap();
         let unsorted = [record("b", "", 1), record("a", "", 1)];
-        assert!(write_table(dir.path(), 1, &unsorted).is_err());
+        assert!(write_table(&folder(&dir), 1, &unsorted).is_err());
     }
 }
