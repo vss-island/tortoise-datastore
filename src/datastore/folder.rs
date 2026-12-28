@@ -19,7 +19,7 @@ impl Folder {
         Folder {
             path: path.into(),
             open_files: Arc::new(OpenFiles {
-                max: max_open_files.max(1),
+                max: max_open_files.min(allowed_open_files() / 4).max(1),
                 state: Mutex::default(),
             }),
         }
@@ -28,6 +28,25 @@ impl Folder {
     pub fn path_of(&self, id: u64) -> PathBuf {
         self.path.join(format!("{}.sst", id))
     }
+}
+
+/// How many files the system lets this process have open. Connections count too.
+#[cfg(unix)]
+fn allowed_open_files() -> usize {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the call only writes to `limit`, which is valid for the whole call.
+    match unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } {
+        0 => usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX),
+        _ => usize::MAX,
+    }
+}
+
+#[cfg(not(unix))]
+fn allowed_open_files() -> usize {
+    usize::MAX
 }
 
 pub struct OpenFiles {
