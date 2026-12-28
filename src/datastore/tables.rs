@@ -202,10 +202,6 @@ pub fn open_unbranched(dir: &Path) -> Result<Vec<Arc<DataFile>>> {
         .collect())
 }
 
-pub fn holds_data(dir: &Path) -> Result<bool> {
-    Ok(!numbered_files(dir, "sst")?.is_empty() || !numbered_files(dir, "log")?.is_empty())
-}
-
 pub fn remove_temporary_files(dir: &Path) -> Result<()> {
     for path in files_with_extension(dir, "tmp")? {
         fs::remove_file(path)?;

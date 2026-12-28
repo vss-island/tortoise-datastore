@@ -1,8 +1,12 @@
 use actix_web::{
+    dev::Payload,
+    error::ErrorBadRequest,
     web::{self, Bytes},
-    HttpResponse, Responder,
+    FromRequest, HttpRequest, HttpResponse, Responder,
 };
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
+use std::future::{ready, Ready};
 use std::ops::Bound;
 
 use super::error_response;
@@ -21,11 +25,32 @@ pub struct BranchPath {
     pub branch: String,
 }
 
-#[derive(Deserialize)]
+/// The branch and key in the request path. `web::Path` replaces bytes that aren't UTF-8, which
+/// would make different keys the same, so this decodes the original path and rejects them.
 pub struct KeyPath {
-    #[serde(default = "main_branch")]
     branch: String,
     key: String,
+}
+
+impl FromRequest for KeyPath {
+    type Error = actix_web::Error;
+    type Future = Ready<Result<Self, Self::Error>>;
+
+    fn from_request(request: &HttpRequest, _: &mut Payload) -> Self::Future {
+        let decode = |part: &str| Some(percent_decode_str(part).decode_utf8().ok()?.into_owned());
+        let path = request.uri().path();
+        let parts = match path.strip_prefix("/branches/") {
+            Some(rest) => rest.split_once("/kv/"),
+            None => path.strip_prefix("/kv/").map(|key| ("main", key)),
+        };
+        let parsed = parts.and_then(|(branch, key)| {
+            Some(KeyPath {
+                branch: decode(branch)?,
+                key: decode(key)?,
+            })
+        });
+        ready(parsed.ok_or_else(|| ErrorBadRequest("The key must be UTF-8 text")))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,8 +74,8 @@ struct ScanResponse {
     next: Option<String>,
 }
 
-pub async fn get_key(path: web::Path<KeyPath>, engine: web::Data<LsmEngine>) -> impl Responder {
-    let KeyPath { branch, key } = path.into_inner();
+pub async fn get_key(path: KeyPath, engine: web::Data<LsmEngine>) -> impl Responder {
+    let KeyPath { branch, key } = path;
     match engine.branch(branch).get(key).await {
         Ok(record) => match record.and_then(|record| record.value) {
             Some(value) => HttpResponse::Ok()
@@ -62,24 +87,20 @@ pub async fn get_key(path: web::Path<KeyPath>, engine: web::Data<LsmEngine>) -> 
     }
 }
 
-pub async fn put_key(
-    path: web::Path<KeyPath>,
-    body: Bytes,
-    engine: web::Data<LsmEngine>,
-) -> impl Responder {
+pub async fn put_key(path: KeyPath, body: Bytes, engine: web::Data<LsmEngine>) -> impl Responder {
     let value = match String::from_utf8(body.to_vec()) {
         Ok(value) => value,
         Err(_) => return HttpResponse::BadRequest().body("The value must be UTF-8 text"),
     };
-    let KeyPath { branch, key } = path.into_inner();
+    let KeyPath { branch, key } = path;
     match engine.branch(branch).put(key, value).await {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(e) => error_response(e),
     }
 }
 
-pub async fn delete_key(path: web::Path<KeyPath>, engine: web::Data<LsmEngine>) -> impl Responder {
-    let KeyPath { branch, key } = path.into_inner();
+pub async fn delete_key(path: KeyPath, engine: web::Data<LsmEngine>) -> impl Responder {
+    let KeyPath { branch, key } = path;
     match engine.branch(branch).delete(key).await {
         Ok(true) => HttpResponse::NoContent().finish(),
         Ok(false) => HttpResponse::NotFound().body("Key not found"),

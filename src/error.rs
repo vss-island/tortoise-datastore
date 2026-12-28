@@ -29,7 +29,7 @@ pub enum DatastoreError {
     #[error("The main branch can't be merged or deleted")]
     MainBranch,
 
-    #[error("Branch names have 1 to 100 letters, digits, dots, dashes and underscores")]
+    #[error("Branch names have 1 to 100 letters, digits, dots, dashes and underscores, and no dot at the start")]
     BranchName,
 }
 

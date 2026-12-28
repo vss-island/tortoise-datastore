@@ -12,8 +12,7 @@ use tracing::{error, info, warn};
 
 use super::branches::{BranchData, BranchInfo, Branches, Change, State, MAIN_NAME};
 use super::tables::{
-    clear_unused_files, holds_data, merge_files, open_unbranched, remove_temporary_files,
-    write_table, DataFile,
+    clear_unused_files, merge_files, open_unbranched, remove_temporary_files, write_table, DataFile,
 };
 use super::wal::{add_line, sync_parent_dir, Entry, Wal, MAIN};
 use crate::datastore::Record;
@@ -157,19 +156,15 @@ impl LsmEngine {
         lock.try_lock().map_err(std::io::Error::from)?;
         remove_temporary_files(&dir)?;
 
+        // Takes the lock above first, because this can repair the log, and another engine may
+        // still be appending to it.
         let log = path.join("wal.log");
-        if !log.exists() && holds_data(&dir)? {
-            // Only the log says which files belong to which branch.
-            return Err(DatastoreError::Corrupt(format!(
-                "{} is missing, but there are data files",
-                log.display()
-            )));
-        }
         let (mut wal, contents) = Wal::open(&log)?;
+        let marker = dir.join("BRANCHES");
         let mut branches = if contents.without_branches {
-            if contents.damaged && contents.entries.is_empty() {
+            if marker.exists() {
                 return Err(DatastoreError::Corrupt(format!(
-                    "{}: nothing in it is readable",
+                    "{} is lost or empty, and only it says which files belong to which branch",
                     log.display()
                 )));
             }
@@ -190,6 +185,10 @@ impl LsmEngine {
             // Before anything else is logged, because it would be out of place in the old one.
             let lines = branches.save()?;
             wal.replace(&lines)?;
+        }
+        if !marker.exists() {
+            File::create(&marker)?.sync_all()?;
+            sync_parent_dir(&marker)?;
         }
         info!("Opened {} branches", branches.ids().count());
         branches.take_unused();
@@ -965,7 +964,9 @@ mod tests {
         assert!(LsmEngine::open(dir.path()).is_err());
         drop(engine);
         fs::rename(dir.path().join("wal.log"), dir.path().join("moved")).unwrap();
-        assert!(LsmEngine::open(dir.path()).is_err());
+        for _ in 0..2 {
+            assert!(LsmEngine::open(dir.path()).is_err());
+        }
         fs::rename(dir.path().join("moved"), dir.path().join("wal.log")).unwrap();
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
     }
@@ -1003,6 +1004,25 @@ mod tests {
         drop(engine);
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 2500).await;
         assert!(fs::read_dir(&sst_dir).unwrap().count() > 1);
+    }
+
+    /// The log can end in half a record while another engine is appending to it.
+    /// Repairing it then would replace the file that engine is still writing to.
+    #[tokio::test]
+    async fn a_refused_open_leaves_the_log_of_the_running_engine_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("wal.log");
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        write_keys(&engine, 10).await;
+        let complete = fs::read(&wal_path).unwrap();
+        fs::write(&wal_path, [&complete[..], b"{\"key\":\"ha"].concat()).unwrap();
+
+        assert!(LsmEngine::open(dir.path()).is_err());
+
+        fs::write(&wal_path, &complete).unwrap();
+        engine.put("k10".into(), "10".into()).await.unwrap();
+        drop(engine);
+        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 11).await;
     }
 
     #[tokio::test]
