@@ -18,8 +18,12 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
+use tracing::warn;
+
+use super::folder::OpenFiles;
 use super::Record;
 use crate::error::DatastoreError;
 use crate::Result;
@@ -295,7 +299,7 @@ impl TableBuilder {
 
     /// Makes the file durable, then moves it to `path`, replacing any file
     /// already there in one step.
-    pub fn finish(mut self, id: u64, path: &Path) -> Result<Table> {
+    pub fn finish(mut self, id: u64, path: &Path, open_files: &Arc<OpenFiles>) -> Result<Table> {
         self.finish_block()?;
 
         let mut meta = Vec::new();
@@ -328,15 +332,16 @@ impl TableBuilder {
         if let Some(dir) = path.parent() {
             sync_dir(dir)?;
         }
-        Table::open(id, path)
+        Table::open(id, path, open_files)
     }
 }
 
-/// An open data file, with its block index and bloom filter in memory.
+/// A data file, with its block index and bloom filter in memory.
 pub struct Table {
     pub id: u64,
     path: PathBuf,
-    file: File,
+    open_files: Arc<OpenFiles>,
+    unused: AtomicBool,
     size: u64,
     count: u64,
     max_timestamp: u128,
@@ -346,8 +351,8 @@ pub struct Table {
 }
 
 impl Table {
-    pub fn open(id: u64, path: &Path) -> Result<Table> {
-        let file = File::open(path)?;
+    pub fn open(id: u64, path: &Path, open_files: &Arc<OpenFiles>) -> Result<Table> {
+        let file = open_files.get(id, path)?;
         let size = file.metadata()?.len();
         let footer_offset = size
             .checked_sub(FOOTER_SIZE as u64)
@@ -398,7 +403,8 @@ impl Table {
             Some(Table {
                 id,
                 path: path.to_path_buf(),
-                file,
+                open_files: open_files.clone(),
+                unused: AtomicBool::new(false),
                 size,
                 count,
                 max_timestamp,
@@ -412,6 +418,14 @@ impl Table {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Deletes the file once the last read that needs it has ended.
+    pub fn delete_when_unused(&self) {
+        // Tests put these files back to see what a crash just before this would leave.
+        #[cfg(test)]
+        let _ = fs::copy(&self.path, self.path.with_extension("deleted"));
+        self.unused.store(true, SeqCst);
     }
 
     pub fn size(&self) -> u64 {
@@ -436,7 +450,8 @@ impl Table {
     fn read_block(&self, index: usize) -> Result<Vec<Record>> {
         let block = &self.blocks[index];
         let mut bytes = vec![0; block.len as usize];
-        read_exact_at(&self.file, &mut bytes, block.offset)?;
+        let file = self.open_files.get(self.id, &self.path)?;
+        read_exact_at(&file, &mut bytes, block.offset)?;
         let body = checked(&bytes).ok_or_else(|| corrupt(&self.path, "block checksum mismatch"))?;
         let mut cursor = Cursor(body);
         let mut records = Vec::new();
@@ -474,6 +489,19 @@ impl Table {
             next_block,
             records: Vec::new().into_iter(),
             start,
+        }
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        self.open_files.close(self.id);
+        if !self.unused.load(SeqCst) {
+            return;
+        }
+        if let Err(e) = fs::remove_file(&self.path) {
+            // Only wasted space. The next start tries again.
+            warn!("Could not delete {}: {}", self.path.display(), e);
         }
     }
 }
