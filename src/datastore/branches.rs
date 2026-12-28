@@ -12,13 +12,13 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
-use std::path::Path;
 use std::sync::Arc;
 
 use imbl::ordmap::DiffItem;
 use imbl::OrdMap;
 use serde::Serialize;
 
+use super::folder::Folder;
 use super::scan::merge;
 use super::tables::{get_from, pick_merge, DataFile, FileList, Scan};
 use super::wal::{add_line, Entry, SavedState, MAIN};
@@ -179,7 +179,7 @@ pub struct BranchData {
 /// All branches at one moment. Cloning it takes constant time.
 #[derive(Clone)]
 pub struct Branches {
-    dir: Arc<Path>,
+    folder: Folder,
     by_id: OrdMap<u64, Arc<BranchData>>,
     by_name: OrdMap<Arc<str>, u64>,
     files: OrdMap<u64, FileUse>,
@@ -197,8 +197,8 @@ struct FileUse {
 }
 
 impl Branches {
-    /// Only an empty main branch. `dir` is the folder of the data files.
-    pub fn new(dir: &Path) -> Branches {
+    /// Only an empty main branch.
+    pub fn new(folder: &Folder) -> Branches {
         let main = BranchData {
             id: MAIN,
             name: MAIN_NAME.into(),
@@ -207,7 +207,7 @@ impl Branches {
             base: State::default(),
         };
         Branches {
-            dir: dir.into(),
+            folder: folder.clone(),
             by_name: OrdMap::unit(main.name.clone(), MAIN),
             by_id: OrdMap::unit(MAIN, Arc::new(main)),
             files: OrdMap::new(),
@@ -262,7 +262,9 @@ impl Branches {
     }
 
     pub fn open_files(&self) -> Result<()> {
-        self.files.values().try_for_each(|used| used.file.open())
+        self.files
+            .values()
+            .try_for_each(|used| used.file.open(&self.folder))
     }
 
     /// Announces a new file, before the entry that puts it in a branch is applied.
@@ -288,7 +290,7 @@ impl Branches {
         self.next_file = self.next_file.max(id + 1);
         match self.files.get(&id) {
             Some(used) => used.file.clone(),
-            None => Arc::new(DataFile::unopened(&self.dir, id)),
+            None => Arc::new(DataFile::unopened(&self.folder, id)),
         }
     }
 
@@ -497,8 +499,8 @@ impl Branches {
     }
 
     /// Rebuilds the state from a log.
-    pub fn load(dir: &Path, entries: Vec<Entry>) -> Result<Branches> {
-        let mut branches = Branches::new(dir);
+    pub fn load(folder: &Folder, entries: Vec<Entry>) -> Result<Branches> {
+        let mut branches = Branches::new(folder);
         let mut lists: Vec<FileList> = Vec::new();
         let mut recents: Vec<Recent> = Vec::new();
         for entry in entries {

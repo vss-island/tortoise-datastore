@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use super::branches::{BranchData, BranchInfo, Branches, Change, State, MAIN_NAME};
+use super::folder::Folder;
 use super::tables::{
     clear_unused_files, has_guard, merge_files, open_unbranched, remove_temporary_files,
     write_guard, write_table, DataFile,
@@ -32,6 +33,9 @@ pub struct Options {
     /// The log is rewritten, to hold only the current state, once it has grown by this much
     /// and by twice that state.
     pub max_log_growth: u64,
+    /// Data files to keep open between reads. Others are opened again when needed. If the
+    /// system allows few open files, a quarter of what it allows is used instead.
+    pub max_open_files: usize,
 }
 
 impl Default for Options {
@@ -40,6 +44,7 @@ impl Default for Options {
             max_recent_records: 1000,
             max_recent_bytes: 64 * 1024 * 1024,
             max_log_growth: 4 * 1024 * 1024,
+            max_open_files: 128,
         }
     }
 }
@@ -161,6 +166,7 @@ impl LsmEngine {
         // still be appending to it.
         let log = path.join("wal.log");
         let (mut wal, contents) = Wal::open(&log)?;
+        let folder = Folder::new(&dir, options.max_open_files);
         let mut branches = if contents.without_branches {
             if has_guard(&dir) {
                 return Err(DatastoreError::Corrupt(format!(
@@ -168,14 +174,14 @@ impl LsmEngine {
                     log.display()
                 )));
             }
-            let mut branches = Branches::new(&dir);
-            branches.adopt(open_unbranched(&dir)?)?;
+            let mut branches = Branches::new(&folder);
+            branches.adopt(open_unbranched(&folder)?)?;
             for entry in contents.entries {
                 branches.apply(entry)?;
             }
             branches
         } else {
-            let mut branches = Branches::load(&dir, contents.entries)?;
+            let mut branches = Branches::load(&folder, contents.entries)?;
             branches.open_files()?;
             let highest = clear_unused_files(&dir, |id| branches.uses_file(id), contents.damaged)?;
             branches.next_file = branches.next_file.max(highest + 1);
@@ -191,11 +197,11 @@ impl LsmEngine {
         }
         info!("Opened {} branches", branches.ids().count());
         branches.take_unused();
-        LsmEngine::start(dir, wal, branches, options, Some(lock))
+        LsmEngine::start(folder, wal, branches, options, Some(lock))
     }
 
     fn start(
-        dir: PathBuf,
+        folder: Folder,
         wal: Wal,
         branches: Branches,
         options: Options,
@@ -205,7 +211,7 @@ impl LsmEngine {
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(RwLock::new(branches.clone()));
         let writer = Writer {
-            dir,
+            folder,
             wal,
             check_for_merges: branches.ids().collect(),
             branches,
@@ -295,8 +301,10 @@ impl LsmEngine {
         fs::write(&wal_path, "").unwrap();
         let wal = Wal::from_file(&wal_path, File::open(&wal_path).unwrap()).unwrap();
         let dir = path.join("sst");
-        let branches = Branches::new(&dir);
-        LsmEngine::start(dir, wal, branches, Options::default(), None).unwrap()
+        let options = Options::default();
+        let folder = Folder::new(&dir, options.max_open_files);
+        let branches = Branches::new(&folder);
+        LsmEngine::start(folder, wal, branches, options, None).unwrap()
     }
 
     #[cfg(test)]
@@ -460,7 +468,7 @@ impl Batch {
 /// Makes all changes, on one thread, so they need no further ordering. Commands that arrive
 /// while a sync is running are picked up together and share the next one.
 struct Writer {
-    dir: PathBuf,
+    folder: Folder,
     wal: Wal,
     branches: Branches,
     /// What reads see. Always a state that is safe on disk.
@@ -660,7 +668,7 @@ impl Writer {
         }
         let file = self.new_file_id();
         batch.branches.next_file = file + 1;
-        let table = write_table(&self.dir, file, branch.state.recent_records())?;
+        let table = write_table(&self.folder, file, branch.state.recent_records())?;
         batch.branches.add_file(Arc::new(table.into()));
         batch.add(Entry::Flush { branch: id, file })?;
         self.check_for_merges.push(id);
@@ -684,13 +692,16 @@ impl Writer {
                 continue;
             };
             let id = self.new_file_id();
-            let (dir, stop, commands) =
-                (self.dir.clone(), self.stop.clone(), self.commands.clone());
+            let (folder, stop, commands) = (
+                self.folder.clone(),
+                self.stop.clone(),
+                self.commands.clone(),
+            );
             let thread = thread::Builder::new()
                 .name("compaction".to_string())
                 .spawn(move || {
-                    let output = merge_files(&dir, id, &inputs, &stop);
-                    let inputs = inputs.iter().map(|file| file.id).collect();
+                    let output = merge_files(&folder, id, &inputs, &stop);
+                    let inputs = inputs.into_iter().map(|file| file.id).collect();
                     let _ = commands.send(Command::Compacted {
                         branch,
                         inputs,
@@ -934,7 +945,7 @@ mod tests {
             value: Some(i.to_string()),
             timestamp: 1,
         };
-        write_table(&sst, 2, &[record(300), record(301)]).unwrap();
+        write_table(&Folder::new(&sst, 1), 2, &[record(300), record(301)]).unwrap();
         fs::write(sst.join("3.sst.tmp"), "half a file").unwrap();
         fs::write(dir.path().join("wal.log"), bare_lines(250..500)).unwrap();
 
@@ -978,7 +989,7 @@ mod tests {
             let engine = LsmEngine::open(dir.path()).unwrap();
             write_keys(&engine, count).await;
             drop(engine);
-            assert!(open_unbranched(&dir.path().join("sst")).is_err());
+            assert!(open_unbranched(&Folder::new(&dir.path().join("sst"), 8)).is_err());
         }
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
     }
@@ -1094,6 +1105,7 @@ mod tests {
         max_recent_records: 20,
         max_recent_bytes: 2_000,
         max_log_growth: 3_000,
+        max_open_files: 3,
     };
 
     type Values = BTreeMap<String, String>;
