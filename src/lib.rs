@@ -1,9 +1,11 @@
+mod auth;
 mod datastore;
 mod error;
 mod limits;
 mod metrics;
 mod routes;
 
+pub use auth::{require_token, Access, AccessControl, AccessError, Caller};
 pub use datastore::{
     check_store, Branch, BranchInfo, Change, Checked, Conflict, LsmEngine, Merged, OnConflict,
     Operations, Options,

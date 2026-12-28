@@ -1,13 +1,15 @@
 mod branches;
 mod kv;
 mod operations;
+mod tokens;
 
 use actix_web::{web, HttpResponse};
 use tracing::error;
 
 use crate::error::DatastoreError;
 
-/// Adds the whole API. It expects an `LsmEngine` as app data.
+/// Adds the whole API. It expects an `LsmEngine` and an `AccessControl` as app data. Handlers
+/// get at the data through a `Caller`, which checks what the request's token allows.
 pub fn configure(config: &mut web::ServiceConfig) {
     // The same requests work on the main branch and, below its path, on any other. So a client
     // that is given the address of a branch can't change another one by mistake.
@@ -34,14 +36,24 @@ pub fn configure(config: &mut web::ServiceConfig) {
             "/branches/{branch}/changes",
             web::get().to(branches::changes),
         )
-        .route("/branches/{branch}/merge", web::post().to(branches::merge));
+        .route("/branches/{branch}/merge", web::post().to(branches::merge))
+        .service(
+            web::resource("/tokens")
+                .route(web::get().to(tokens::list))
+                .route(web::post().to(tokens::create)),
+        )
+        .route("/tokens/{id}", web::delete().to(tokens::revoke));
 }
 
 fn error_response(e: DatastoreError) -> HttpResponse {
     let mut response = match e {
         DatastoreError::NoBranch(_) => HttpResponse::NotFound(),
-        DatastoreError::BranchExists(_) | DatastoreError::NoParent(_) => HttpResponse::Conflict(),
-        DatastoreError::MainBranch | DatastoreError::BranchName => HttpResponse::BadRequest(),
+        DatastoreError::BranchExists(_)
+        | DatastoreError::NoParent(_)
+        | DatastoreError::NoAdminToken => HttpResponse::Conflict(),
+        DatastoreError::MainBranch | DatastoreError::BranchName | DatastoreError::TokenLifetime => {
+            HttpResponse::BadRequest()
+        }
         _ => {
             error!("Datastore error: {}", e);
             return HttpResponse::InternalServerError().body("Datastore error");
