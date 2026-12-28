@@ -415,6 +415,15 @@ impl Branch {
         limit: PageLimit,
     ) -> Result<Page<Record>> {
         let data = self.data()?;
+        if let (Bound::Included(start), Bound::Excluded(end)) = (&start, &end) {
+            // Looking for such a range would panic.
+            if end <= start {
+                return Ok(Page {
+                    items: Vec::new(),
+                    next: None,
+                });
+            }
+        }
         tokio::task::spawn_blocking(move || {
             first_page(live_records(&data.state, start, end), limit)
         })
