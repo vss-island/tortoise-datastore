@@ -24,6 +24,7 @@ use std::sync::Arc;
 use tracing::warn;
 
 use super::folder::{OpenFiles, Temporary};
+use super::ids::FileId;
 use super::wal::SYNC_EVERY;
 use super::Record;
 use crate::error::DatastoreError;
@@ -308,7 +309,7 @@ impl TableBuilder {
 
     /// Makes the file durable, then moves it to `path`, replacing any file
     /// already there in one step.
-    pub fn finish(mut self, id: u64, path: &Path, open_files: &Arc<OpenFiles>) -> Result<Table> {
+    pub fn finish(mut self, id: FileId, path: &Path, open_files: &Arc<OpenFiles>) -> Result<Table> {
         self.finish_block()?;
 
         let mut meta = Vec::new();
@@ -347,7 +348,7 @@ impl TableBuilder {
 
 /// A data file, with its block index and bloom filter in memory.
 pub struct Table {
-    pub id: u64,
+    pub id: FileId,
     path: PathBuf,
     open_files: Arc<OpenFiles>,
     unused: AtomicBool,
@@ -360,7 +361,7 @@ pub struct Table {
 }
 
 impl Table {
-    pub fn open(id: u64, path: &Path, open_files: &Arc<OpenFiles>) -> Result<Table> {
+    pub fn open(id: FileId, path: &Path, open_files: &Arc<OpenFiles>) -> Result<Table> {
         let file = open_files.get(id, path)?;
         let size = file.metadata()?.len();
         let footer_offset = size
