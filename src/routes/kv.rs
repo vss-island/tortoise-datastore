@@ -1,12 +1,15 @@
 use actix_web::{
-    dev::Payload, error::ErrorBadRequest, web, FromRequest, HttpRequest, HttpResponse,
+    dev::Payload,
+    error::ErrorBadRequest,
+    web::{self, Bytes},
+    FromRequest, HttpRequest, HttpResponse,
 };
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use std::future::{ready, Ready};
 use std::ops::Bound;
 
-use super::{error_response, Body};
+use super::error_response;
 use crate::auth::{Access, AccessError, Caller};
 
 const DEFAULT_SCAN_LIMIT: usize = 100;
@@ -87,7 +90,7 @@ pub async fn get_key(caller: Caller, path: KeyPath) -> Result<HttpResponse, Acce
 pub async fn put_key(
     caller: Caller,
     path: KeyPath,
-    Body(body): Body,
+    body: Bytes,
 ) -> Result<HttpResponse, AccessError> {
     let KeyPath { branch, key } = path;
     let branch = caller.branch(&branch, Access::Write)?;

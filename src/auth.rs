@@ -11,13 +11,14 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use actix_web::{
-    dev::Payload,
+    body::{BoxBody, MessageBody},
+    dev::{Payload, ServiceRequest, ServiceResponse},
     http::{header, StatusCode},
-    web, FromRequest, HttpRequest, HttpResponse, ResponseError,
+    middleware::Next,
+    web, Error, FromRequest, HttpRequest, HttpResponse, ResponseError,
 };
 use openssl::{memcmp, rand::rand_bytes, sha::sha256};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use tokio::sync::{Mutex, MutexGuard, OwnedRwLockReadGuard};
 use tracing::{error, info};
 
@@ -38,7 +39,7 @@ pub enum Access {
     Write,
 }
 
-#[derive(Error, Debug)]
+#[derive(thiserror::Error, Debug)]
 pub enum AccessError {
     #[error("Send a valid token in the header \"Authorization: Bearer <token>\"")]
     NoToken,
@@ -296,6 +297,21 @@ impl FromRequest for Caller {
             engine: engine.get_ref().clone(),
         }))
     }
+}
+
+/// Middleware that turns away requests without a valid token before they take up any room. It
+/// covers every path but the open ones. What a token allows is still up to the handlers.
+pub async fn require_token(
+    access: web::Data<AccessControl>,
+    request: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> std::result::Result<ServiceResponse<BoxBody>, Error> {
+    if !matches!(request.path(), "/" | "/health") {
+        if let Err(e) = access.role(bearer_token(request.request())) {
+            return Ok(request.into_response(e.error_response()));
+        }
+    }
+    Ok(next.call(request).await?.map_into_boxed_body())
 }
 
 impl Caller {

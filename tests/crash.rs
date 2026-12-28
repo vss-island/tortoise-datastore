@@ -28,7 +28,7 @@ async fn crash_test_writer() {
             let engine = engine.clone();
             let round = round.clone();
             tokio::spawn(async move {
-                for i in 0.. {
+                for i in 0..u64::MAX {
                     let key = format!("{}-{}-{}", round, writer, i);
                     engine.put(key.clone(), key.clone()).await.unwrap();
                     // One write call, so a kill cannot leave a mangled line behind.
@@ -131,7 +131,7 @@ async fn crash_test_brancher() {
             let main = engine.main();
             let round = round.clone();
             tokio::spawn(async move {
-                for i in 0.. {
+                for i in 0..u64::MAX {
                     let name = format!("{}-{}-{}", round, writer, i);
                     let branch = main.create_branch(&name).await.unwrap();
                     for k in 0..KEYS_PER_BRANCH {

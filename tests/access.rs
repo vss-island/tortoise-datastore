@@ -94,7 +94,7 @@ impl Store {
 }
 
 /// Every request of the API, and the least that a token has to allow for it.
-const REQUESTS: [(&str, &str, &str, Needs); 23] = [
+const REQUESTS: [(&str, &str, &str, Needs); 24] = [
     ("GET", "/kv", "", Needs::ReadMain),
     ("GET", "/kv/a", "", Needs::ReadMain),
     ("PUT", "/kv/a", "v", Needs::WriteMain),
@@ -115,6 +115,7 @@ const REQUESTS: [(&str, &str, &str, Needs); 23] = [
     ("PUT", "/branches/new?from=mine", "", Needs::WriteAll),
     ("POST", "/branches/mine/merge", "", Needs::WriteAll),
     ("DELETE", "/branches/new", "", Needs::WriteAll),
+    ("GET", "/metrics", "", Needs::ReadAll),
     ("GET", "/tokens", "", Needs::Admin),
     (
         "POST",
