@@ -12,8 +12,9 @@
 //! A merge can bring vectors into a set that was dropped or made anew in the other branch.
 //! Therefore the key of a vector also says what its set was like. A set that is dropped keeps its
 //! definition, without a shape, so that the next one with this name gets another generation.
-//! The number counts up instead of being random, so that branches that each make the same set
-//! can still be merged.
+//! The first generation is always 1, so that branches that each make the same set can be merged.
+//! Later ones are random. If they counted up, a set made after a drop could get the same number as
+//! one of another branch, and what a merge has left of that one would be in it.
 
 mod cache;
 mod filter;
@@ -22,6 +23,7 @@ mod vector;
 
 use std::fmt;
 
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 pub use self::cache::{Part, PartCache};
@@ -103,7 +105,7 @@ pub struct Shape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
-    /// Counts the sets that had this name.
+    /// Tells apart the sets that had this name.
     pub generation: u64,
     /// `None` if the set was dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,7 +116,11 @@ impl Definition {
     /// For a new set, given what is stored under its name.
     pub fn next(previous: Option<Definition>, shape: Shape) -> Definition {
         Definition {
-            generation: previous.map_or(0, |previous| previous.generation) + 1,
+            generation: match previous {
+                None => 1,
+                // Earlier versions counted up, so small numbers can be taken.
+                Some(_) => rand::thread_rng().gen_range(1 << 32..=u64::MAX),
+            },
             shape: Some(shape),
         }
     }
@@ -210,7 +216,10 @@ mod tests {
         };
         let name: SetName = "facts".parse().unwrap();
         let first = Definition::next(None, shape);
-        let second = Definition::next(Some(first.dropped()), shape);
+        let second = Definition {
+            generation: 2,
+            ..first
+        };
         for (definition, json) in [
             (
                 first,
@@ -242,6 +251,9 @@ mod tests {
             assert_eq!(ReservedKey::parse(other), None);
         }
         assert_eq!(VectorSet::new(name, first.dropped()), None);
+
+        let next = || Definition::next(Some(first.dropped()), shape).generation;
+        assert!(next() >= 1 << 32 && next() != next());
     }
 
     #[test]

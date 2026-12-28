@@ -283,6 +283,34 @@ async fn a_dropped_set_never_comes_back() {
     main.expect(&["KV.SCAN", "PREFIX", "\0v"], "[nil []]").await;
 }
 
+/// Both branches drop the set, and one makes it again. Its vector gets into the other one, but not
+/// into the set that is made there.
+#[tokio::test]
+async fn sets_made_after_a_drop_in_two_branches_stay_apart() {
+    for drops_again in [false, true] {
+        let server = Server::start(None).await;
+        let mut main = server.connect().await;
+        let mut b = server.connect().await;
+        let add = |element| ["VADD", "s", "VALUES", "1", "1", element];
+        main.expect(&add("a"), "1").await;
+        main.expect(&["BRANCH.CREATE", "b"], "OK").await;
+        b.expect(&["BRANCH.USE", "b"], "OK").await;
+        b.expect(&["VEC.DROP", "s"], "1").await;
+        b.expect(&add("x"), "1").await;
+        main.expect(&["VEC.DROP", "s"], "1").await;
+        let merge = ["BRANCH.MERGE", "b", "ONCONFLICT", "PARENT"];
+        main.expect(&merge, "[MERGED 1]").await;
+        main.expect(&["VCARD", "s"], "0").await;
+        if drops_again {
+            main.expect(&["VEC.DROP", "s"], "0").await;
+            main.expect(&["KV.SCAN", "PREFIX", "\0v"], "[nil []]").await;
+        }
+        main.expect(&add("y"), "1").await;
+        main.expect(&["VRANGE", "s", "-", "+"], "[y]").await;
+        main.expect(&["VSIM", "s", "VALUES", "1", "1"], "[y]").await;
+    }
+}
+
 #[tokio::test]
 async fn branches_that_make_the_same_set_can_be_merged() {
     let server = Server::start(None).await;

@@ -128,7 +128,11 @@ async fn put_vectors(branch: tortoise_datastore::Branch) {
         distance: Distance::Cosine,
     };
     let first = Definition::next(None, shape);
-    for definition in [first, first.dropped(), Definition::next(Some(first), shape)] {
+    let second = Definition {
+        generation: 2,
+        ..first
+    };
+    for definition in [first, first.dropped(), second] {
         let value = definition.to_value();
         branch.put(name.key(), value).await.unwrap();
         let Some(set) = VectorSet::new(name.clone(), definition) else {
