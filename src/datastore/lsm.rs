@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::ops::Bound;
 use std::path::PathBuf;
@@ -15,18 +16,24 @@ use super::branches::{BranchData, BranchInfo, Branches, Change, State, MAIN_NAME
 use super::folder::Folder;
 use super::metrics::EngineMetrics;
 use super::page::{first_page, Page, PageLimit};
+use super::table::Table;
 use super::tables::{
     clear_unused_files, has_guard, merge_files, open_unbranched, remove_temporary_files,
     write_guard, write_table, DataFile,
 };
 use super::update::{KeyVersion, Update, Updated};
-use super::wal::{add_line, sync_parent_dir, Entry, Wal, MAIN};
+use super::wal::{add_line, sync_parent_dir, Entry, Rewrite, Wal, MAIN};
 use crate::datastore::Record;
 use crate::error::DatastoreError;
 use crate::Result;
 
 /// The most commands that share one sync.
 const MAX_BATCH: usize = 1024;
+/// Writes wait for a data file once a branch has this many times the recent records at which
+/// one is due, or once this many branches are due. Otherwise memory use could grow without end
+/// when the disk can't keep up.
+const MAX_OVERDUE: u64 = 3;
+const MAX_DUE_BRANCHES: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -147,8 +154,12 @@ enum Command {
         inputs: Vec<u64>,
         output: Result<Option<DataFile>>,
     },
+    /// This data file has been written, or could not be.
+    Flushed(u64),
+    /// The new log is ready to replace the old one, or could not be written.
+    Rewritten,
     Stop,
-    /// Answers once no merge of data files is running or due.
+    /// Answers once no data file or log is being written and no merge of data files is running or due.
     #[cfg(test)]
     Settle(oneshot::Sender<()>),
 }
@@ -225,6 +236,9 @@ impl LsmEngine {
             shared: shared.clone(),
             options,
             saved_len: 0,
+            due: BTreeSet::new(),
+            flushing: None,
+            rewriting: None,
             flush_pause: 0,
             merging: None,
             commands: commands.clone(),
@@ -555,6 +569,10 @@ struct Writer {
     options: Options,
     /// How long the log was when it was last rewritten.
     saved_len: u64,
+    /// Branches with enough recent records for a data file.
+    due: BTreeSet<u64>,
+    flushing: Option<Flushing>,
+    rewriting: Option<Rewriting>,
     /// How many more writes to wait for until a failed flush is tried again.
     flush_pause: usize,
     merging: Option<JoinHandle<()>>,
@@ -564,6 +582,22 @@ struct Writer {
     stop: Arc<AtomicBool>,
     #[cfg(test)]
     settling: Vec<oneshot::Sender<()>>,
+}
+
+/// A data file that is being written, on a thread of its own because it can take long.
+struct Flushing {
+    branch: u64,
+    file: u64,
+    /// The branch when this started. The file gets its recent records.
+    state: State,
+    thread: JoinHandle<Result<Table>>,
+}
+
+/// A shorter log that is being written.
+struct Rewriting {
+    started: Instant,
+    /// Returns how long the saved state is, too.
+    thread: JoinHandle<Result<(Rewrite, u64)>>,
 }
 
 impl Writer {
@@ -585,22 +619,50 @@ impl Writer {
         if let Some(thread) = self.merging.take() {
             let _ = thread.join();
         }
+        if let Some(flushing) = self.flushing.take() {
+            // The records are in the log too, so the next start just clears the file.
+            let _ = flushing.thread.join();
+        }
+        if let Some(rewriting) = self.rewriting.take() {
+            let _ = rewriting.thread.join();
+        }
     }
 
     fn run_batch(&mut self, commands: Vec<Command>) {
         let mut batch = self.new_batch();
+        let mut flushed = None;
+        let mut rewritten = false;
         for command in commands {
-            self.run_command(command, &mut batch);
+            match command {
+                Command::Flushed(file) => flushed = Some(file),
+                Command::Rewritten => rewritten = true,
+                command => self.run_command(command, &mut batch),
+            }
         }
         let written = std::mem::take(&mut batch.written);
-        if self.commit(batch).is_ok() {
-            self.flush_full(written);
+        let committed = self.commit(batch).is_ok();
+        if committed {
+            self.note_due(written);
+        }
+        // It may be done already, if writes had to wait for it.
+        if self.flushing.as_ref().map(|flushing| flushing.file) == flushed {
+            self.finish_flush();
+        }
+        self.start_flush();
+        while self.must_wait() {
+            self.finish_flush();
+            self.start_flush();
+        }
+        if committed {
             self.start_merge();
         }
-        self.shorten_log();
+        if rewritten {
+            self.finish_rewrite();
+        }
+        self.start_rewrite();
         self.metrics.log_changed(&self.wal);
         #[cfg(test)]
-        if self.merging.is_none() {
+        if self.merging.is_none() && self.flushing.is_none() && self.rewriting.is_none() {
             for settled in self.settling.drain(..) {
                 let _ = settled.send(());
             }
@@ -681,7 +743,7 @@ impl Writer {
                     }
                 }
             }
-            Command::Stop => {}
+            Command::Flushed(_) | Command::Rewritten | Command::Stop => {}
             #[cfg(test)]
             Command::Settle(answer) => self.settling.push(answer),
         }
@@ -721,48 +783,108 @@ impl Writer {
         Ok(())
     }
 
-    /// Moves the recent records of large branches to data files.
-    fn flush_full(&mut self, mut written: Vec<u64>) {
+    fn note_due(&mut self, written: Vec<u64>) {
         self.flush_pause = self.flush_pause.saturating_sub(written.len());
-        if self.flush_pause > 0 {
-            return;
-        }
-        written.sort_unstable();
-        written.dedup();
-        let mut batch = self.new_batch();
         for id in written {
-            if let Err(e) = self.flush(id, &mut batch) {
-                // Nothing is lost, the records are still in the log. Wait for more writes
-                // before trying again, rather than failing on each one.
-                self.metrics.data_file_failures.inc();
-                error!("Could not write a data file, will retry: {}", e);
-                self.flush_pause = self.options.max_recent_records;
-                break;
+            if self.is_due(id, 1) {
+                self.due.insert(id);
             }
-        }
-        if self.commit(batch).is_err() {
-            self.flush_pause = self.options.max_recent_records;
         }
     }
 
-    fn flush(&mut self, id: u64, batch: &mut Batch) -> Result<()> {
-        let Some(branch) = batch.branches.by_id(id).cloned() else {
-            return Ok(());
+    /// Whether the branch has `times` as many recent records as it takes for a data file.
+    fn is_due(&self, id: u64, times: u64) -> bool {
+        let max_records = self.options.max_recent_records * times as usize;
+        let max_bytes = self.options.max_recent_bytes * times;
+        self.branches
+            .by_id(id)
+            .is_some_and(|branch| branch.state.is_full(max_records, max_bytes))
+    }
+
+    fn must_wait(&self) -> bool {
+        let Some(flushing) = &self.flushing else {
+            return false;
         };
-        let options = &self.options;
-        if !branch
-            .state
-            .is_full(options.max_recent_records, options.max_recent_bytes)
-        {
-            return Ok(());
+        self.due.len() > MAX_DUE_BRANCHES
+            || self.is_due(flushing.branch, MAX_OVERDUE)
+            || self.due.iter().any(|id| self.is_due(*id, MAX_OVERDUE))
+    }
+
+    /// Starts writing the recent records of a branch to a data file, if that is due and no
+    /// other file is being written. Changes go on meanwhile.
+    fn start_flush(&mut self) {
+        while self.flushing.is_none() && self.flush_pause == 0 {
+            let Some(id) = self.due.pop_first() else {
+                return;
+            };
+            if !self.is_due(id, 1) {
+                continue;
+            }
+            let Some(state) = self.branches.by_id(id).map(|branch| branch.state.clone()) else {
+                continue;
+            };
+            let file = self.new_file_id();
+            let (folder, commands, records) =
+                (self.folder.clone(), self.commands.clone(), state.clone());
+            let thread = thread::Builder::new()
+                .name("flush".to_string())
+                .spawn(move || {
+                    let table = write_table(&folder, file, records.recent_records());
+                    let _ = commands.send(Command::Flushed(file));
+                    table
+                });
+            match thread {
+                Ok(thread) => {
+                    self.flushing = Some(Flushing {
+                        branch: id,
+                        file,
+                        state,
+                        thread,
+                    })
+                }
+                Err(e) => self.flush_failed(id, e.into()),
+            }
         }
-        let file = self.new_file_id();
-        batch.branches.next_file = file + 1;
-        let table = write_table(&self.folder, file, branch.state.recent_records())?;
-        batch.branches.add_file(Arc::new(table.into()));
-        batch.add(Entry::Flush { branch: id, file })?;
+    }
+
+    /// Waits for the data file that is being written, and puts it into its branch.
+    fn finish_flush(&mut self) {
+        let Some(flushing) = self.flushing.take() else {
+            return;
+        };
+        let id = flushing.branch;
+        let table = joined(flushing.thread.join());
+        let file = match table {
+            Ok(table) => DataFile::from(table),
+            Err(e) => return self.flush_failed(id, e),
+        };
+        let mut batch = self.new_batch();
+        let Some(branch) = batch.branches.by_id(id) else {
+            // Deleted in the meantime.
+            return file.delete();
+        };
+        let entry = Entry::FlushOlder {
+            branch: id,
+            file: file.id,
+            newer: branch.state.written_since(&flushing.state),
+        };
+        batch.branches.add_file(Arc::new(file));
+        if let Err(e) = batch.add(entry).and_then(|_| self.commit(batch)) {
+            return self.flush_failed(id, e);
+        }
         self.check_for_merges.push(id);
-        Ok(())
+        if self.is_due(id, 1) {
+            self.due.insert(id);
+        }
+    }
+
+    /// Nothing is lost, the records are still in the log. Waits for more writes before trying
+    /// again, rather than failing on each one.
+    fn flush_failed(&mut self, branch: u64, e: DatastoreError) {
+        self.metrics.data_file_failures.inc();
+        error!("Could not write a data file, will retry: {}", e);
+        self.flush_pause = self.options.max_recent_records;
+        self.due.insert(branch);
     }
 
     /// Numbers are never used again, not even after a failure.
@@ -805,31 +927,71 @@ impl Writer {
         }
     }
 
-    /// Replaces a long log with one that holds only the current state.
-    fn shorten_log(&mut self) {
+    /// Starts replacing a long log with one that holds only the current state. Changes go on
+    /// meanwhile and are logged in both.
+    fn start_rewrite(&mut self) {
         let len = self.wal.len();
-        if len <= self.saved_len.saturating_mul(3) + self.options.max_log_growth {
+        let max = self.saved_len.saturating_mul(3) + self.options.max_log_growth;
+        if self.rewriting.is_some() || len <= max {
             return;
         }
         let started = Instant::now();
-        let replaced = self
-            .branches
-            .save()
-            .and_then(|lines| self.wal.replace(&lines));
-        if let Err(e) = replaced {
-            // The old log is still complete.
-            error!("Could not shorten the log, will retry: {}", e);
-            self.metrics.log_write_failures.inc();
-            self.saved_len = len;
-            return;
+        let (branches, commands) = (self.branches.clone(), self.commands.clone());
+        let thread = self.wal.start_rewrite().and_then(|mut rewrite| {
+            let thread = thread::Builder::new()
+                .name("log-rewrite".to_string())
+                .spawn(move || {
+                    let written = branches.save().and_then(|lines| {
+                        rewrite.run(&lines)?;
+                        Ok((rewrite, lines.len() as u64))
+                    });
+                    let _ = commands.send(Command::Rewritten);
+                    written
+                })?;
+            Ok(thread)
+        });
+        match thread {
+            Ok(thread) => self.rewriting = Some(Rewriting { started, thread }),
+            Err(e) => self.rewrite_failed(e),
         }
-        self.metrics.log_rewrite_seconds.observe(elapsed(started));
+    }
+
+    fn finish_rewrite(&mut self) {
+        let Some(Rewriting { started, thread }) = self.rewriting.take() else {
+            return;
+        };
+        let replaced = joined(thread.join()).and_then(|(rewrite, state_len)| {
+            self.wal.finish_rewrite(rewrite)?;
+            Ok(state_len)
+        });
+        match replaced {
+            Ok(state_len) => {
+                self.metrics.log_rewrite_seconds.observe(elapsed(started));
+                self.saved_len = state_len;
+            }
+            Err(e) => self.rewrite_failed(e),
+        }
+    }
+
+    /// The old log is still complete, so this only waits until it is longer.
+    fn rewrite_failed(&mut self, e: DatastoreError) {
+        error!("Could not shorten the log, will retry: {}", e);
+        self.metrics.log_write_failures.inc();
         self.saved_len = self.wal.len();
     }
 }
 
-fn elapsed(started: Instant) -> f64 {
-    started.elapsed().as_secs_f64()
+/// The result of a thread, with a panic as an error.
+fn joined<T>(result: thread::Result<Result<T>>) -> Result<T> {
+    result.unwrap_or_else(|_| {
+        Err(DatastoreError::WriteFailed(
+            "a background thread panicked".to_string(),
+        ))
+    })
+}
+
+fn elapsed(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64()
 }
 
 type Outcome<T> = Result<(T, Option<Entry>)>;
@@ -1140,11 +1302,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         write_keys(&engine, 1500).await;
+        engine.settle().await;
         drop(engine);
         let log = dir.path().join("wal.log");
         let text = fs::read_to_string(&log).unwrap();
         // Without this line, the log says nothing about the data file.
-        let damaged = text.replace("{\"flush\"", "x\"flush\"");
+        let damaged = text.replace("{\"flush_older\"", "x\"flush_older\"");
         fs::write(&log, &damaged).unwrap();
         for _ in 0..2 {
             assert!(LsmEngine::open(dir.path()).is_err());
@@ -1748,6 +1911,58 @@ mod tests {
             fs::write(&path, good).unwrap();
         }
         crate::check_store(&to).unwrap();
+    }
+
+    /// Overwrites the same keys without a pause, so that many are written again while a data
+    /// file with their previous records is on its way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keeps_what_is_written_while_a_data_file_is_made() {
+        let options = Options {
+            max_recent_records: 200,
+            max_log_growth: u64::MAX,
+            ..Options::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
+        let writers: Vec<_> = (0..16)
+            .map(|writer| {
+                let engine = engine.clone();
+                tokio::spawn(async move {
+                    for i in 0..1000 {
+                        // Some stay the same for a while, and some are only written once.
+                        let key = format!("{}-{}", writer, if i % 3 == 0 { i } else { i % 20 });
+                        engine.put(key.clone(), i.to_string()).await.unwrap();
+                        assert_eq!(read(&engine, &key).await, Some(i.to_string()));
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.await.unwrap();
+        }
+        drop(engine);
+
+        let log = fs::read_to_string(dir.path().join("wal.log")).unwrap();
+        let with_newer = log
+            .lines()
+            .filter(|line| line.contains("flush_older") && !line.contains("\"newer\":[]"))
+            .count();
+        assert!(
+            with_newer > 3,
+            "only {} files with newer records",
+            with_newer
+        );
+        let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+        for writer in 0..16 {
+            let mut expected = BTreeMap::new();
+            for i in 0..1000 {
+                expected.insert(if i % 3 == 0 { i } else { i % 20 }, i);
+            }
+            for (key, value) in expected {
+                let found = read(&engine, &format!("{}-{}", writer, key)).await;
+                assert_eq!(found, Some(value.to_string()));
+            }
+        }
     }
 
     #[tokio::test]

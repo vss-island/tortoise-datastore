@@ -127,8 +127,7 @@ impl State {
             if superseded {
                 continue;
             }
-            self.written +=
-                (record.key.len() + record.value.as_ref().map_or(0, String::len)) as u64;
+            self.written += size(&record);
             self.recent
                 .insert(record.key.as_str().into(), Arc::new(record));
         }
@@ -138,12 +137,30 @@ impl State {
         self.recent.values().map(|record| &**record).collect()
     }
 
+    /// Keys whose recent record is not the one it was in the `earlier` state of this branch.
+    pub fn written_since(&self, earlier: &State) -> Vec<String> {
+        earlier
+            .recent
+            .diff(&self.recent)
+            .filter_map(|item| match item {
+                DiffItem::Add(key, _) | DiffItem::Update { new: (key, _), .. } => {
+                    Some(key.to_string())
+                }
+                DiffItem::Remove(..) => None,
+            })
+            .collect()
+    }
+
     /// Whether to move the recent records to a file. A branch waits until it has as many of
     /// its own as it inherited, because the inherited ones are written again for it.
     pub fn is_full(&self, max_records: usize, max_bytes: u64) -> bool {
         let own = self.recent.len().saturating_sub(self.inherited);
         (own > max_records && own >= self.inherited) || self.written > max_bytes
     }
+}
+
+fn size(record: &Record) -> u64 {
+    (record.key.len() + record.value.as_ref().map_or(0, String::len)) as u64
 }
 
 /// A key whose value differs between a branch and what it was made from.
@@ -362,21 +379,12 @@ impl Branches {
                 self.release(&dropped.state.files);
                 self.release(&dropped.base.files);
             }
-            Entry::Flush { branch, file } => {
-                self.branch_mut(branch)?;
-                let file = self.file(file);
-                self.hold(std::slice::from_ref(&file));
-                let state = &mut self.branch_mut(branch)?.state;
-                let mut files = state.files.to_vec();
-                *state = State {
-                    last_flush: file.id,
-                    files: {
-                        files.push(file);
-                        Arc::new(files)
-                    },
-                    ..State::default()
-                };
-            }
+            Entry::Flush { branch, file } => self.flush(branch, file, &[])?,
+            Entry::FlushOlder {
+                branch,
+                file,
+                newer,
+            } => self.flush(branch, file, &newer)?,
             Entry::Replace { files, with } => self.replace(&files, with)?,
             Entry::Start { .. }
             | Entry::Files { .. }
@@ -385,6 +393,31 @@ impl Branches {
                 return Err(inconsistent("saved state in the middle".to_string()))
             }
         }
+        Ok(())
+    }
+
+    /// Replaces the recent records of the branch, except the `newer` ones, with the file.
+    fn flush(&mut self, branch: u64, file: u64, newer: &[String]) -> Result<()> {
+        self.branch_mut(branch)?;
+        let file = self.file(file);
+        self.hold(std::slice::from_ref(&file));
+        let state = &mut self.branch_mut(branch)?.state;
+        let recent: Recent = newer
+            .iter()
+            .filter_map(|key| state.recent.get_key_value(key.as_str()))
+            .map(|(key, record)| (key.clone(), record.clone()))
+            .collect();
+        let mut files = state.files.to_vec();
+        *state = State {
+            last_flush: file.id,
+            files: {
+                files.push(file);
+                Arc::new(files)
+            },
+            written: recent.values().map(|record| size(record)).sum(),
+            inherited: 0,
+            recent,
+        };
         Ok(())
     }
 
