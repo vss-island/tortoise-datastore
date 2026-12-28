@@ -171,7 +171,7 @@ The user in the address is the branch that commands work on. Without one it is `
 | `GET`, `MGET`, `EXISTS` | `MGET` reads all its keys at the same moment. |
 | `SET key value [NX \| XX]` | Answered once it is saved to disk, like every write. There are no other options, and keys don't expire. |
 | `MSET`, `DEL` | Change all of their keys or none. |
-| `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` | Transactions, with the commands above, and with `KV.GET` and `KV.SCAN` if nothing is written. If any command in one is refused, none of them runs. |
+| `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` | Transactions, with the commands above, and with `KV.GET` and `KV.SCAN` if nothing is written. If any command in one is refused, none of them runs. A watched key that didn't exist, and was made and deleted again, counts as unchanged. |
 | `AUTH`, `HELLO`, `PING`, `ECHO`, `SELECT 0`, `RESET`, `QUIT`, `INFO`, `CLIENT`, `COMMAND` | As far as clients need them to connect. |
 
 Any other command or option is an error, never ignored. Keys and values must be UTF-8 text. A key can have up to 16 KiB, and a value up to 4 MiB. An update or a transaction can have up to 1,000 keys, and also 4 MiB in total.
@@ -330,7 +330,7 @@ Worth an alert:
 
 Above `TORTOISE_MAX_REQUESTS`, a request gets a 503 with a `Retry-After` header right away and has no effect, so it is safe to send again. `/`, `/health` and `/metrics` are always answered. A client has 30 seconds to send the body of a request, or gets a 408. Up to 10,000 clients can be connected with each protocol, or fewer if the system allows less than 40,000 open files.
 
-A Redis client gets `BUSY` in the same way, and also if the large commands that are arriving at one moment, or the transactions that aren't finished, take up too much memory together. It has 30 seconds to send each command, and to send a token after it connects, or is disconnected. Otherwise a connection can stay open and idle.
+A Redis client gets `BUSY` in the same way, and also if the large commands that are arriving at one moment, or the transactions that aren't finished, take up too much memory together. It has 30 seconds to send each command, and 10 seconds to send a token after it connects, or is disconnected. Otherwise a connection can stay open and idle.
 
 ### Stopping
 

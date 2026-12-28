@@ -43,7 +43,8 @@ impl Arguments {
 
     pub fn text(&mut self) -> Result<String, Failure> {
         let bytes = self.rest.next().ok_or_else(|| self.wrong_number())?;
-        String::from_utf8(bytes.into()).map_err(|_| {
+        // Copied, because this may be kept, and the bytes can be part of a larger buffer.
+        std::str::from_utf8(&bytes).map(str::to_string).map_err(|_| {
             Failure::new("Keys, values and options must be UTF-8 text. Encode binary data, for example as Base64")
         })
     }

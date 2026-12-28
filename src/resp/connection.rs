@@ -22,6 +22,8 @@ const READ_SIZE_BEFORE_AUTH: usize = 1024;
 const MAX_UNCOUNTED_BYTES: usize = 16 * 1024;
 /// How much room for input a client keeps between commands.
 const MAX_IDLE_INPUT: usize = 64 * 1024;
+/// How long a client may take to send a token. Those without one take up places that others need.
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Answers are sent when there are this many bytes, even if more commands are waiting.
 const MAX_UNSENT: usize = 64 * 1024;
 /// How many writes that a client has sent one after the other are saved together.
@@ -186,14 +188,17 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
             if inside && self.command_since.is_none() {
                 self.command_since = Some(Instant::now());
             }
-            let (since, reason) = match authenticated {
-                true => (self.command_since, "The command took too long to arrive"),
+            let wait = self.shared.limits.body_timeout();
+            let (deadline, reason) = match authenticated {
+                true => (
+                    self.command_since.map(|since| since + wait),
+                    "The command took too long to arrive",
+                ),
                 false => (
-                    Some(self.session.anonymous_since),
+                    Some(self.session.anonymous_since + wait.min(TOKEN_TIMEOUT)),
                     "It took too long to send a token",
                 ),
             };
-            let deadline = since.map(|since| since + self.shared.limits.body_timeout());
             let read_size = match authenticated {
                 true => READ_SIZE,
                 false => READ_SIZE_BEFORE_AUTH,
@@ -210,6 +215,8 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
                     self.stopping = true;
                 }
                 () = until(deadline) => return Err(End::Invalid(Failure::new(reason))),
+                // Also for clients that say nothing any more.
+                () = tokio::time::sleep(wait), if authenticated => self.session.check_token(),
                 more = self.stream.read_buf(&mut input) => {
                     if more? == 0 {
                         return Err(End::Closed);
@@ -434,6 +441,36 @@ mod tests {
         assert_eq!(call(&mut known, &auth).await, "+OK\r\n");
         tokio::time::sleep(SHORT * 2).await;
         assert_eq!(call(&mut known, PING).await, "+PONG\r\n");
+    }
+
+    /// Waits for the client to be told to leave, however it passes the time.
+    #[tokio::test]
+    async fn a_revoked_token_gives_up_its_connection_and_room() {
+        let server = Server::new(Some(ADMIN), SHORT);
+        let engine = &server.shared.engine;
+        let access = &server.shared.access;
+        let admin = || crate::Caller::new(access, engine, Some(ADMIN.to_string())).unwrap();
+        for idle in [true, false] {
+            let new = crate::auth::NewToken {
+                branch: "main".to_string(),
+                access: crate::Access::Write,
+                expires_in: None,
+            };
+            let (token, info) = admin().tokens().unwrap().create(new).await.unwrap();
+            let mut client = server.connect();
+            let auth = format!("*2\r\n$4\r\nAUTH\r\n${}\r\n{token}\r\n", token.len());
+            assert_eq!(call(&mut client, &auth).await, "+OK\r\n");
+            call(&mut client, "*1\r\n$5\r\nMULTI\r\n").await;
+            assert_eq!(call(&mut client, &set(100)).await, "+QUEUED\r\n");
+            assert!(admin().tokens().unwrap().revoke(info.id).await.unwrap());
+            if !idle {
+                assert!(call(&mut client, &set(100)).await.starts_with("-NOAUTH"));
+                assert_eq!(server.shared.transactions.available_permits(), 1000);
+                assert!(call(&mut client, PING).await.starts_with("-NOAUTH"));
+            }
+            assert!(rest(&mut client).await.contains("too long to send a token"));
+            assert_eq!(server.shared.transactions.available_permits(), 1000);
+        }
     }
 
     #[tokio::test]

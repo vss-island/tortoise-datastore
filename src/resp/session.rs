@@ -135,6 +135,7 @@ impl<'a> Session<'a> {
     /// Works out what to do for a command, without doing it yet.
     pub fn interpret(&mut self, command: Command) -> Request {
         let started = Instant::now();
+        self.check_token();
         let mut parts = match command {
             Command::Complete(parts) => parts.into_iter(),
             Command::Skipped(reason) => {
@@ -308,6 +309,18 @@ impl<'a> Session<'a> {
             }
             failure.into()
         })
+    }
+
+    /// Gives up what a client had with a token that has been revoked or has expired. Otherwise it
+    /// could keep that by never using any data.
+    pub fn check_token(&mut self) {
+        if self
+            .caller
+            .as_ref()
+            .is_some_and(|caller| !caller.is_valid())
+        {
+            self.forget_caller();
+        }
     }
 
     fn forget_caller(&mut self) {

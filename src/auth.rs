@@ -372,6 +372,11 @@ impl Caller {
         })
     }
 
+    /// Whether the token still works. It can be revoked or expire at any time.
+    pub(crate) fn is_valid(&self) -> bool {
+        self.access.role(self.token.as_deref()).is_ok()
+    }
+
     /// The branch that the caller's token is limited to, if it is.
     pub(crate) fn only_branch(&self) -> std::result::Result<Option<BranchName>, AccessError> {
         Ok(match self.access.role(self.token.as_deref())? {
