@@ -1,0 +1,39 @@
+# How Tortoise stores data
+
+This is for anyone who changes what is stored, or who needs to read a data folder without Tortoise. The exact layouts are described where they are implemented, so that they stay true.
+
+## The data folder
+
+| File | What it holds | Layout |
+| --- | --- | --- |
+| `wal.log` | The log: which data files belong to which branch, and every change that isn't in a data file yet. | [wal.rs](../src/datastore/wal.rs) |
+| `sst/N.sst` | A data file: records sorted by key. It never changes, and its number is never used again. | [table.rs](../src/datastore/table.rs) |
+| `sst/00.sst` | Invalid on purpose. It makes versions without branches refuse the folder. | [tables.rs](../src/datastore/tables.rs) |
+| `tokens.json` | The hashes of [API tokens](../README.md#limit-access). Not part of a backup. | [auth.rs](../src/auth.rs) |
+| `sst/LOCK` | Keeps a second server out. | |
+
+`wal.damaged.N`, `N.sst.unused` and `N.log.damaged` are originals that were kept when something was damaged. Tortoise doesn't read them.
+
+The log is needed to make sense of the data files. On its own, a data file doesn't say which branch it belongs to, or whether its records are still current.
+
+A key is UTF-8 text. A value is any bytes: as they are in a data file, and in the log as a JSON string, or as `{"base64": "..."}` if they aren't UTF-8 text.
+
+## Versions
+
+The first entry of the log has its version, and each data file has one too. A version of Tortoise reads all versions up to its own.
+
+| Log | Data files | What changed |
+| --- | --- | --- |
+| none | `sst/N.log`, JSON | The first versions. Converted to the current format at the first start. |
+| 1 | 1 | Branches. Data files are sorted, have checksums and are read from disk. |
+| 2 | 1 | The log is written in batches with checksums. Later, `flush_older` and `refresh` entries were added, and the state at its start was split into parts. |
+| 3 | 1 | Values can be any bytes. |
+
+A log keeps its version until Tortoise writes it anew, which it does whenever the log has grown enough.
+
+## Changing the format
+
+1. Every version must read the stores of all earlier ones.
+2. An earlier version must either read a store of a later one correctly, or refuse it and leave all files as they are. It must never skip what it doesn't know. An unknown entry in the log makes it refuse. If the log alone can't show it, for example because the change is in data files, raise the version of the log.
+3. Add stores of the new format to `tests/formats`, as described in [formats.rs](../tests/formats.rs), and never change those that are there.
+4. Try the second rule with a server built from the version before, also with `TORTOISE_RECOVER=1`, and compare the files before and after.
