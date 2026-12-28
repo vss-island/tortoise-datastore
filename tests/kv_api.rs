@@ -6,7 +6,7 @@ use actix_web::{
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use tortoise_datastore::{configure, LsmEngine};
+use tortoise_datastore::{configure, AccessControl, LsmEngine};
 
 fn new_store() -> (TempDir, LsmEngine) {
     let dir = tempfile::tempdir().unwrap();
@@ -19,6 +19,7 @@ macro_rules! app {
         init_service(
             App::new()
                 .app_data(Data::new($engine.clone()))
+                .app_data(Data::new(AccessControl::disabled()))
                 .configure(configure),
         )
         .await

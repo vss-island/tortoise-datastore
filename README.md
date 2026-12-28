@@ -71,7 +71,7 @@ curl -X DELETE http://127.0.0.1:8088/branches/try-1
 | `POST /branches/{name}/merge` | Makes the branch's changes in the branch it was made from, all at once. |
 | `DELETE /branches/{name}` | Deletes the branch and its unmerged changes. |
 
-To keep an agent away from `main`, give it `http://127.0.0.1:8088/branches/try-1` as the address of its store. This prevents mistakes, not attacks.
+To keep an agent away from `main`, give it `http://127.0.0.1:8088/branches/try-1` as the address of its store. On its own this prevents mistakes, not attacks. To enforce it, also give the agent [a token for that branch](#limit-access).
 
 If both sides set a key to different values, a merge changes nothing and returns 409 with each such key and its values:
 
@@ -83,6 +83,50 @@ Merge with `?on_conflict=branch` or `?on_conflict=parent` to pick a side for all
 
 Names have up to 100 letters, digits, dots, dashes and underscores, and can't start with a dot.
 
+## Limit access
+
+Out of the box the server has no access control, and only your own machine can reach it. Set an admin token to require a token for every request to the API:
+
+```sh
+export TORTOISE_ADMIN_TOKEN=$(openssl rand -hex 32)
+cargo run --bin server
+```
+
+The admin token allows everything. Use it to make a token for each agent, limited to the agent's branch:
+
+```sh
+curl -H "Authorization: Bearer $TORTOISE_ADMIN_TOKEN" -X PUT http://127.0.0.1:8088/branches/try-1
+curl -H "Authorization: Bearer $TORTOISE_ADMIN_TOKEN" http://127.0.0.1:8088/tokens \
+  -d '{"branch": "try-1", "access": "write", "expires_in": 3600}'
+```
+
+```json
+{"token": "tortoise_5f0c…", "id": "5f0c…", "branch": "try-1", "access": "write", "created_at": 1798480000, "expires_at": 1798483600}
+```
+
+The agent sends its token in the same header. The server only stores a hash, so this is the only time you see it.
+
+- `branch`: the one branch that the token works for, which has to exist, or `*` for all of them.
+- `access`: `read`, or `write` for both reading and writing.
+- `expires_in`: seconds until the token stops working. Leave it out for a token that works until you revoke it.
+
+| A token for | allows |
+| --- | --- |
+| One branch, `read` | Reading that branch's keys and its changes. |
+| One branch, `write` | Also storing and deleting keys in that branch. Not merging it, since that changes the parent, and not making or deleting branches. |
+| `*`, `read` | Reading every branch, and listing them. |
+| `*`, `write` | Everything except managing tokens. |
+
+| Request | Result |
+| --- | --- |
+| `POST /tokens` | Makes a token. Returns 201. |
+| `GET /tokens` | Lists the tokens that work now, without their secrets. |
+| `DELETE /tokens/{id}` | Revokes a token. Returns 204. |
+
+These three need the admin token. Deleting a branch also revokes the tokens limited to it. A request without a valid token gets a 401, and one that its token doesn't allow gets a 403.
+
+To replace the admin token, restart the server with a new one. The other tokens keep working, and are kept in `tokens.json` in the data folder.
+
 ## Configure it
 
 Settings are environment variables, and all of them are optional.
@@ -93,6 +137,8 @@ Settings are environment variables, and all of them are optional.
 | `TORTOISE_DATA_DIR` | `data` | Folder for the data files. Created if it is missing. |
 | `TORTOISE_TLS_CERT` | not set | Certificate chain file, in PEM format. Set it together with the key to serve HTTPS. |
 | `TORTOISE_TLS_KEY` | not set | Private key file, in PEM format. |
+| `TORTOISE_ADMIN_TOKEN` | not set | [Requires tokens](#limit-access), and is the one that allows everything. At least 20 characters. |
+| `TORTOISE_ALLOW_NO_AUTH` | not set | Set it to `1` to let other machines reach a server without an admin token. |
 | `RUST_LOG` | `warn,server=info` | Log filter. For example, `info` also logs how data files are merged. |
 
 For example:
@@ -101,7 +147,7 @@ For example:
 TORTOISE_ADDR=127.0.0.1:9000 TORTOISE_DATA_DIR=/tmp/tortoise cargo run --bin server
 ```
 
-The server has no authentication. By default only your own machine can reach it. Before you listen on `0.0.0.0`, make sure you trust everyone on the network.
+By default only your own machine can reach the server. To listen on another address, such as `0.0.0.0`, set an admin token, or the server won't start. Use HTTPS as well, because anyone who can watch the traffic can otherwise read the tokens. If you trust everyone who can reach the server, set `TORTOISE_ALLOW_NO_AUTH=1` instead.
 
 ### HTTPS
 
@@ -121,7 +167,7 @@ Run the last command in a second terminal.
 Earlier versions always used HTTPS on `0.0.0.0:8088`, with `key.pem` and `cert.pem`, and stored data in the folder the server was started from. To keep that setup:
 
 ```sh
-TORTOISE_ADDR=0.0.0.0:8088 TORTOISE_DATA_DIR=. \
+TORTOISE_ADDR=0.0.0.0:8088 TORTOISE_DATA_DIR=. TORTOISE_ALLOW_NO_AUTH=1 \
   TORTOISE_TLS_CERT=cert.pem TORTOISE_TLS_KEY=key.pem cargo run --bin server
 ```
 

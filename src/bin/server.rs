@@ -1,11 +1,12 @@
 use std::env;
 use std::fs::{self, OpenOptions};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use actix_web::{get, web::Data, App, HttpResponse, HttpServer, Responder};
 use anyhow::{bail, Context, Result};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod};
-use tortoise_datastore::{configure, LsmEngine};
+use tortoise_datastore::{configure, AccessControl, LsmEngine};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -24,6 +25,8 @@ struct Config {
     addr: String,
     data_dir: PathBuf,
     tls: Option<TlsConfig>,
+    admin_token: Option<String>,
+    allow_no_auth: bool,
 }
 
 impl Config {
@@ -38,12 +41,19 @@ impl Config {
             (None, None) => None,
             _ => bail!("set both TORTOISE_TLS_CERT and TORTOISE_TLS_KEY to use TLS, or neither"),
         };
+        let allow_no_auth = match var("TORTOISE_ALLOW_NO_AUTH").as_deref() {
+            None => false,
+            Some("1") => true,
+            Some(_) => bail!("TORTOISE_ALLOW_NO_AUTH can only be 1, or not set"),
+        };
         Ok(Config {
             addr: var("TORTOISE_ADDR").unwrap_or_else(|| DEFAULT_ADDR.to_string()),
             data_dir: var("TORTOISE_DATA_DIR")
                 .unwrap_or_else(|| DEFAULT_DATA_DIR.to_string())
                 .into(),
             tls,
+            admin_token: var("TORTOISE_ADMIN_TOKEN"),
+            allow_no_auth,
         })
     }
 }
@@ -57,6 +67,26 @@ fn tls_acceptor(tls: &TlsConfig) -> Result<SslAcceptorBuilder> {
         .set_private_key_file(&tls.key, SslFiletype::PEM)
         .with_context(|| format!("could not load TLS key {}", tls.key.display()))?;
     Ok(builder)
+}
+
+/// Refuses to give everyone on the network access, unless that is what the settings ask for.
+fn check_exposure(addrs: &[SocketAddr], config: &Config, access: &AccessControl) -> Result<()> {
+    let Some(addr) = addrs.iter().find(|addr| !addr.ip().is_loopback()) else {
+        return Ok(());
+    };
+    if !access.is_enabled() {
+        if !config.allow_no_auth {
+            bail!(
+                "other machines may be able to reach {addr}, and could read and change \
+                 everything. Set TORTOISE_ADMIN_TOKEN to require access tokens, or \
+                 TORTOISE_ALLOW_NO_AUTH=1 if you trust everyone who can reach it"
+            );
+        }
+        warn!("Everyone who can reach {addr} can read and change everything");
+    } else if config.tls.is_none() {
+        warn!("Access tokens are sent to {addr} unencrypted. Use TLS, here or in a proxy");
+    }
+    Ok(())
 }
 
 /// Creates the files and folders that the storage engine expects to find.
@@ -108,10 +138,13 @@ async fn main() -> Result<()> {
     env::set_current_dir(&data_dir)?;
     let engine = LsmEngine::open(&data_dir)
         .with_context(|| format!("could not open data in {}", data_dir.display()))?;
+    let access = AccessControl::open(&data_dir, config.admin_token.as_deref())?;
 
+    let access_data = Data::new(access.clone());
     let server = HttpServer::new(move || {
         App::new()
             .app_data(Data::new(engine.clone()))
+            .app_data(access_data.clone())
             .service(hello)
             .configure(configure)
     });
@@ -120,6 +153,8 @@ async fn main() -> Result<()> {
         None => (server.bind(&config.addr), "http"),
     };
     let server = server.with_context(|| format!("could not listen on {}", config.addr))?;
+    // The server only answers requests once it runs, below.
+    check_exposure(&server.addrs(), &config, &access)?;
     for addr in server.addrs() {
         info!("Listening on {}://{}", scheme, addr);
     }
@@ -146,6 +181,8 @@ mod tests {
             addr: "127.0.0.1:8088".to_string(),
             data_dir: "data".into(),
             tls: None,
+            admin_token: None,
+            allow_no_auth: false,
         };
         assert_eq!(load(&[]).unwrap(), expected);
         assert_eq!(load(&[("TORTOISE_ADDR", "")]).unwrap(), expected);
@@ -158,6 +195,8 @@ mod tests {
             ("TORTOISE_DATA_DIR", "/var/lib/tortoise"),
             ("TORTOISE_TLS_CERT", "cert.pem"),
             ("TORTOISE_TLS_KEY", "key.pem"),
+            ("TORTOISE_ADMIN_TOKEN", "secret"),
+            ("TORTOISE_ALLOW_NO_AUTH", "1"),
         ])
         .unwrap();
         assert_eq!(
@@ -169,8 +208,27 @@ mod tests {
                     cert: "cert.pem".into(),
                     key: "key.pem".into(),
                 }),
+                admin_token: Some("secret".to_string()),
+                allow_no_auth: true,
             }
         );
+    }
+
+    #[test]
+    fn refuses_to_give_the_network_access_by_accident() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = AccessControl::disabled();
+        let limited = AccessControl::open(dir.path(), Some("a-long-enough-admin-token")).unwrap();
+        let config = load(&[]).unwrap();
+        let local = ["127.0.0.1:1".parse().unwrap(), "[::1]:1".parse().unwrap()];
+        let exposed = ["127.0.0.1:1".parse().unwrap(), "0.0.0.0:1".parse().unwrap()];
+        assert!(check_exposure(&local, &config, &open).is_ok());
+        assert!(check_exposure(&exposed, &config, &open).is_err());
+        assert!(check_exposure(&exposed, &config, &limited).is_ok());
+        let config = load(&[("TORTOISE_ALLOW_NO_AUTH", "1")]).unwrap();
+        assert!(check_exposure(&exposed, &config, &open).is_ok());
+        // Someone who writes "false" or "0" doesn't want it on.
+        assert!(load(&[("TORTOISE_ALLOW_NO_AUTH", "false")]).is_err());
     }
 
     #[test]
