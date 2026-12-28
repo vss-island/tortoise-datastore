@@ -4,7 +4,7 @@ A small key-value store with an HTTP API, built on a log-structured merge tree.
 
 ## Run it
 
-You need [Rust](https://rustup.rs) 1.78 or newer and the OpenSSL development files:
+You need [Rust](https://rustup.rs) 1.89 or newer and the OpenSSL development files:
 
 - Debian or Ubuntu: `sudo apt install build-essential pkg-config libssl-dev`
 - macOS: `brew install openssl@3 pkg-config`
@@ -90,6 +90,8 @@ Earlier versions always used HTTPS on `0.0.0.0:8088`, with `key.pem` and `cert.p
 TORTOISE_ADDR=0.0.0.0:8088 TORTOISE_DATA_DIR=. \
   TORTOISE_TLS_CERT=cert.pem TORTOISE_TLS_KEY=key.pem cargo run --bin server
 ```
+
+The first start converts existing data files to a new format and then removes the old ones. Earlier versions can't read the new files, so back up the data folder first if you may want to go back.
 
 ## Test it
 
