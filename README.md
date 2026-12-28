@@ -140,7 +140,7 @@ facts.vsim("facts", [0.2, 0.8, 0.1], with_scores=True, count=5,
 
 ### Speed and memory
 
-A search takes time in proportion to the size of the set, with one processor core. With 768 numbers per vector, it took about 11 ms for 20,000 vectors, 23 ms for 50,000 and 0.3 s for 400,000 on a machine with 4 cores. Filters add little, unless they rule out nearly everything. As many searches run at once as there are cores, and others wait. If too many wait, a search gets a `BUSY` error.
+A search takes time in proportion to the size of the set, with one processor core. With 768 numbers per vector, it took about 11 ms for 20,000 vectors, 23 ms for 50,000 and 0.3 s for 400,000 on a machine with 4 cores. Filters add little, unless they rule out nearly everything. As many searches run at once as there are cores, and others wait. If too many wait, a search gets a `BUSY` error. Searches stop if their client closes the connection, or its sending side.
 
 Vectors that were searched stay in memory, up to `TORTOISE_VECTOR_MEMORY_MB`. They take 4 bytes per number, so 50,000 of the vectors above take about 160 MB. Any more are read from disk for each search. The server loads nothing at its start, so the first search in a set takes longer, about 0.2 s for 50,000 vectors.
 

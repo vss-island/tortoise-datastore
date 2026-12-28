@@ -1,16 +1,19 @@
 //! Reads the commands of one client, and sends the answers in the same order.
 
+use std::future::Future;
 use std::io;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
+use tokio::net::TcpStream;
 use tokio::sync::{watch, SemaphorePermit};
 use tokio::time::timeout;
+use tokio_openssl::SslStream;
 
 use super::parser::{Command, Invalid, Parser, Reason};
 use super::reply::{Failure, Reply};
-use super::session::{Session, Step};
+use super::session::{Session, Step, Task};
 use super::Shared;
 
 /// How much is read at once.
@@ -31,6 +34,32 @@ const MAX_WRITES: usize = 128;
 /// How long a client gets to read the last answer before the connection is closed.
 const LAST_ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How often to look whether a client has left while it also has more commands waiting.
+const LEFT_INTERVAL: Duration = Duration::from_millis(100);
+
+pub trait ClientStream: AsyncRead + AsyncWrite + Unpin + Sync {
+    /// Ends once the client won't send any more, without reading what it has sent so far.
+    fn left(&self) -> impl Future<Output = ()> + Send;
+}
+
+impl ClientStream for TcpStream {
+    async fn left(&self) {
+        // Commands that are waiting make the stream ready too, so this can't just wait for that.
+        while let Ok(ready) = self.ready(Interest::READABLE).await {
+            if ready.is_read_closed() {
+                return;
+            }
+            tokio::time::sleep(LEFT_INTERVAL).await;
+        }
+    }
+}
+
+impl ClientStream for SslStream<TcpStream> {
+    async fn left(&self) {
+        self.get_ref().left().await;
+    }
+}
+
 pub struct Connection<'a, S> {
     stream: S,
     shared: &'a Shared,
@@ -47,6 +76,8 @@ pub struct Connection<'a, S> {
     stopping: bool,
     /// That command has arrived, and no more are read.
     last: bool,
+    /// The client won't read any more answers, so finding them out would be work for nobody.
+    left: bool,
 }
 
 /// Why there is no next command.
@@ -68,7 +99,7 @@ impl From<io::Error> for End {
     }
 }
 
-impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
+impl<'a, S: ClientStream> Connection<'a, S> {
     pub fn new(stream: S, shared: &'a Shared, id: u64, stop: watch::Receiver<bool>) -> Self {
         Connection {
             stream,
@@ -82,6 +113,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
             reserved: None,
             stopping: false,
             last: false,
+            left: false,
         }
     }
 
@@ -162,11 +194,31 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
             }
         }
         if let Some((name, started, task)) = after? {
-            let reply = self.session.run(name, task).await;
+            let reply = self.run_task(name, task).await;
             self.shared.metrics.record(name, started, &reply);
             self.reply(&reply);
         }
         Ok(())
+    }
+
+    /// Stops commands that only read if the client leaves. Those that change something still run,
+    /// because some clients send them and leave without waiting for the answer.
+    async fn run_task(&mut self, name: &'static str, task: Task) -> Reply {
+        if !self.session.only_reads(name, &task) {
+            return self.session.run(name, task).await;
+        }
+        if !self.left {
+            tokio::select! {
+                biased;
+                reply = self.session.run(name, task) => return reply,
+                () = self.stream.left() => self.left = true,
+            }
+        }
+        Failure::with_code(
+            "CLOSED",
+            "The connection was closed before the answer was there",
+        )
+        .into()
     }
 
     /// Waits for the next command. Before it does, it sends the answers so far.
@@ -288,6 +340,12 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::DuplexStream;
     use tokio::sync::Semaphore;
+
+    impl ClientStream for DuplexStream {
+        async fn left(&self) {
+            std::future::pending().await
+        }
+    }
 
     const ADMIN: &str = "an-admin-token-for-tests";
     const GET: &str = "*2\r\n$3\r\nGET\r\n$1\r\na\r\n";

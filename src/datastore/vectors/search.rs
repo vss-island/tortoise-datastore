@@ -151,12 +151,13 @@ impl Sources<'_> {
         mut action: impl FnMut(Found) -> Result<()>,
     ) -> Result<()> {
         let mut each_in = |part: &Part, source| {
-            if stop.load(Relaxed) {
-                return Err(DatastoreError::Stopped);
-            }
             let from = part.entries.partition_point(|entry| *entry.key < *prefix);
             let in_range = part.entries[from..].iter();
             for entry in in_range.take_while(|entry| entry.key.starts_with(prefix)) {
+                // For each one, because a complex filter can take long.
+                if stop.load(Relaxed) {
+                    return Err(DatastoreError::Stopped);
+                }
                 if let Some((direction, attributes)) = part.vector(entry) {
                     action(Found {
                         entry,

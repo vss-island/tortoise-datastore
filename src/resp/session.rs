@@ -293,6 +293,15 @@ impl<'a> Session<'a> {
             .collect()
     }
 
+    /// Whether nothing is lost if the command is stopped or never runs.
+    pub fn only_reads(&self, name: &str, task: &Task) -> bool {
+        match task {
+            Task::Read(_) => true,
+            Task::Run(_) => name == "EXEC" && self.queueing && !self.transaction.writes(),
+            Task::Reply(_) => false,
+        }
+    }
+
     /// Does anything but a write.
     pub async fn run(&mut self, name: &'static str, task: Task) -> Reply {
         let place = self.shared.limits.try_start();

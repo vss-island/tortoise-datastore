@@ -6,6 +6,7 @@ mod client;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use client::{Server, ADMIN};
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
@@ -528,6 +529,67 @@ async fn many_better_but_outdated_vectors_take_no_places() {
     let search = ["VSIM", "s", "VALUES", "2", "1", "0", "COUNT", "2"];
     client.expect(&search, "[new1 new0]").await;
     client.expect(&["VCARD", "s"], "102").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn searches_stop_when_their_client_leaves() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    let adds: Vec<_> = (0..5000)
+        .map(|i| {
+            let (i, attributes) = (i.to_string(), "{\"a\":1}");
+            client::command(&["VADD", "s", "VALUES", "1", "1", &i, "SETATTR", attributes])
+        })
+        .collect();
+    for adds in adds.chunks(500) {
+        client.send(&adds.concat()).await;
+        for _ in adds {
+            assert_eq!(client.read().await, "1");
+        }
+    }
+    // Never holds, so the search has to look at all vectors.
+    let filter = vec![".a == 2"; 400].join(" or ");
+    let search = ["VSIM", "s", "VALUES", "1", "1", "FILTER", &filter];
+    let started = Instant::now();
+    client.expect(&search, "[]").await;
+    let one = started.elapsed();
+
+    // Few enough bytes that the server has read all of them before it answers the first one.
+    // Otherwise it notices anyway, when it sends that answer.
+    let searches = client::command(&search).repeat(3);
+    let multi = [
+        client::command(&["MULTI"]),
+        searches.clone(),
+        client::command(&["EXEC"]),
+    ];
+    for commands in [searches, multi.concat()] {
+        assert!(commands.len() < 16 * 1024);
+        for _ in 0..50 {
+            server.connect().await.send(&commands).await;
+        }
+    }
+    // A change that arrived together with a search is still made.
+    let change = client::command(&["SET", "changed", "1"]);
+    let mut leaving = server.connect().await;
+    leaving.send(&(client::command(&search) + &change)).await;
+    drop(leaving);
+    let started = Instant::now();
+    loop {
+        let answer = client.call(&["VSIM", "s", "ELE", "0", "COUNT", "1"]).await;
+        if answer == "[0]" {
+            break;
+        }
+        assert!(answer.starts_with("-BUSY"), "{answer}");
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    while client.call(&["GET", "changed"]).await != "1" {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Together they are 300, so they would have taken 9 times as long as one even with 32 cores.
+    let took = started.elapsed();
+    assert!(took < one * 4, "{took:?}, and one takes {one:?}");
 }
 
 #[tokio::test]
