@@ -2,6 +2,7 @@
 //! each of them has to say what access it needs.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::future::{ready, Future, Ready};
 use std::io::{ErrorKind, Write};
@@ -23,10 +24,8 @@ use tokio::sync::{Mutex, MutexGuard, OwnedRwLockReadGuard};
 use tracing::{error, info};
 
 use crate::error::{DatastoreError, Result};
-use crate::{Branch, LsmEngine};
+use crate::{Branch, BranchName, LsmEngine};
 
-/// The branch of a token that isn't limited to one. It is not a valid branch name.
-const EVERY_BRANCH: &str = "*";
 const FILE_NAME: &str = "tokens.json";
 const TOKEN_PREFIX: &str = "tortoise_";
 const MIN_ADMIN_TOKEN_LEN: usize = 20;
@@ -37,6 +36,47 @@ pub enum Access {
     Read,
     /// Includes reading.
     Write,
+}
+
+/// Which data a token is for. As text it is the name of the branch, or `*` for every branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Scope {
+    /// Also what belongs to no single branch, such as making and merging them.
+    EveryBranch,
+    Branch(BranchName),
+}
+
+impl Scope {
+    fn covers(&self, needed: &Scope) -> bool {
+        *self == Scope::EveryBranch || self == needed
+    }
+}
+
+impl fmt::Display for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Scope::EveryBranch => f.write_str("*"),
+            Scope::Branch(name) => name.fmt(f),
+        }
+    }
+}
+
+impl From<Scope> for String {
+    fn from(scope: Scope) -> String {
+        scope.to_string()
+    }
+}
+
+impl TryFrom<String> for Scope {
+    type Error = DatastoreError;
+
+    fn try_from(text: String) -> Result<Scope> {
+        match text.as_str() {
+            "*" => Ok(Scope::EveryBranch),
+            name => name.parse().map(Scope::Branch),
+        }
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -72,7 +112,8 @@ impl ResponseError for AccessError {
 /// What a token is stored as. The secret itself is only known to whoever holds the token.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Grant {
-    branch: String,
+    #[serde(rename = "branch")]
+    scope: Scope,
     access: Access,
     /// Seconds since 1970, like `expires_at`.
     created_at: u64,
@@ -94,8 +135,8 @@ impl Grant {
 #[derive(Debug, Serialize)]
 pub struct TokenInfo {
     pub id: String,
-    /// `*` for every branch.
-    pub branch: String,
+    #[serde(rename = "branch")]
+    pub scope: Scope,
     pub access: Access,
     pub created_at: u64,
     pub expires_at: Option<u64>,
@@ -105,7 +146,7 @@ impl TokenInfo {
     fn new(id: &str, grant: &Grant) -> TokenInfo {
         TokenInfo {
             id: id.to_string(),
-            branch: grant.branch.clone(),
+            scope: grant.scope.clone(),
             access: grant.access,
             created_at: grant.created_at,
             expires_at: grant.expires_at,
@@ -203,7 +244,7 @@ impl Tokens {
             return None;
         }
         Some(Role::Limited {
-            branch: grant.branch.clone(),
+            scope: grant.scope.clone(),
             access: grant.access,
             // Nobody takes the write lock before the token is gone from `grants`.
             in_use: grant.in_use.clone().try_read_owned().ok()?,
@@ -249,7 +290,7 @@ fn save(path: &Path, grants: &Grants) -> Result<()> {
 enum Role {
     Admin,
     Limited {
-        branch: String,
+        scope: Scope,
         access: Access,
         in_use: OwnedRwLockReadGuard<()>,
     },
@@ -324,30 +365,31 @@ impl Caller {
     /// One branch, if the caller has this access to it.
     pub fn branch(
         &self,
-        name: &str,
+        name: &BranchName,
         needed: Access,
     ) -> std::result::Result<Allowed<Branch>, AccessError> {
-        self.allow(name, needed, self.engine.branch(name))
+        let scope = Scope::Branch(name.clone());
+        self.allow(scope, needed, self.engine.branch(name.clone()))
     }
 
     /// The whole store, if the caller has this access to every branch.
     pub fn store(&self, needed: Access) -> std::result::Result<Allowed<LsmEngine>, AccessError> {
-        self.allow(EVERY_BRANCH, needed, self.engine.clone())
+        self.allow(Scope::EveryBranch, needed, self.engine.clone())
     }
 
     fn allow<T>(
         &self,
-        name: &str,
+        target: Scope,
         needed: Access,
         value: T,
     ) -> std::result::Result<Allowed<T>, AccessError> {
         let in_use = match self.access.role(self.token.as_deref())? {
             Role::Admin => None,
             Role::Limited {
-                branch,
+                scope,
                 access,
                 in_use,
-            } if access >= needed && (branch == EVERY_BRANCH || branch == name) => Some(in_use),
+            } if access >= needed && scope.covers(&target) => Some(in_use),
             Role::Limited { .. } => return Err(AccessError::Forbidden),
         };
         Ok(Allowed {
@@ -369,10 +411,13 @@ impl Caller {
 
     /// Deletes a branch and the tokens limited to it. Otherwise those would work again on a
     /// later branch with the same name.
-    pub async fn delete_branch(&self, name: &str) -> std::result::Result<Result<()>, AccessError> {
+    pub async fn delete_branch(
+        &self,
+        name: &BranchName,
+    ) -> std::result::Result<Result<()>, AccessError> {
         let engine = self.store(Access::Write)?;
-        let branch = engine.branch(name);
-        let main = engine.main().name().to_string();
+        let branch = engine.branch(name.clone());
+        let scope = Scope::Branch(name.clone());
         let Some(tokens) = self.access.0.clone() else {
             return Ok(branch.drop_branch().await);
         };
@@ -381,15 +426,15 @@ impl Caller {
             let changing = tokens.changing.lock().await;
             let revoked: Vec<_> = {
                 let grants = tokens.grants.read().unwrap();
-                let limited_to_it = |grant: &&Grant| grant.branch == branch.name();
+                let limited_to_it = |grant: &&Grant| grant.scope == scope;
                 let in_use = |grant: &Grant| grant.in_use.clone();
                 grants.values().filter(limited_to_it).map(in_use).collect()
             };
             // Main can't be deleted, so its tokens have to stay.
-            if !revoked.is_empty() && branch.name() != main {
+            if !revoked.is_empty() && *branch.name() != BranchName::main() {
                 tokens
                     .update(&changing, |grants| {
-                        grants.retain(|_, grant| grant.branch != branch.name())
+                        grants.retain(|_, grant| grant.scope != scope)
                     })
                     .await?;
                 // These only use this branch, so they can't be waiting for `changing`.
@@ -432,10 +477,12 @@ impl TokenAdmin {
             ),
             None => None,
         };
+        let no_branch = |_| DatastoreError::NoBranch(new.branch.clone());
+        let scope = Scope::try_from(new.branch.clone()).map_err(no_branch)?;
         let id = random_hex(8)?;
         let secret = random_hex(32)?;
         let grant = Grant {
-            branch: new.branch,
+            scope,
             access: new.access,
             created_at,
             expires_at,
@@ -445,11 +492,11 @@ impl TokenAdmin {
         let info = TokenInfo::new(&id, &grant);
         run_to_end(async move {
             let changing = tokens.changing.lock().await;
-            if grant.branch != EVERY_BRANCH {
+            if let Scope::Branch(name) = &grant.scope {
                 // Fails if there is no such branch. A token made ahead of its branch would give
                 // access to whatever gets that name.
                 self.engine
-                    .branch(&grant.branch)
+                    .branch(name.clone())
                     .scan(Bound::Unbounded, Bound::Unbounded, 0)
                     .await?;
             }
@@ -459,7 +506,7 @@ impl TokenAdmin {
                     grants.insert(id, grant);
                 })
                 .await?;
-            info!("Made token {} for branch {}", info.id, info.branch);
+            info!("Made token {} for branch {}", info.id, info.scope);
             Ok((token, info))
         })
         .await
@@ -535,6 +582,10 @@ mod tests {
     /// Only reached if something hangs, so it can be far longer than a slow disk needs.
     const LONG: Duration = Duration::from_secs(60);
 
+    fn named(name: &str) -> BranchName {
+        name.parse().unwrap()
+    }
+
     fn caller(engine: &LsmEngine, access: &AccessControl, token: &str) -> Caller {
         Caller {
             token: Some(token.to_string()),
@@ -547,7 +598,7 @@ mod tests {
     /// `work` keeps waiting, for a request that was allowed before.
     async fn refuse_and_wait<T>(mut work: Pin<&mut impl Future<Output = T>>, agent: &Caller) {
         let refused = async {
-            while agent.branch("try", Access::Write).is_ok() {
+            while agent.branch(&named("try"), Access::Write).is_ok() {
                 let waited = timeout(Duration::from_millis(10), &mut work).await;
                 assert!(waited.is_err(), "didn't wait for the request");
             }
@@ -566,7 +617,8 @@ mod tests {
         let engine = LsmEngine::open(dir.path()).unwrap();
         let access = AccessControl::open(dir.path(), Some(ADMIN)).unwrap();
         let admin = caller(&engine, &access, ADMIN);
-        engine.main().create_branch("try").await.unwrap();
+        let try_name = named("try");
+        engine.main().create_branch(named("try")).await.unwrap();
         let new = |branch: &str| NewToken {
             branch: branch.to_string(),
             access: Access::Write,
@@ -576,7 +628,7 @@ mod tests {
 
         let (token, info) = make("try").await.unwrap();
         let agent = caller(&engine, &access, &token);
-        let allowed = agent.branch("try", Access::Write).unwrap();
+        let allowed = agent.branch(&try_name, Access::Write).unwrap();
         let mut revoke = Box::pin(admin.tokens().unwrap().revoke(info.id));
         refuse_and_wait(revoke.as_mut(), &agent).await;
         drop(allowed);
@@ -584,23 +636,26 @@ mod tests {
 
         let (token, _) = make("try").await.unwrap();
         let agent = caller(&engine, &access, &token);
-        let allowed = agent.branch("try", Access::Write).unwrap();
-        let mut delete = Box::pin(admin.delete_branch("try"));
+        let allowed = agent.branch(&try_name, Access::Write).unwrap();
+        let mut delete = Box::pin(admin.delete_branch(&try_name));
         refuse_and_wait(delete.as_mut(), &agent).await;
         allowed.put("a".into(), "old".into()).await.unwrap();
         drop(allowed);
         delete.await.unwrap().unwrap();
-        assert!(engine.branches().iter().all(|branch| branch.name != "try"));
+        assert!(engine
+            .branches()
+            .iter()
+            .all(|branch| branch.name != try_name));
 
         // A token for every branch can be revoked while it is deleting one.
         for _ in 0..20 {
-            engine.main().create_branch("try").await.unwrap();
+            engine.main().create_branch(named("try")).await.unwrap();
             make("try").await.unwrap();
-            let (token, info) = make(EVERY_BRANCH).await.unwrap();
+            let (token, info) = make("*").await.unwrap();
             let agent = caller(&engine, &access, &token);
             let both = async {
                 let revoke = admin.tokens().unwrap().revoke(info.id);
-                tokio::join!(agent.delete_branch("try"), revoke)
+                tokio::join!(agent.delete_branch(&try_name), revoke)
             };
             let (deleted, revoked) = timeout(LONG, both)
                 .await

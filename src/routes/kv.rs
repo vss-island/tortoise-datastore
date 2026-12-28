@@ -1,6 +1,6 @@
 use actix_web::{
     dev::Payload,
-    error::ErrorBadRequest,
+    error::{ErrorBadRequest, InternalError},
     web::{self, Bytes},
     FromRequest, HttpRequest, HttpResponse,
 };
@@ -11,7 +11,8 @@ use std::ops::Bound;
 
 use super::{error_response, updates};
 use crate::auth::{Access, AccessError, Caller};
-use crate::{PageLimit, Updated, Version};
+use crate::error::DatastoreError;
+use crate::{BranchName, PageLimit, Updated, Version};
 
 const DEFAULT_SCAN_LIMIT: usize = 100;
 /// Else a page of the largest values would take 256 MB of memory.
@@ -20,20 +21,44 @@ pub const MAX_PAGE: PageLimit = PageLimit {
     bytes: 4 * 1024 * 1024,
 };
 
-fn main_branch() -> String {
-    "main".to_string()
+/// The branch in the request path, or the main branch if the path has none.
+pub struct BranchPath {
+    pub branch: BranchName,
 }
 
-#[derive(Deserialize)]
-pub struct BranchPath {
-    #[serde(default = "main_branch")]
-    pub branch: String,
+impl FromRequest for BranchPath {
+    type Error = actix_web::Error;
+    type Future = Ready<Result<Self, Self::Error>>;
+
+    fn from_request(request: &HttpRequest, payload: &mut Payload) -> Self::Future {
+        #[derive(Deserialize)]
+        struct Text {
+            branch: Option<String>,
+        }
+        let text = web::Path::<Text>::from_request(request, payload).into_inner();
+        ready(match text.map(web::Path::into_inner) {
+            Ok(Text { branch: None }) => Ok(BranchPath {
+                branch: BranchName::main(),
+            }),
+            Ok(Text { branch: Some(name) }) => existing(&name).map(|branch| BranchPath { branch }),
+            Err(e) => Err(e),
+        })
+    }
+}
+
+/// The name of a branch that should be there. No branch has an invalid name, so that gets the
+/// same answer as any other missing one.
+fn existing(name: &str) -> actix_web::Result<BranchName> {
+    name.parse().map_err(|_| {
+        let response = error_response(DatastoreError::NoBranch(name.to_string()));
+        InternalError::from_response("no such branch", response).into()
+    })
 }
 
 /// The branch and key in the request path. `web::Path` replaces bytes that aren't UTF-8, which
 /// would make different keys the same, so this decodes the original path and rejects them.
 pub struct KeyPath {
-    branch: String,
+    branch: BranchName,
     key: String,
 }
 
@@ -45,16 +70,21 @@ impl FromRequest for KeyPath {
         let decode = |part: &str| Some(percent_decode_str(part).decode_utf8().ok()?.into_owned());
         let path = request.uri().path();
         let parts = match path.strip_prefix("/branches/") {
-            Some(rest) => rest.split_once("/kv/"),
-            None => path.strip_prefix("/kv/").map(|key| ("main", key)),
+            Some(rest) => rest
+                .split_once("/kv/")
+                .and_then(|(branch, key)| Some((Some(decode(branch)?), decode(key)?))),
+            None => path
+                .strip_prefix("/kv/")
+                .and_then(|key| Some((None, decode(key)?))),
         };
-        let parsed = parts.and_then(|(branch, key)| {
-            Some(KeyPath {
-                branch: decode(branch)?,
-                key: decode(key)?,
-            })
-        });
-        ready(parsed.ok_or_else(|| ErrorBadRequest("The key must be UTF-8 text")))
+        ready(match parts {
+            None => Err(ErrorBadRequest("The key must be UTF-8 text")),
+            Some((None, key)) => Ok(KeyPath {
+                branch: BranchName::main(),
+                key,
+            }),
+            Some((Some(branch), key)) => existing(&branch).map(|branch| KeyPath { branch, key }),
+        })
     }
 }
 
@@ -140,7 +170,7 @@ pub async fn delete_key(
 
 pub async fn scan_keys(
     caller: Caller,
-    path: web::Path<BranchPath>,
+    path: BranchPath,
     query: web::Query<ScanQuery>,
 ) -> Result<HttpResponse, AccessError> {
     let query = query.into_inner();

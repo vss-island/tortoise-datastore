@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use super::folder::Temporary;
-use crate::datastore::Record;
+use crate::datastore::{BranchName, Record};
 use crate::error::DatastoreError;
 use crate::Result;
 
@@ -107,14 +107,14 @@ pub enum Entry {
     },
     Branch {
         id: u64,
-        name: String,
+        name: BranchName,
         parent: u64,
         state: SavedState,
         base: SavedState,
     },
     Create {
         id: u64,
-        name: String,
+        name: BranchName,
         parent: u64,
     },
     Write {
