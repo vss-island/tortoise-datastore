@@ -130,8 +130,10 @@ To keep an agent away from `main`, give it `http://127.0.0.1:8088/branches/try-1
 If both sides set a key to different values, a merge changes nothing and returns 409 with each such key and its values:
 
 ```json
-{"conflicts": [{"key": "user:1", "base": "Ada", "branch": "Ada Lovelace", "parent": "Ada King"}]}
+{"conflicts": [{"key": "user:1", "base": "Ada", "branch": "Ada Lovelace", "parent": "Ada King"}], "total": 1}
 ```
+
+It lists the first 1,000 of them at most, or 4 MiB. `total` is how many there are.
 
 Merge with `?on_conflict=branch` or `?on_conflict=parent` to pick a side for all of them. After a merge the branch stays, and the next merge only looks at later changes. It doesn't pick up what others changed in `main`, so make a new branch for that.
 

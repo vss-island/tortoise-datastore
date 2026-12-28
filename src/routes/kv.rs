@@ -14,9 +14,11 @@ use crate::auth::{Access, AccessError, Caller};
 use crate::{PageLimit, Updated, Version};
 
 const DEFAULT_SCAN_LIMIT: usize = 100;
-const MAX_SCAN_LIMIT: usize = 1000;
 /// Else a page of the largest values would take 256 MB of memory.
-const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_PAGE: PageLimit = PageLimit {
+    items: 1000,
+    bytes: 4 * 1024 * 1024,
+};
 
 fn main_branch() -> String {
     "main".to_string()
@@ -190,13 +192,13 @@ pub async fn scan_keys(
 
 pub fn page_size(limit: Option<usize>) -> Result<PageLimit, HttpResponse> {
     let limit = limit.unwrap_or(DEFAULT_SCAN_LIMIT);
-    if limit == 0 || limit > MAX_SCAN_LIMIT {
+    if limit == 0 || limit > MAX_PAGE.items {
         return Err(HttpResponse::BadRequest()
-            .body(format!("limit must be between 1 and {}", MAX_SCAN_LIMIT)));
+            .body(format!("limit must be between 1 and {}", MAX_PAGE.items)));
     }
     Ok(PageLimit {
         items: limit,
-        bytes: MAX_PAGE_BYTES,
+        bytes: MAX_PAGE.bytes,
     })
 }
 

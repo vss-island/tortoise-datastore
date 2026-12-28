@@ -35,6 +35,7 @@ mod backup;
 mod branches;
 mod folder;
 mod lsm;
+mod merge;
 mod metrics;
 mod page;
 mod scan;
@@ -46,7 +47,7 @@ mod wal;
 pub use self::backup::{check_store, Checked};
 pub use self::branches::{BranchInfo, Change};
 pub use self::lsm::{Branch, Conflict, LsmEngine, Merged, OnConflict, Options};
-pub use self::page::{Page, PageLimit};
+pub use self::page::{first_page, Page, PageLimit};
 pub use self::update::{Expected, KeyVersion, Update, Updated, Version};
 
 #[cfg(test)]

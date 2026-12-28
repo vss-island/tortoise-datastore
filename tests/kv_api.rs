@@ -198,7 +198,7 @@ async fn try_changes_in_branches_then_merge_or_drop() {
     let body: Value = read_body_json(response).await;
     assert_eq!(
         body,
-        json!({"conflicts": [{"key": "a", "base": "old", "branch": "new", "parent": "other"}]})
+        json!({"conflicts": [{"key": "a", "base": "old", "branch": "new", "parent": "other"}], "total": 1})
     );
     assert_eq!(scan!(app, "/kv").0, ["a", "b", "c"]);
 

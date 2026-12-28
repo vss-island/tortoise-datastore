@@ -85,12 +85,7 @@ impl State {
     ) -> Result<impl Iterator<Item = Result<Change>> + 'a> {
         let mut candidates: BTreeSet<String> = BTreeSet::new();
         for (one, other) in [(self, base), (base, self)] {
-            let unshared: Vec<Arc<DataFile>> = one
-                .files
-                .iter()
-                .filter(|file| !other.files.iter().any(|shared| shared.id == file.id))
-                .cloned()
-                .collect();
+            let unshared: Vec<_> = one.files_not_in(other).cloned().collect();
             for record in Scan::new(&unshared, start.clone(), Bound::Unbounded) {
                 candidates.insert(record?.key);
             }
@@ -115,6 +110,29 @@ impl State {
         Ok(candidates
             .into_iter()
             .filter_map(move |key| change(key).transpose()))
+    }
+
+    /// Whether more than this was written since the `earlier` state, with no flush in between.
+    pub fn has_grown(&self, earlier: &State, max_records: usize, max_bytes: u64) -> bool {
+        self.recent.len().saturating_sub(earlier.recent.len()) > max_records
+            || self.written.saturating_sub(earlier.written) > max_bytes
+    }
+
+    fn files_not_in<'a>(&'a self, other: &'a State) -> impl Iterator<Item = &'a Arc<DataFile>> {
+        self.files
+            .iter()
+            .filter(|file| !other.files.iter().any(|shared| shared.id == file.id))
+    }
+
+    /// Whether there could be more changes since `base` than this, or more than 1 KiB for each.
+    pub fn is_far_from(&self, base: &State, max_changes: usize) -> bool {
+        let unshared: u64 = self
+            .files_not_in(base)
+            .chain(base.files_not_in(self))
+            .map(|file| file.table().size())
+            .sum();
+        unshared + self.written > max_changes as u64 * 1024
+            || base.recent.diff(&self.recent).nth(max_changes).is_some()
     }
 
     fn add(&mut self, records: Vec<Record>) {
