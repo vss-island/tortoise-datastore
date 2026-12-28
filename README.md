@@ -330,4 +330,6 @@ cargo deny check advisories sources  # Known vulnerabilities. Needs `cargo insta
 docker build -t tortoise . && scripts/test-container.sh tortoise
 ```
 
+`tests/formats` has stores that earlier versions wrote, which every version must be able to read. If you change what is stored, add one as described in `tests/formats.rs`, and never change those that are there.
+
 To measure what branches cost, run `cargo bench --bench branches`.
