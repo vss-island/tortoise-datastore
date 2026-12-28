@@ -154,6 +154,22 @@ fn metrics_describe_commands_without_naming_keys_or_branches() {
 }
 
 #[test]
+fn silent_clients_do_not_hold_up_the_health_check() {
+    rlimit::increase_nofile_limit(4096).unwrap();
+    let server = Server::start(&[]);
+    // More than the server lets in at once.
+    let silent: Vec<_> = (0..1100)
+        .map(|i| server.send(if i % 2 == 0 { "" } else { "GET /hea" }))
+        .collect();
+    let started = Instant::now();
+    assert!(server.get("/health").starts_with("HTTP/1.1 200"));
+    // The health check of the container image waits for 3 seconds.
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(2500), "{took:?}");
+    drop(silent);
+}
+
+#[test]
 fn http_only_serves_monitoring() {
     let admin = "an-admin-token-for-tests";
     let server = Server::start(&[("TORTOISE_ADMIN_TOKEN", admin)]);
