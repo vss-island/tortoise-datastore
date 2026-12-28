@@ -96,7 +96,7 @@ impl Store {
 const UPDATE: &str = r#"{"changes": [{"key": "b", "value": "v"}]}"#;
 
 /// Every request of the API, and the least that a token has to allow for it.
-const REQUESTS: [(&str, &str, &str, Needs); 29] = [
+const REQUESTS: [(&str, &str, &str, Needs); 30] = [
     ("GET", "/kv", "", Needs::ReadMain),
     ("GET", "/kv/a", "", Needs::ReadMain),
     ("PUT", "/kv/a", "v", Needs::WriteMain),
@@ -119,6 +119,7 @@ const REQUESTS: [(&str, &str, &str, Needs); 29] = [
     ("GET", "/branches", "", Needs::ReadAll),
     ("PUT", "/branches/new?from=mine", "", Needs::WriteAll),
     ("POST", "/branches/mine/merge", "", Needs::WriteAll),
+    ("POST", "/branches/mine/refresh", "", Needs::WriteAll),
     ("DELETE", "/branches/new", "", Needs::WriteAll),
     ("GET", "/metrics", "", Needs::ReadAll),
     ("GET", "/backups", "", Needs::ReadAll),
@@ -362,6 +363,7 @@ async fn invalid_branch_names_are_like_missing_branches() {
         ("POST", "/branches/a%20b/kv", UPDATE, 404),
         ("GET", "/branches/a%20b/changes", "", 404),
         ("POST", "/branches/a%20b/merge", "", 404),
+        ("POST", "/branches/a%20b/refresh", "", 404),
         ("DELETE", "/branches/a%20b", "", 404),
         ("PUT", "/branches/new?from=a%20b", "", 404),
         ("POST", "/tokens", new_token, 404),

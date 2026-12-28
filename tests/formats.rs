@@ -14,7 +14,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use tortoise_datastore::{LsmEngine, OnConflict, Options};
+use tortoise_datastore::{LsmEngine, OnConflict, Options, Update};
 
 fn folder() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats")
@@ -87,7 +87,7 @@ async fn reads_the_stores_of_earlier_versions() {
         assert_eq!(contents(&engine).await, expected, "{}", store.display());
         stores += 1;
     }
-    assert!(stores >= 6);
+    assert!(stores >= 8);
 }
 
 #[tokio::test]
@@ -136,8 +136,33 @@ async fn write(store: &Path, options: Options) {
     main.delete("key001".into()).await.unwrap();
     put(nested, "last", (200..210).collect()).await;
 
+    let refreshed = main
+        .create_branch("refreshed".parse().unwrap())
+        .await
+        .unwrap();
+    // The branch doesn't have these, though they are among the recent records it came from.
+    put(main.clone(), "later", (300..310).collect()).await;
+    put(refreshed.clone(), "own", (0..60).step_by(4).collect()).await;
+    let unrefreshed = main
+        .create_branch("unrefreshed".parse().unwrap())
+        .await
+        .unwrap();
+    put(main.clone(), "later", (310..320).collect()).await;
+    refreshed.refresh(OnConflict::Fail).await.unwrap();
+    put(refreshed.clone(), "after", (20..30).collect()).await;
+    let changes = vec![("both".into(), Some("one".into())), ("key002".into(), None)];
+    let update = Update::new(Vec::new(), changes).unwrap();
+    main.update(update).await.unwrap();
+    // More than fits into one part of the saved state.
+    for round in ["a", "b", "c"] {
+        for i in 0..6 {
+            let value = round.repeat(50_000);
+            main.put(format!("large{}", i), value).await.unwrap();
+        }
+    }
+
     let expected = contents(&engine).await;
-    drop((engine, main, merged, dropped));
+    drop((engine, main, merged, dropped, refreshed, unrefreshed));
     copy(dir.path(), store);
     let expected = serde_json::to_string(&expected).unwrap();
     fs::write(store.join("expected.json"), expected + "\n").unwrap();

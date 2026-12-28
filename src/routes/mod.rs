@@ -45,6 +45,10 @@ pub fn configure(config: &mut web::ServiceConfig) {
             web::get().to(branches::changes),
         )
         .route("/branches/{branch}/merge", web::post().to(branches::merge))
+        .route(
+            "/branches/{branch}/refresh",
+            web::post().to(branches::refresh),
+        )
         .service(
             web::resource("/backups")
                 .route(web::get().to(backups::list))
