@@ -231,6 +231,11 @@ impl Wal {
         })
     }
 
+    /// Whether only opening the log again can make it usable.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
     pub fn len(&self) -> u64 {
         self.synced_len
     }

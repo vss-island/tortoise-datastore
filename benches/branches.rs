@@ -114,7 +114,7 @@ async fn main() {
         );
     };
     disk(&engine);
-    reads("no branches", &[main.clone()], rng).await;
+    reads("no branches", std::slice::from_ref(&main), rng).await;
 
     let mut times = Vec::new();
     let mut branches = Vec::new();
@@ -132,7 +132,7 @@ async fn main() {
     report("create a branch, synced", times);
     disk(&engine);
     reads("10,000 branches with 10 changes", &branches, rng).await;
-    reads("main beside them", &[main.clone()], rng).await;
+    reads("main beside them", std::slice::from_ref(&main), rng).await;
 
     // One attempt of an agent from start to end.
     let (mut attempts, mut merges, mut drops) = (Vec::new(), Vec::new(), Vec::new());
@@ -165,7 +165,7 @@ async fn main() {
     );
     disk(&engine);
     reads("10,000 old branches", &branches, rng).await;
-    reads("main beside them", &[main.clone()], rng).await;
+    reads("main beside them", std::slice::from_ref(&main), rng).await;
 
     drop((branches, main, engine));
     let start = Instant::now();
