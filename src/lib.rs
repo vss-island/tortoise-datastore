@@ -2,6 +2,9 @@ mod auth;
 mod backups;
 mod datastore;
 mod error;
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub mod fuzzing;
 mod limits;
 mod metrics;
 mod resp;

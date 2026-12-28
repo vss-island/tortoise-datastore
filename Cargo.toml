@@ -45,3 +45,6 @@ result_large_err = "allow"
 [profile.test]
 # The tests of the storage engine take twice as long without it.
 opt-level = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

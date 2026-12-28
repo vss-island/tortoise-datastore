@@ -474,6 +474,19 @@ fn checksum(number: u64, len: u64, lines: &[u8]) -> u32 {
     hasher.finalize()
 }
 
+/// The same batches, however long they are now, with headers that fit.
+#[cfg(any(test, fuzzing))]
+pub fn with_new_checksums(log: &[u8]) -> Vec<u8> {
+    let mut batches = log.split(|byte| *byte == BATCH_START);
+    let mut new = batches.next().unwrap_or_default().to_vec();
+    for (number, batch) in (FIRST_BATCH..).zip(batches) {
+        let header = batch.iter().position(|byte| *byte == b'\n');
+        let lines = header.map_or(batch, |end| &batch[end + 1..]);
+        new.extend(to_batch(number, lines));
+    }
+    new
+}
+
 enum Batch<'a> {
     Complete {
         number: u64,
@@ -547,7 +560,7 @@ fn parse_batches(bytes: &[u8]) -> std::result::Result<Parsed, String> {
                     state_end = number.saturating_add(*batches);
                 }
             }
-            parsed.next_batch = number + 1;
+            parsed.next_batch = number.saturating_add(1);
             parsed.last_batch_at = offset;
             offset += HEADER_LEN + lines.len();
             parsed.complete_len = offset;

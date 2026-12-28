@@ -433,7 +433,7 @@ fn numbered_files(dir: &Path, extension: &str) -> Result<Vec<(FileId, PathBuf)>>
         .into_iter()
         .filter_map(|path| {
             Some((
-                path.file_stem()?.to_str()?.parse().map(FileId::new).ok()?,
+                FileId::try_from(path.file_stem()?.to_str()?.parse::<u64>().ok()?).ok()?,
                 path,
             ))
         })

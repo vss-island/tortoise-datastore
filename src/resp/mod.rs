@@ -33,6 +33,64 @@ use crate::{AccessControl, BackupFolder, Limits, LsmEngine};
 use connection::Connection;
 pub use metrics::RespMetrics;
 
+/// Splits the input into commands twice, once as a whole and once in pieces, for the fuzzers.
+#[cfg(any(test, fuzzing))]
+pub fn parse_in_pieces(input: &[u8]) {
+    let Some((sizes, input)) = input.split_at_checked(2) else {
+        return;
+    };
+    let authenticated = sizes[1] % 2 == 0;
+    let read = |size: usize| {
+        let mut parser = parser::Parser::default();
+        let mut buffer = bytes::BytesMut::new();
+        let mut commands = Vec::new();
+        for piece in input.chunks(size) {
+            buffer.extend_from_slice(piece);
+            loop {
+                match parser.next(&mut buffer, authenticated) {
+                    Ok(Some(command)) => commands.push(command),
+                    Ok(None) => break,
+                    Err(invalid) => return (commands, Some(invalid)),
+                }
+            }
+            // Nobody may make the server set aside more than was sent.
+            assert!(parser.is_inside_command() || buffer.len() < 64);
+        }
+        (commands, None)
+    };
+    assert_eq!(read(usize::from(sizes[0]) + 1), read(input.len().max(1)));
+}
+
+/// Sends the input to a new connection, and returns all answers, for the fuzzers.
+#[cfg(any(test, fuzzing))]
+pub async fn converse(engine: LsmEngine, input: Vec<u8>) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let shared = Shared {
+        engine,
+        access: AccessControl::disabled(),
+        limits: Limits::new(10),
+        metrics: Arc::default(),
+        backups: None,
+        transactions: Semaphore::new(MAX_TRANSACTION_BYTES),
+        arriving: Semaphore::new(MAX_ARRIVING_BYTES),
+    };
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (mut answers, mut requests) = tokio::io::split(client);
+    let stop = watch::Sender::new(false);
+    let mut all = Vec::new();
+    let server = async {
+        let connection = Connection::new(server, &shared, 1, stop.subscribe());
+        connection.run().await.unwrap();
+    };
+    let client = async {
+        requests.write_all(&input).await.unwrap();
+        requests.shutdown().await.unwrap();
+    };
+    let (_, _, read) = tokio::join!(server, client, answers.read_to_end(&mut all));
+    read.unwrap();
+    all
+}
+
 /// How much room all transactions that clients have started, but not finished, can take up.
 const MAX_TRANSACTION_BYTES: usize = 128 * 1024 * 1024;
 /// The same for all large commands that are arriving or being answered.

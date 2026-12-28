@@ -190,6 +190,43 @@ fn checked(bytes: &[u8]) -> Option<&[u8]> {
     (crc32fast::hash(body).to_le_bytes() == crc).then_some(body)
 }
 
+/// The same file with checksums that fit, as far as its parts can be found.
+#[cfg(any(test, fuzzing))]
+pub fn with_new_checksums(file: &[u8]) -> Vec<u8> {
+    let mut file = file.to_vec();
+    let _ = renew_checksums(&mut file);
+    file
+}
+
+#[cfg(any(test, fuzzing))]
+fn renew_checksums(file: &mut [u8]) -> Option<()> {
+    let footer = file.len().checked_sub(FOOTER_SIZE)?;
+    file[footer + 16..].copy_from_slice(MAGIC);
+    let start = Cursor(&file[footer..]).u64()? as usize;
+    file[footer + 8..footer + 16]
+        .copy_from_slice(&(footer.checked_sub(start)? as u64).to_le_bytes());
+    let renew = |part: &mut [u8]| {
+        let body = part.len().checked_sub(CRC_SIZE)?;
+        let crc = crc32fast::hash(&part[..body]);
+        part[body..].copy_from_slice(&crc.to_le_bytes());
+        Some(())
+    };
+    let meta = file[start..footer].to_vec();
+    renew(&mut file[start..footer])?;
+    let mut meta = Cursor(&meta);
+    meta.take(4 + 8 + 16)?;
+    let last_key = meta.u32()? as usize;
+    meta.take(last_key + 4)?;
+    let bloom = meta.u32()? as usize;
+    meta.take(bloom)?;
+    for _ in 0..meta.u32()? {
+        let (offset, len) = (meta.u64()? as usize, meta.u32()? as usize);
+        meta.prefixed_string()?;
+        renew(file.get_mut(offset..offset.checked_add(len)?)?)?;
+    }
+    Some(())
+}
+
 /// Writes a data file under a temporary name. Nothing is visible under the
 /// final name until `finish` has made the whole file durable.
 pub struct TableBuilder {

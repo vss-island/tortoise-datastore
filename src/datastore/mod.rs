@@ -37,6 +37,8 @@ mod backup;
 mod branches;
 mod disk;
 mod folder;
+#[cfg(any(test, fuzzing))]
+pub mod fuzzing;
 mod ids;
 mod lsm;
 mod merge;
@@ -57,6 +59,12 @@ pub use self::name::BranchName;
 pub use self::page::{first_page, key_range, Page, PageLimit};
 pub use self::update::{Expected, KeyVersion, Update, Updated, Version};
 pub use self::value::Value;
+
+/// Puts a simulated disk in charge of the folder, which also doesn't wait for the real one.
+#[cfg(test)]
+pub fn watch_disk(dir: &std::path::Path) -> impl Sized {
+    disk::Disk::watch(dir)
+}
 
 #[cfg(test)]
 mod tests {
