@@ -1,4 +1,5 @@
-//! Works out what merging a branch into its parent changes.
+//! Works out what merging a branch into its parent changes, or which changes a branch keeps
+//! when it starts again from what its parent is now.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -10,7 +11,7 @@ use super::Record;
 use crate::error::DatastoreError;
 use crate::Result;
 
-/// What a merge does with each key that the branch changed. It is made from one moment of both
+/// What happens to each key that the branch changed. It is made from one moment of both
 /// branches. For keys written after that, `recheck` brings it up to date.
 pub struct MergePlan {
     on_conflict: OnConflict,

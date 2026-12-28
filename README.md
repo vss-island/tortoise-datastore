@@ -123,11 +123,12 @@ curl -X DELETE http://127.0.0.1:8088/branches/try-1
 | `/branches/{name}/kv` | The key-value API above, for this branch. `/kv` is the branch `main`. |
 | `GET /branches/{name}/changes` | Lists the keys that the branch changed, with the values before and after. Accepts `start` and `limit`, and has pages like `GET /kv`. |
 | `POST /branches/{name}/merge` | Makes the branch's changes in the branch it was made from, all at once. |
+| `POST /branches/{name}/refresh` | Takes in what has changed since in the branch it was made from. The branch keeps its own changes, and the answer has their number. |
 | `DELETE /branches/{name}` | Deletes the branch and its unmerged changes. |
 
 To keep an agent away from `main`, give it `http://127.0.0.1:8088/branches/try-1` as the address of its store. On its own this prevents mistakes, not attacks. To enforce it, also give the agent [a token for that branch](#limit-access).
 
-If both sides set a key to different values, a merge changes nothing and returns 409 with each such key and its values:
+If both sides set a key to different values, a merge or a refresh changes nothing and returns 409 with each such key and its values:
 
 ```json
 {"conflicts": [{"key": "user:1", "base": "Ada", "branch": "Ada Lovelace", "parent": "Ada King"}], "total": 1}
@@ -135,7 +136,9 @@ If both sides set a key to different values, a merge changes nothing and returns
 
 It lists the first 1,000 of them at most, or 4 MiB. `total` is how many there are.
 
-Merge with `?on_conflict=branch` or `?on_conflict=parent` to pick a side for all of them. After a merge the branch stays, and the next merge only looks at later changes. It doesn't pick up what others changed in `main`, so make a new branch for that.
+Add `?on_conflict=branch` or `?on_conflict=parent` to pick a side for all of them. A refresh is a good time to do that for a branch that is in use for long, because it changes nothing in the parent, and you can check the result before you merge.
+
+After a merge the branch stays, and the next merge only looks at later changes. It doesn't pick up what others changed in the parent, so refresh it for that.
 
 Names have up to 100 letters, digits, dots, dashes and underscores, and can't start with a dot.
 
@@ -169,7 +172,7 @@ The agent sends its token in the same header. The server only stores a hash, so 
 | A token for | allows |
 | --- | --- |
 | One branch, `read` | Reading that branch's keys and its changes. |
-| One branch, `write` | Also storing and deleting keys in that branch. Not merging it, since that changes the parent, and not making or deleting branches. |
+| One branch, `write` | Also storing and deleting keys in that branch. Not merging it, since that changes the parent, not refreshing it, since that shows what is in the parent now, and not making or deleting branches. |
 | `*`, `read` | Reading every branch, and listing them. |
 | `*`, `write` | Everything except managing tokens. |
 
@@ -329,5 +332,7 @@ cargo clippy --all-targets -- -D warnings
 cargo deny check advisories sources  # Known vulnerabilities. Needs `cargo install cargo-deny`.
 docker build -t tortoise . && scripts/test-container.sh tortoise
 ```
+
+`tests/formats` has stores that earlier versions wrote, which every version must be able to read. If you change what is stored, add one as described in `tests/formats.rs`, and never change those that are there.
 
 To measure what branches cost, run `cargo bench --bench branches`.

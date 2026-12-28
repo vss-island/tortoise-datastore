@@ -126,6 +126,12 @@ pub enum Entry {
         branch: u64,
         records: Vec<Record>,
     },
+    /// The branch starts again from what its parent is now. The records are its own changes.
+    /// Earlier versions refuse a log with this entry.
+    Refresh {
+        branch: u64,
+        records: Vec<Record>,
+    },
     Drop {
         branch: u64,
     },

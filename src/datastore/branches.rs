@@ -140,6 +140,20 @@ impl State {
             || base.recent.diff(&self.recent).nth(max_changes).is_some()
     }
 
+    /// Whether both have the very same list of files.
+    pub fn shares_files(&self, other: &State) -> bool {
+        Arc::ptr_eq(&self.files, &other.files)
+    }
+
+    /// What a branch made from this one starts with.
+    fn for_child(&self) -> State {
+        State {
+            inherited: self.recent.len(),
+            written: 0,
+            ..self.clone()
+        }
+    }
+
     fn add(&mut self, records: Vec<Record>) {
         for record in records {
             // Earlier versions could log an older record after a newer one.
@@ -311,6 +325,10 @@ impl Branches {
         self.files.values().map(|used| &used.file)
     }
 
+    pub fn has_file(&self, id: u64) -> bool {
+        self.files.contains_key(&id)
+    }
+
     pub fn open_files(&self) -> Result<()> {
         self.files().try_for_each(|file| file.open(&self.folder))
     }
@@ -371,9 +389,7 @@ impl Branches {
     pub fn apply(&mut self, entry: Entry) -> Result<()> {
         match entry {
             Entry::Create { id, name, parent } => {
-                let mut state = self.branch_mut(parent)?.state.clone();
-                state.inherited = state.recent.len();
-                state.written = 0;
+                let state = self.branch_mut(parent)?.state.for_child();
                 self.next_branch = self.next_branch.max(id + 1);
                 self.insert(BranchData {
                     id,
@@ -392,6 +408,19 @@ impl Branches {
                 self.hold(&new_files);
                 self.release(&old_base.files);
                 self.branch_mut(parent)?.state.add(records);
+            }
+            Entry::Refresh { branch, records } => {
+                let parent = self.branch_mut(branch)?.parent;
+                let now = self.branch_mut(parent)?.state.for_child();
+                // Holds the new files first, because most are among the old ones.
+                self.hold(&now.files);
+                self.hold(&now.files);
+                let child = self.branch_mut(branch)?;
+                let old_base = std::mem::replace(&mut child.base, now.clone());
+                let old_state = std::mem::replace(&mut child.state, now);
+                child.state.add(records);
+                self.release(&old_base.files);
+                self.release(&old_state.files);
             }
             Entry::Drop { branch } => {
                 let dropped = self

@@ -1,0 +1,159 @@
+//! Stores as earlier versions left them, which every later version has to read.
+//!
+//! Add one for each version that changes what is stored, and never change the ones that are
+//! there. This writes two for the current version, to `tests/formats/NAME` and `NAME-long-log`.
+//! The log of the second has never been shortened, so it has all kinds of changes in it:
+//!
+//! ```sh
+//! TORTOISE_FORMAT=NAME cargo test --test formats -- --ignored
+//! ```
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+use tortoise_datastore::{LsmEngine, OnConflict, Options, Update};
+
+fn folder() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats")
+}
+
+/// Small enough that a few hundred changes use everything that is stored.
+fn options() -> Options {
+    Options {
+        max_recent_records: 50,
+        max_log_growth: 20_000,
+        ..Options::default()
+    }
+}
+
+/// Everything in each branch, with timestamps, and what each branch changed.
+async fn contents(engine: &LsmEngine) -> Value {
+    let mut branches = BTreeMap::new();
+    for info in engine.branches() {
+        let branch = engine.branch(&info.name);
+        let all = branch.scan(Bound::Unbounded, Bound::Unbounded, usize::MAX);
+        let records: Vec<_> = all
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| json!([r.key, r.value, r.timestamp.to_string()]))
+            .collect();
+        let changes = branch.changes(Bound::Unbounded, usize::MAX).await.unwrap();
+        branches.insert(
+            info.name,
+            json!({ "parent": info.parent, "records": records, "changes": changes }),
+        );
+    }
+    json!(branches)
+}
+
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to.join("sst")).unwrap();
+    for file in [from.to_path_buf(), from.join("sst")]
+        .iter()
+        .flat_map(|dir| fs::read_dir(dir).unwrap())
+    {
+        let path = file.unwrap().path();
+        if path.is_file() && !path.ends_with("LOCK") {
+            fs::copy(&path, to.join(path.strip_prefix(from).unwrap())).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn reads_the_stores_of_earlier_versions() {
+    let mut stores = 0;
+    for store in fs::read_dir(folder()).unwrap() {
+        let store = store.unwrap().path();
+        let expected = fs::read_to_string(store.join("expected.json")).unwrap();
+        let expected: Value = serde_json::from_str(&expected).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        copy(&store, dir.path());
+
+        let engine = LsmEngine::open_with(dir.path(), options()).unwrap();
+        assert_eq!(contents(&engine).await, expected, "{}", store.display());
+        // Changes enough to write new files and a new log.
+        for i in 0..400 {
+            let key = format!("new{:03}", i);
+            engine.put(key.clone(), "x".repeat(50)).await.unwrap();
+            engine.delete(key).await.unwrap();
+        }
+        assert_eq!(contents(&engine).await, expected, "{}", store.display());
+        drop(engine);
+        let engine = LsmEngine::open_with(dir.path(), options()).unwrap();
+        assert_eq!(contents(&engine).await, expected, "{}", store.display());
+        stores += 1;
+    }
+    assert!(stores >= 8);
+}
+
+#[tokio::test]
+#[ignore = "writes stores for the current version"]
+async fn write_stores() {
+    let name = std::env::var("TORTOISE_FORMAT").expect("TORTOISE_FORMAT is the name");
+    write(&folder().join(&name), options()).await;
+    let long_log = Options {
+        max_log_growth: 1 << 30,
+        ..options()
+    };
+    write(&folder().join(name + "-long-log"), long_log).await;
+}
+
+async fn write(store: &Path, options: Options) {
+    assert!(!store.exists(), "never change a store that is there");
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+    let main = engine.main();
+    let put = |branch: tortoise_datastore::Branch, value: &'static str, keys: Vec<usize>| async move {
+        for i in keys {
+            let value = format!("{} \"{}\" \u{e9}\n", value, i);
+            branch.put(format!("key{:03}", i), value).await.unwrap();
+        }
+    };
+    put(main.clone(), "first", (0..300).collect()).await;
+    let merged = main.create_branch("merged").await.unwrap();
+    put(merged.clone(), "merged", (0..300).step_by(3).collect()).await;
+    let nested = merged.create_branch("nested").await.unwrap();
+    for i in (0..300).step_by(7) {
+        nested.delete(format!("key{:03}", i)).await.unwrap();
+    }
+    put(main.clone(), "second", (0..300).step_by(5).collect()).await;
+    merged.merge(OnConflict::UseBranch).await.unwrap();
+    let dropped = main.create_branch("dropped").await.unwrap();
+    put(dropped.clone(), "dropped", (0..80).collect()).await;
+    dropped.drop_branch().await.unwrap();
+    // The last changes are only in the log.
+    put(main.clone(), "last", (100..110).collect()).await;
+    main.delete("key001".into()).await.unwrap();
+    put(nested, "last", (200..210).collect()).await;
+
+    let refreshed = main.create_branch("refreshed").await.unwrap();
+    // The branch doesn't have these, though they are among the recent records it came from.
+    put(main.clone(), "later", (300..310).collect()).await;
+    put(refreshed.clone(), "own", (0..60).step_by(4).collect()).await;
+    let unrefreshed = main.create_branch("unrefreshed").await.unwrap();
+    put(main.clone(), "later", (310..320).collect()).await;
+    refreshed.refresh(OnConflict::Fail).await.unwrap();
+    put(refreshed.clone(), "after", (20..30).collect()).await;
+    let update = Update {
+        changes: vec![("both".into(), Some("one".into())), ("key002".into(), None)],
+        ..Update::default()
+    };
+    main.update(update).await.unwrap();
+    // More than fits into one part of the saved state.
+    for round in ["a", "b", "c"] {
+        for i in 0..6 {
+            let value = round.repeat(50_000);
+            main.put(format!("large{}", i), value).await.unwrap();
+        }
+    }
+
+    let expected = contents(&engine).await;
+    drop((engine, main, merged, dropped, refreshed, unrefreshed));
+    copy(dir.path(), store);
+    let expected = serde_json::to_string(&expected).unwrap();
+    fs::write(store.join("expected.json"), expected + "\n").unwrap();
+}

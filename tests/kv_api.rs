@@ -229,6 +229,36 @@ async fn try_changes_in_branches_then_merge_or_drop() {
 }
 
 #[actix_web::test]
+async fn refreshes_a_branch() {
+    let (_dir, engine) = new_store();
+    let app = app!(engine);
+    send!(app, put, "/kv/a", "old");
+    send!(app, put, "/branches/try-1");
+    send!(app, put, "/branches/try-1/kv/a", "new");
+    send!(app, put, "/branches/try-1/kv/b", "added");
+    send!(app, put, "/kv/a", "other");
+    send!(app, put, "/kv/c", "later");
+
+    let response = send!(app, post, "/branches/try-1/refresh");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value = read_body_json(response).await;
+    assert_eq!(
+        body,
+        json!({"conflicts": [{"key": "a", "base": "old", "branch": "new", "parent": "other"}], "total": 1})
+    );
+    assert_eq!(scan!(app, "/branches/try-1/kv").0, ["a", "b"]);
+
+    let response = send!(app, post, "/branches/try-1/refresh?on_conflict=parent");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = read_body_json(response).await;
+    assert_eq!(body, json!({"changes": 1}));
+    assert_eq!(scan!(app, "/branches/try-1/kv").0, ["a", "b", "c"]);
+    let a = send!(app, get, "/branches/try-1/kv/a");
+    assert_eq!(read_body(a).await, "other");
+    assert_eq!(scan!(app, "/kv").0, ["a", "c"]);
+}
+
+#[actix_web::test]
 async fn reports_wrong_uses_of_branches() {
     let (_dir, engine) = new_store();
     let app = app!(engine);
@@ -245,6 +275,7 @@ async fn reports_wrong_uses_of_branches() {
         send!(app, put, "/branches/no/kv/a", "v"),
         send!(app, delete, "/branches/no"),
         send!(app, post, "/branches/no/merge"),
+        send!(app, post, "/branches/no/refresh"),
         send!(app, put, "/branches/b?from=no"),
     ] {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
