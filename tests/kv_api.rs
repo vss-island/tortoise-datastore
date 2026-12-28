@@ -139,27 +139,3 @@ async fn scans_by_range_prefix_and_page() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }
-
-#[actix_web::test]
-async fn delete_wins_over_a_timestamp_ahead_of_the_clock() {
-    let (_dir, engine) = new_store();
-    let far_future = 99_999_999_999_999;
-    engine
-        .set("k".into(), "v".into(), far_future)
-        .await
-        .unwrap();
-
-    assert!(engine.delete("k".into()).await.unwrap());
-    assert!(engine.get("k".into()).await.unwrap().is_none());
-
-    // A write that is older than the delete arrives late.
-    engine
-        .set("k".into(), "late".into(), far_future)
-        .await
-        .unwrap();
-    assert!(engine.get("k".into()).await.unwrap().is_none());
-
-    engine.put("k".into(), "new".into()).await.unwrap();
-    let record = engine.get("k".into()).await.unwrap().unwrap();
-    assert_eq!(record.value.as_deref(), Some("new"));
-}

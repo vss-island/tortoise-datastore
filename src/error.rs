@@ -11,6 +11,9 @@ pub enum DatastoreError {
     #[error("Join error")]
     Join(#[from] tokio::task::JoinError),
 
+    #[error("Damaged data file {0}")]
+    Corrupt(String),
+
     #[error("Write failed: {0}")]
     WriteFailed(String),
 }

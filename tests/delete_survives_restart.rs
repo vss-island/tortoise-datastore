@@ -12,7 +12,7 @@ async fn deletes_hold_across_flush_and_restart() {
         // Holds for every write, including the one that triggers the flush.
         assert!(engine.get(key(i)).await.unwrap().is_some());
     }
-    assert!(dir.path().join("sst/1.log").exists());
+    assert!(dir.path().join("sst/1.sst").exists());
 
     // These values are in a data file, and their delete markers are only in the log.
     for i in 0..10 {
@@ -27,7 +27,7 @@ async fn deletes_hold_across_flush_and_restart() {
     for i in 1500..3000 {
         engine.put(key(i), "v".into()).await.unwrap();
     }
-    assert!(dir.path().join("sst/2.log").exists());
+    assert!(dir.path().join("sst/2.sst").exists());
     drop(engine);
     let engine = LsmEngine::open(dir.path()).unwrap();
     check(&engine, 10).await;

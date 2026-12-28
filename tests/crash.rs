@@ -29,7 +29,7 @@ async fn crash_test_writer() {
             tokio::spawn(async move {
                 for i in 0.. {
                     let key = format!("{}-{}-{}", round, writer, i);
-                    engine.set(key.clone(), key.clone(), 1).await.unwrap();
+                    engine.put(key.clone(), key.clone()).await.unwrap();
                     // One write call, so a kill cannot leave a mangled line behind.
                     let line = format!("confirmed {}\n", key);
                     std::io::stderr().write_all(line.as_bytes()).unwrap();
@@ -68,6 +68,16 @@ fn write_until_killed(dir: &Path, round: usize, run_for: Duration) -> Vec<String
     confirmed
 }
 
+async fn count_lost(engine: &LsmEngine, keys: impl IntoIterator<Item = &String>) -> usize {
+    let mut lost = 0;
+    for key in keys {
+        if engine.get(key.clone()).await.unwrap().is_none() {
+            lost += 1;
+        }
+    }
+    lost
+}
+
 #[tokio::test]
 async fn confirmed_writes_survive_a_kill() {
     let dir = tempfile::tempdir().unwrap();
@@ -77,17 +87,14 @@ async fn confirmed_writes_survive_a_kill() {
         let run_for = Duration::from_millis(100 + 37 * round as u64);
         let keys = write_until_killed(dir.path(), round, run_for);
         assert!(!keys.is_empty(), "round {} confirmed nothing", round);
-        confirmed.extend(keys);
 
         let engine = LsmEngine::open(dir.path()).unwrap();
-        let mut lost = 0;
-        for key in &confirmed {
-            if engine.get(key.clone()).await.unwrap().is_none() {
-                lost += 1;
-            }
-        }
-        assert_eq!(lost, 0, "round {}: of {} writes", round, confirmed.len());
+        assert_eq!(count_lost(&engine, &keys).await, 0, "round {}", round);
+        confirmed.extend(keys);
     }
+    // Later rounds merged data files, which must not lose earlier writes.
+    let engine = LsmEngine::open(dir.path()).unwrap();
+    assert_eq!(count_lost(&engine, &confirmed).await, 0);
     // Enough to have crossed many flushes, or the test proves little.
     assert!(confirmed.len() > 5000, "only {} writes", confirmed.len());
     println!("{} confirmed writes, none lost", confirmed.len());

@@ -1,21 +1,18 @@
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs;
-use std::io;
 use std::ops::Bound;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crossbeam_skiplist::SkipMap;
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use super::memtable::MemTable;
 use super::scan::merge;
-use super::wal::{sync_parent_dir, to_lines, write_file_atomically, Wal};
-use crate::datastore::{Index, Record};
+use super::wal::{sync_parent_dir, to_lines, Wal};
+use crate::datastore::{Record, TableSet};
 use crate::error::DatastoreError;
 use crate::Result;
 
@@ -31,7 +28,7 @@ const MAX_BATCH: usize = 1024;
 pub struct LsmEngine {
     writer: Arc<WriterHandle>,
     memtable: Arc<Mutex<MemTable>>,
-    index: Arc<Index>,
+    tables: Arc<TableSet>,
 }
 
 /// Stops the writer thread when the last engine is dropped, and waits for it. Else it
@@ -57,8 +54,6 @@ struct PendingWrite {
 }
 
 enum Operation {
-    /// Writes a record with the timestamp the client gave it.
-    Set(Record),
     /// Replaces whatever the key holds.
     Put { key: String, value: String },
     /// Deletes the key, or does nothing if it holds no live value.
@@ -77,32 +72,19 @@ impl LsmEngine {
         for record in records {
             memtable.set(record);
         }
-        let sst_count = get_sst_count(&sst_dir)?;
-        let index = restore_index(&sst_dir, sst_count, memtable.clone())?;
-        info!(
-            "Restored {} records, {} of them from the log",
-            index.len(),
-            memtable.len()
-        );
-        LsmEngine::start(sst_dir, wal, sst_count + 1, memtable, index)
+        let tables = TableSet::open(sst_dir)?;
+        info!("Restored {} records from the log", memtable.len());
+        LsmEngine::start(wal, memtable, tables)
     }
 
-    fn start(
-        sst_dir: PathBuf,
-        wal: Wal,
-        next_sst: u64,
-        memtable: MemTable,
-        index: Index,
-    ) -> Result<LsmEngine> {
+    fn start(wal: Wal, memtable: MemTable, tables: TableSet) -> Result<LsmEngine> {
         let (writes, queue) = mpsc::unbounded_channel();
         let memtable = Arc::new(Mutex::new(memtable));
-        let index = Arc::new(index);
+        let tables = Arc::new(tables);
         let writer = Writer {
-            sst_dir,
             wal,
-            next_sst,
             memtable: memtable.clone(),
-            index: index.clone(),
+            tables: tables.clone(),
             flush_above: BLOCK_SIZE,
             flush_above_bytes: MAX_WAL_BYTES,
         };
@@ -115,16 +97,17 @@ impl LsmEngine {
                 thread: Some(thread),
             }),
             memtable,
-            index,
+            tables,
         })
     }
 
     /// The live record for `key`, or `None` if it was never written or has been deleted.
     pub async fn get(&self, key: String) -> Result<Option<Record>> {
-        // The memtable must be read first: a flush in between then moves the record into the
-        // index, where it is still found.
+        // Memory first: a flush makes records visible on disk before it clears them
+        // from memory, so this order can't miss one that is moving.
         let recent = self.memtable.lock().await.get(key.clone());
-        let older = self.index.get(key).map(|entry| entry.value().clone());
+        let tables = self.tables.clone();
+        let older = tokio::task::spawn_blocking(move || tables.get(&key)).await??;
         Ok(newest(recent, older).filter(|record| !record.is_deleted()))
     }
 
@@ -135,37 +118,28 @@ impl LsmEngine {
         end: Bound<String>,
         limit: usize,
     ) -> Result<Vec<Record>> {
-        // Memtable first, for the same reason as in `get`.
+        // Memory first, for the same reason as in `get`.
         let recent = self.memtable.lock().await.range(&start, &end);
-        let older = self.index.range(start, end);
-        merge(recent.into_iter().map(Ok), older.map(Ok))
-            .filter(|record| !matches!(record, Ok(record) if record.is_deleted()))
-            .take(limit)
-            .collect()
+        let tables = self.tables.clone();
+        tokio::task::spawn_blocking(move || {
+            merge(recent.into_iter().map(Ok), tables.scan(start, end))
+                .filter(|record| !matches!(record, Ok(record) if record.is_deleted()))
+                .take(limit)
+                .collect()
+        })
+        .await?
     }
 
-    /// Stores `value` with a timestamp that is always newer than the current record for `key`.
-    /// Returns `Ok` once it is synced to disk, like `set`.
+    /// Stores `value`, replacing whatever `key` holds. Returns `Ok` once it is synced to
+    /// disk. After an error the write may or may not be there following a restart.
     pub async fn put(&self, key: String, value: String) -> Result<()> {
         self.write(Operation::Put { key, value }).await.map(|_| ())
     }
 
     /// Deletes `key`, and returns once that is synced to disk. Returns false, and writes
-    /// nothing, if there was no live record.
+    /// nothing, if there was no live record. Errors are the same as for `put`.
     pub async fn delete(&self, key: String) -> Result<bool> {
         self.write(Operation::Delete { key }).await
-    }
-
-    /// Returns `Ok` once the record is synced to disk. After an error the record
-    /// may or may not be there following a restart.
-    pub async fn set(&self, key: String, value: String, timestamp: u128) -> Result<()> {
-        self.write(Operation::Set(Record {
-            key,
-            value: Some(value),
-            timestamp,
-        }))
-        .await
-        .map(|_| ())
     }
 
     async fn write(&self, operation: Operation) -> Result<bool> {
@@ -182,29 +156,21 @@ impl LsmEngine {
 
     /// An engine whose log cannot be written, to test how failures are reported.
     #[cfg(test)]
-    pub(crate) fn with_unwritable_log(path: &Path) -> LsmEngine {
+    pub(crate) fn with_unwritable_log(path: &std::path::Path) -> LsmEngine {
         let wal_path = path.join("wal.log");
         fs::write(&wal_path, "").unwrap();
         let wal = Wal::from_file(fs::File::open(&wal_path).unwrap()).unwrap();
-        LsmEngine::start(
-            path.join("sst"),
-            wal,
-            1,
-            MemTable::new(Vec::new(), 0),
-            Index::new(SkipMap::new()),
-        )
-        .unwrap()
+        let tables = TableSet::open(path.join("sst")).unwrap();
+        LsmEngine::start(wal, MemTable::new(Vec::new(), 0), tables).unwrap()
     }
 }
 
 /// Does all writing, on one thread, so writes need no further ordering. Writes that
 /// arrive while a sync is running are picked up together and share the next one.
 struct Writer {
-    sst_dir: PathBuf,
     wal: Wal,
-    next_sst: u64,
     memtable: Arc<Mutex<MemTable>>,
-    index: Arc<Index>,
+    tables: Arc<TableSet>,
     flush_above: usize,
     flush_above_bytes: u64,
 }
@@ -235,10 +201,7 @@ impl Writer {
                 Ok(record) => {
                     confirmations.push((write.done, record.is_some()));
                     if let Some(record) = record {
-                        let earlier = in_batch.remove(&record.key);
-                        if let Some(winner) = newest(Some(record.clone()), earlier) {
-                            in_batch.insert(winner.key.clone(), winner);
-                        }
+                        in_batch.insert(record.key.clone(), record.clone());
                         records.push(record);
                     }
                 }
@@ -277,18 +240,17 @@ impl Writer {
         in_batch: &HashMap<String, Record>,
     ) -> Result<Option<Record>> {
         let (key, value) = match operation {
-            Operation::Set(record) => return Ok(Some(record)),
             Operation::Put { key, value } => (key, Some(value)),
             Operation::Delete { key } => (key, None),
         };
         // Includes delete markers, because a new record must be newer than those too.
-        let current = newest(
-            in_batch.get(&key).cloned(),
-            newest(
-                self.memtable.blocking_lock().get(key.clone()),
-                self.index.get(key.clone()).map(|e| e.value().clone()),
-            ),
-        );
+        let current = match in_batch.get(&key) {
+            Some(record) => Some(record.clone()),
+            None => {
+                let recent = self.memtable.blocking_lock().get(key.clone());
+                newest(recent, self.tables.get(&key)?)
+            }
+        };
         let is_live = current.as_ref().is_some_and(|record| !record.is_deleted());
         if value.is_none() && !is_live {
             return Ok(None);
@@ -325,12 +287,7 @@ impl Writer {
     /// point leaves each record in at least one of the two.
     fn flush_memtable(&mut self) -> Result<()> {
         let records = self.memtable.blocking_lock().entries();
-        let sst_path = self.sst_dir.join(format!("{}.log", self.next_sst));
-        write_file_atomically(&sst_path, &to_lines(&records)?)?;
-        self.next_sst += 1;
-        for record in records {
-            self.index.set(record);
-        }
+        self.tables.flush(records)?;
         self.memtable.blocking_lock().clear();
         self.wal.clear()
     }
@@ -357,56 +314,6 @@ fn next_timestamp(current: Option<&Record>) -> u128 {
     }
 }
 
-/// Loads the data files oldest first and the log last, because on equal timestamps
-/// the later write wins.
-fn restore_index(sst_dir: &Path, sst_count: u64, memtable: MemTable) -> Result<Index> {
-    let index = Index::new(SkipMap::new());
-    for count in 1..=sst_count {
-        let sst_path = sst_dir.join(format!("{}.log", count));
-        match fs::read(&sst_path) {
-            Ok(contents) => read_sst(&index, &sst_path, &contents)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    index.read_memtable(memtable);
-    Ok(index)
-}
-
-fn read_sst(index: &Index, path: &Path, contents: &[u8]) -> Result<()> {
-    for line in contents.split_inclusive(|b| *b == b'\n') {
-        match serde_json::from_slice(line) {
-            Ok(record) => index.set(record),
-            // Older versions wrote data files in place, so a crash could cut one
-            // short. The log was only removed afterwards and still has the record.
-            Err(_) if !line.ends_with(b"\n") => {
-                warn!("{} ends in an interrupted write", path.display())
-            }
-            Err(e) => {
-                error!("{} is damaged", path.display());
-                return Err(e.into());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn get_sst_count(sst_dir: &Path) -> Result<u64> {
-    let sst_count = fs::read_dir(sst_dir)?
-        .flat_map(|res| -> Result<_> { Ok(res?.path()) })
-        .filter(|path| path.is_file() && path.extension() == Some("log".as_ref()))
-        .flat_map(|path| {
-            path.file_name()
-                .and_then(OsStr::to_str)
-                .map(|s| s.trim_end_matches(".log"))
-                .map(str::parse::<u64>)
-        })
-        .flatten()
-        .max()
-        .unwrap_or(0);
-    Ok(sst_count)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,12 +322,15 @@ mod tests {
         engine.get(key.to_string()).await.unwrap()?.value
     }
 
+    /// Adds a record as an earlier version could have left it, with any timestamp.
+    fn append_to_log(dir: &std::path::Path, record: &Record) {
+        let (mut wal, _) = Wal::open(&dir.join("wal.log")).unwrap();
+        wal.append(&to_lines([record]).unwrap()).unwrap();
+    }
+
     async fn write_keys(engine: &LsmEngine, count: usize) {
         for i in 0..count {
-            engine
-                .set(format!("k{}", i), i.to_string(), 1)
-                .await
-                .unwrap();
+            engine.put(format!("k{}", i), i.to_string()).await.unwrap();
         }
     }
 
@@ -439,7 +349,7 @@ mod tests {
         assert_keys(&engine, 2500).await;
         drop(engine);
 
-        assert!(dir.path().join("sst/2.log").exists());
+        assert!(dir.path().join("sst/2.sst").exists());
         let engine = LsmEngine::open(dir.path()).unwrap();
         assert_keys(&engine, 2500).await;
     }
@@ -449,13 +359,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         for (key, value) in [("c", "1"), ("a", "1"), ("b", "1"), ("c", "2"), ("a", "2")] {
-            engine.set(key.into(), value.into(), 1).await.unwrap();
+            engine.put(key.into(), value.into()).await.unwrap();
         }
         drop(engine);
 
         let engine = LsmEngine::open(dir.path()).unwrap();
         for (key, value) in [("a", "2"), ("b", "1"), ("c", "2")] {
-            assert_eq!(read(&engine, key).await.as_deref(), Some(value));
+            assert_eq!(read(&engine, key).await, Some(value.to_string()));
         }
     }
 
@@ -464,12 +374,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         write_keys(&engine, BLOCK_SIZE + 1).await;
-        engine.set("k1".into(), "newer".into(), 1).await.unwrap();
+        let stored = engine.get("k1".into()).await.unwrap().unwrap();
         drop(engine);
+        append_to_log(
+            dir.path(),
+            &Record {
+                value: Some("newer".into()),
+                ..stored
+            },
+        );
 
-        assert!(dir.path().join("sst/1.log").exists());
+        assert!(dir.path().join("sst/1.sst").exists());
         let engine = LsmEngine::open(dir.path()).unwrap();
-        assert_eq!(read(&engine, "k1").await.as_deref(), Some("newer"));
+        assert_eq!(read(&engine, "k1").await, Some("newer".to_string()));
     }
 
     #[tokio::test]
@@ -494,7 +411,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sst_dir = dir.path().join("sst");
         let engine = LsmEngine::open(dir.path()).unwrap();
-        fs::remove_dir(&sst_dir).unwrap();
+        fs::remove_dir_all(&sst_dir).unwrap();
         write_keys(&engine, 2500).await;
         assert_keys(&engine, 2500).await;
         drop(engine);
@@ -502,63 +419,83 @@ mod tests {
         let engine = LsmEngine::open(dir.path()).unwrap();
         assert_keys(&engine, 2500).await;
         // Flushing works again once the folder is back.
-        engine.set("one more".into(), "v".into(), 1).await.unwrap();
+        engine.put("one more".into(), "v".into()).await.unwrap();
         assert_keys(&engine, 2500).await;
         drop(engine);
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 2500).await;
-        assert!(sst_dir.join("1.log").exists());
+        assert!(fs::read_dir(&sst_dir).unwrap().count() > 1);
     }
 
     #[tokio::test]
     async fn reports_writes_that_could_not_be_logged() {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::with_unwritable_log(dir.path());
-        assert!(engine.set("k".into(), "v".into(), 1).await.is_err());
+        assert!(engine.put("k".into(), "v".into()).await.is_err());
         assert_eq!(read(&engine, "k").await, None);
     }
 
-    /// Queues operations before the writer starts, so that they share one batch.
+    #[tokio::test]
+    async fn writes_and_deletes_win_over_a_timestamp_ahead_of_the_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("wal.log"), "").unwrap();
+        for key in ["deleted", "replaced"] {
+            append_to_log(
+                dir.path(),
+                &Record {
+                    key: key.into(),
+                    value: Some("old".into()),
+                    timestamp: 99_999_999_999_999,
+                },
+            );
+        }
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        assert!(engine.delete("deleted".into()).await.unwrap());
+        engine.put("replaced".into(), "new".into()).await.unwrap();
+        // Move the old records and what replaced them to disk, and read them from there.
+        write_keys(&engine, BLOCK_SIZE + 1).await;
+        drop(engine);
+
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        assert_eq!(read(&engine, "deleted").await, None);
+        assert!(!engine.delete("deleted".into()).await.unwrap());
+        assert_eq!(read(&engine, "replaced").await.as_deref(), Some("new"));
+        // A new write must also land after a delete marker that is only on disk.
+        engine.put("deleted".into(), "back".into()).await.unwrap();
+        assert_eq!(read(&engine, "deleted").await.as_deref(), Some("back"));
+    }
+
+    /// Hands over operations directly, so that they are sure to share one batch.
     #[test]
     fn operations_in_one_batch_see_each_other() {
         let dir = tempfile::tempdir().unwrap();
         let (wal, _) = Wal::open(&dir.path().join("wal.log")).unwrap();
         let mut writer = Writer {
-            sst_dir: dir.path().join("sst"),
             wal,
-            next_sst: 1,
             memtable: Arc::new(Mutex::new(MemTable::new(Vec::new(), 0))),
-            index: Arc::new(Index::new(SkipMap::new())),
+            tables: Arc::new(TableSet::open(dir.path().join("sst")).unwrap()),
             flush_above: BLOCK_SIZE,
             flush_above_bytes: MAX_WAL_BYTES,
         };
-        let far_future = 99_999_999_999_999;
         let put = |value: &str| Operation::Put {
             key: "k".into(),
             value: value.into(),
         };
         let delete = || Operation::Delete { key: "k".into() };
-        let set = Operation::Set(Record {
-            key: "k".into(),
-            value: Some("set".into()),
-            timestamp: far_future,
-        });
-        let (batch, results): (Vec<_>, Vec<_>) =
-            [delete(), put("a"), set, delete(), delete(), put("b")]
-                .into_iter()
-                .map(|operation| {
-                    let (done, result) = oneshot::channel();
-                    (PendingWrite { operation, done }, result)
-                })
-                .unzip();
+        let (batch, results): (Vec<_>, Vec<_>) = [delete(), put("a"), delete(), delete(), put("b")]
+            .into_iter()
+            .map(|operation| {
+                let (done, result) = oneshot::channel();
+                (PendingWrite { operation, done }, result)
+            })
+            .unzip();
         writer.write_batch(batch);
 
         let written: Vec<bool> = results
             .into_iter()
             .map(|result| result.blocking_recv().unwrap().unwrap())
             .collect();
-        assert_eq!(written, [false, true, true, true, false, true]);
+        assert_eq!(written, [false, true, true, false, true]);
         let record = writer.memtable.blocking_lock().get("k".into()).unwrap();
         assert_eq!(record.value.as_deref(), Some("b"));
-        assert_eq!(record.timestamp, far_future + 2);
     }
 }
