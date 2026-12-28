@@ -20,7 +20,7 @@ use super::metrics::EngineMetrics;
 use super::page::{first_page, Page, PageLimit};
 use super::table::Table;
 use super::tables::{
-    clear_unused_files, has_guard, merge_files, open_unbranched, remove_temporary_files,
+    clear_unused_files, has_guard, is_stale, merge_files, open_unbranched, remove_temporary_files,
     write_guard, write_table, DataFile,
 };
 use super::update::{KeyVersion, Update, Updated};
@@ -1080,7 +1080,7 @@ impl Writer {
             let Some(branch) = self.check_for_merges.pop() else {
                 return;
             };
-            let Some(inputs) = self.branches.pick_merge(branch) else {
+            let Some((inputs, newer)) = self.branches.pick_merge(branch) else {
                 continue;
             };
             let numbers: Vec<u64> = inputs.iter().map(|file| file.id).collect();
@@ -1095,7 +1095,11 @@ impl Writer {
             let thread = thread::Builder::new()
                 .name("compaction".to_string())
                 .spawn(move || {
-                    let output = merge_files(&folder, id, &inputs, drop_deleted, &stop);
+                    let output = match newer.map(|at| is_stale(&inputs, at)).transpose() {
+                        Ok(Some(false)) => Ok(None),
+                        Ok(_) => merge_files(&folder, id, &inputs, drop_deleted, &stop),
+                        Err(e) => Err(e),
+                    };
                     let _ = commands.send(Command::Compacted {
                         branch,
                         inputs: numbers,
@@ -2467,6 +2471,47 @@ mod tests {
         let main = engine.main();
         let all = main.scan(Bound::Unbounded, Bound::Unbounded, 9999).await;
         assert_eq!(all.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn small_changes_do_not_rewrite_large_values_that_stay() {
+        let options = Options {
+            max_recent_records: 100,
+            ..Options::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+        let write = |round: usize, prefix: &'static str, size: usize| {
+            let engine = engine.clone();
+            async move {
+                for i in 0..110 {
+                    let value = format!("{}{}", round, "v".repeat(size));
+                    engine.put(format!("{}{}", prefix, i), value).await.unwrap();
+                }
+            }
+        };
+        write(0, "document", 50_000).await;
+        for round in 0..4 {
+            write(round, "counter", 1).await;
+        }
+        engine.settle().await;
+        let large = || {
+            let mut files = data_files(dir.path());
+            files.retain(|_, bytes| bytes.len() > 1_000_000);
+            files.into_keys().collect::<Vec<_>>()
+        };
+        let before = large();
+        assert_eq!(before.len(), 1);
+        for round in 0..40 {
+            write(round, "counter", 1).await;
+            engine.settle().await;
+            assert_eq!(large(), before, "round {}", round);
+        }
+        // But not if a large part of them has been replaced.
+        write(1, "document", 1).await;
+        write(2, "counter", 1).await;
+        engine.settle().await;
+        assert!(large().is_empty());
     }
 
     #[tokio::test]

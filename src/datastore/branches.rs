@@ -512,13 +512,17 @@ impl Branches {
             .flat_map(|branch| [&branch.state.files, &branch.base.files])
     }
 
-    /// Files of the branch that are worth merging into one.
-    pub fn pick_merge(&self, branch: u64) -> Option<Vec<Arc<DataFile>>> {
+    /// Files of the branch to merge into one. With the position of the newer ones if that is
+    /// only worth it if these replace much of the others, see `is_stale`.
+    pub fn pick_merge(&self, branch: u64) -> Option<(Vec<Arc<DataFile>>, Option<usize>)> {
         let files = &self.by_id.get(&branch)?.state.files;
         let sizes: Vec<u64> = files.iter().map(|file| file.table().size()).collect();
         let counts: Vec<u64> = files.iter().map(|file| file.table().count()).collect();
         let pick = |split: &[bool]| {
-            pick_stale(&sizes, &counts, split).or_else(|| pick_merge(&sizes, split))
+            let stale = || pick_stale(&sizes, &counts, split).map(|(run, at)| (run, Some(at)));
+            pick_merge(&sizes, split)
+                .map(|run| (run, None))
+                .or_else(stale)
         };
         // Most of the time there is nothing to merge, so check that first. It is cheap.
         pick(&vec![false; sizes.len()])?;
@@ -541,7 +545,8 @@ impl Branches {
                 split[i - 1] |= listed[i - 1] != listed[i];
             }
         }
-        Some(files[pick(&split)?].to_vec())
+        let (run, newer) = pick(&split)?;
+        Some((files[run].to_vec(), newer))
     }
 
     /// The whole state as the first lines of a new log. Branches share most of their files

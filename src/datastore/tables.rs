@@ -33,11 +33,16 @@ const MERGE_WIDTH: usize = 4;
 /// Above this many files in a branch, a merge may also combine files that other branches
 /// share with files that they don't. That costs disk space but keeps reads fast.
 const MAX_SPLIT_FILES: usize = 16;
-/// Files are out of date once the newer ones have this share of their number of records, 1 in 2,
-/// but take less than 1 in 4 of their bytes. Then they are mostly delete markers or much smaller
-/// values, and files of similar size alone would leave the old values on disk for good.
-const STALE_COUNT: u64 = 2;
+/// Files may be out of date once the newer ones have 1 in 4 as many records, but take less than
+/// 1 in 4 of their bytes. Those can be delete markers or much smaller values, and merging files
+/// of similar size alone would leave the old values on disk for good.
+const STALE_COUNT: u64 = 4;
 const STALE_BYTES: u64 = 4;
+/// Such files are only merged if that frees 1 in 4 bytes. The newer records could also have
+/// little to do with the large ones, and then each merge would rewrite those for nothing.
+const MIN_FREED: u64 = 4;
+/// How many keys are looked up to find out.
+const SAMPLES: u64 = 200;
 /// How many old JSON files are combined into one new file on startup.
 const LEGACY_BATCH: usize = 64;
 
@@ -118,20 +123,36 @@ pub fn get_from(
     Ok(best)
 }
 
-/// Finds the longest run of files that starts with ones that are out of date. `split` is as for
-/// `pick_merge`.
-pub fn pick_stale(sizes: &[u64], counts: &[u64], split: &[bool]) -> Option<Range<usize>> {
+/// Finds the longest run of files that starts with ones that may be out of date, and where the
+/// newer ones start in it. `split` is as for `pick_merge`.
+pub fn pick_stale(sizes: &[u64], counts: &[u64], split: &[bool]) -> Option<(Range<usize>, usize)> {
     (0..sizes.len()).find_map(|start| {
         let end = (start + 1..sizes.len())
             .find(|i| split[i - 1])
             .unwrap_or(sizes.len());
         let sum = |numbers: &[u64], range: Range<usize>| numbers[range].iter().sum::<u64>();
-        let is_stale = (start + 1..end).any(|newer| {
-            sum(counts, newer..end) * STALE_COUNT >= sum(counts, start..newer)
-                && sum(sizes, newer..end) * STALE_BYTES < sum(sizes, start..newer)
-        });
-        is_stale.then_some(start..end)
+        let newer = (start + 1..end).rev().find(|newer| {
+            sum(counts, *newer..end) * STALE_COUNT >= sum(counts, start..*newer)
+                && sum(sizes, *newer..end) * STALE_BYTES < sum(sizes, start..*newer)
+        })?;
+        Some((start..end, newer - start))
     })
+}
+
+/// Estimates from a sample of the newer records whether merging these files frees enough.
+pub fn is_stale(files: &[Arc<DataFile>], newer: usize) -> Result<bool> {
+    let (older, newer) = files.split_at(newer);
+    let count: u64 = newer.iter().map(|file| file.table().count()).sum();
+    let step = count.div_ceil(SAMPLES).max(1);
+    let mut freed = 0;
+    let records = Scan::new(newer, Bound::Unbounded, Bound::Unbounded);
+    for record in records.step_by(step as usize) {
+        if let Some(old) = get_from(older, &record?.key, None)? {
+            freed += (old.key.len() + old.value.map_or(0, |value| value.len())) as u64 * step;
+        }
+    }
+    let total: u64 = files.iter().map(|file| file.table().size()).sum();
+    Ok(freed * MIN_FREED >= total)
 }
 
 /// Finds a run of at least `MERGE_WIDTH` neighbouring files to merge. `sizes` are the files
@@ -649,22 +670,28 @@ mod tests {
     }
 
     #[test]
-    fn picks_a_file_whose_values_are_mostly_replaced_or_deleted() {
+    fn picks_files_whose_values_may_be_replaced_or_deleted() {
         let none = [false; 3];
-        assert_eq!(pick_stale(&[1000, 10], &[10, 5], &none), Some(0..2));
-        assert_eq!(pick_stale(&[1000, 10], &[10, 4], &none), None);
-        assert_eq!(pick_stale(&[1000, 5, 5], &[10, 3, 3], &none), Some(0..3));
-        // As large as the old values, so these are merged by size.
-        assert_eq!(pick_stale(&[1000, 500], &[10, 5], &none), None);
+        assert_eq!(pick_stale(&[1000, 10], &[20, 5], &none), Some((0..2, 1)));
+        assert_eq!(pick_stale(&[1000, 10], &[20, 4], &none), None);
         assert_eq!(
-            pick_stale(&[9000, 1000, 9], &[99, 10, 9], &none),
-            Some(1..3)
+            pick_stale(&[1000, 5, 5], &[20, 3, 3], &none),
+            Some((0..3, 1))
+        );
+        // As large as the old values, so these are merged by size.
+        assert_eq!(pick_stale(&[1000, 500], &[20, 5], &none), None);
+        assert_eq!(
+            pick_stale(&[9000, 1000, 9], &[999, 20, 9], &none),
+            Some((1..3, 1))
         );
         // None of the old files is out of date by itself.
-        assert_eq!(pick_stale(&[900, 100, 50], &[9, 1, 10], &none), Some(0..3));
+        assert_eq!(
+            pick_stale(&[900, 100, 50], &[9, 1, 10], &none),
+            Some((0..3, 2))
+        );
         // Another branch still needs the old file.
-        assert_eq!(pick_stale(&[1000, 10], &[10, 5], &[true, false]), None);
-        assert_eq!(pick_stale(&[1000], &[10], &none), None);
+        assert_eq!(pick_stale(&[1000, 10], &[20, 5], &[true, false]), None);
+        assert_eq!(pick_stale(&[1000], &[20], &none), None);
     }
 
     #[test]

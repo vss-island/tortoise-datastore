@@ -260,7 +260,7 @@ On SIGTERM or Ctrl+C the server accepts no new connections, finishes the request
 
 ## Disk space
 
-Deleting keys or overwriting them with much smaller values frees their space in the background, once about half as many keys as the older files hold have been changed. Until then the old values stay on disk. They also stay as long as a branch still has them, so delete branches that you no longer need.
+Deleting keys or overwriting them with much smaller values frees their space in the background, once that is worth rewriting the older files for, which is at about a quarter of their size. Until then the old values stay on disk. They also stay as long as a branch still has them, so delete branches that you no longer need.
 
 ## Back up and restore
 
