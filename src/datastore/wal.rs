@@ -17,8 +17,10 @@
 //! So that they refuse this log and leave it alone, a header also passes for a bare record.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read as _, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
@@ -40,6 +42,13 @@ const HEADER_LEN: usize = 108;
 /// Where the two numbers are in a header.
 const NUMBER_AT: usize = 47;
 const LEN_AT: usize = 72;
+
+/// Large files are synced in parts of this size. A single sync at the end would hold up the
+/// syncs of other files, and so all writes, for as long as it takes.
+pub const SYNC_EVERY: usize = 4 * 1024 * 1024;
+/// Copying this much of the log doesn't take noticeably longer than a sync.
+const FEW_BYTES: u64 = 256 * 1024;
+const MAX_CATCH_UPS: usize = 8;
 
 fn header(number: u64, len: u64, crc: u32) -> String {
     format!(
@@ -98,10 +107,17 @@ pub enum Entry {
     Drop {
         branch: u64,
     },
-    /// The branch's recent records are now in this data file.
+    /// The branch's recent records are now in this data file. Only earlier versions write this.
     Flush {
         branch: u64,
         file: u64,
+    },
+    /// The same, but these keys have been written again since the file was started, so their
+    /// records stay. Earlier versions refuse a log with this entry.
+    FlushOlder {
+        branch: u64,
+        file: u64,
+        newer: Vec<String>,
     },
     /// One data file now stands in for these neighbouring ones, in every branch.
     Replace {
@@ -137,7 +153,7 @@ pub struct Wal {
     path: PathBuf,
     file: File,
     /// Length of the part of the file that is known to be complete and synced.
-    synced_len: u64,
+    synced_len: Arc<AtomicU64>,
     next_batch: u64,
     /// Set when the state of the file on disk is unknown. After a failed sync the
     /// kernel may have dropped the data, so retrying the sync proves nothing.
@@ -225,7 +241,7 @@ impl Wal {
         Ok(Wal {
             path: path.to_path_buf(),
             file,
-            synced_len,
+            synced_len: Arc::new(AtomicU64::new(synced_len)),
             next_batch,
             failed: false,
         })
@@ -237,7 +253,7 @@ impl Wal {
     }
 
     pub fn len(&self) -> u64 {
-        self.synced_len
+        self.synced_len.load(SeqCst)
     }
 
     /// Appends newline-terminated entries as one batch and syncs it to disk. After a crash
@@ -249,7 +265,7 @@ impl Wal {
             // Cut off whatever was written, so later entries start on a clean line.
             let undo = self
                 .file
-                .set_len(self.synced_len)
+                .set_len(self.len())
                 .and_then(|_| self.file.sync_data());
             if let Err(undo_error) = undo {
                 error!("Could not undo a failed log write: {}", undo_error);
@@ -261,7 +277,7 @@ impl Wal {
             self.failed = true;
             return Err(e.into());
         }
-        self.synced_len += batch.len() as u64;
+        self.synced_len.fetch_add(batch.len() as u64, SeqCst);
         self.next_batch += 1;
         Ok(())
     }
@@ -270,22 +286,54 @@ impl Wal {
     /// new lines.
     pub fn replace(&mut self, lines: &[u8]) -> Result<()> {
         self.check_usable()?;
-        let batch = to_batch(self.next_batch, lines);
         // Opens all it needs first. Failing to once the log has been replaced, because too many
         // files are open, would stop all writes.
         let folder = open_parent_dir(&self.path)?;
-        let temporary = self.path.with_extension("tmp");
-        let mut file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&temporary)?;
-        file.set_len(0)?;
+        let batch = to_batch(self.next_batch, lines);
+        let (temporary, mut file) = create_temporary(&self.path)?;
         file.write_all(&batch)?;
         file.sync_all()?;
-        fs::rename(&temporary, &self.path)?;
-        self.file = file;
-        self.synced_len = batch.len() as u64;
+        self.swap(&temporary, file, folder, batch.len() as u64)?;
         self.next_batch += 1;
+        Ok(())
+    }
+
+    /// Prepares to replace the log by the current state and all that is appended from now on.
+    /// `Rewrite::run` does most of the work, on any thread, and then `finish_rewrite` the rest.
+    pub fn start_rewrite(&self) -> Result<Rewrite> {
+        self.check_usable()?;
+        let (temporary, file) = create_temporary(&self.path)?;
+        Ok(Rewrite {
+            old: File::open(&self.path)?,
+            folder: open_parent_dir(&self.path)?,
+            temporary,
+            file,
+            // So that the numbers go on without a gap.
+            number: self.next_batch.saturating_sub(1),
+            copied: self.len(),
+            appended: self.synced_len.clone(),
+            len: 0,
+        })
+    }
+
+    /// Makes the rewritten log the current one. After a crash it is either that or the old one,
+    /// and they mean the same.
+    pub fn finish_rewrite(&mut self, mut rewrite: Rewrite) -> Result<()> {
+        self.check_usable()?;
+        rewrite.copy_appended()?;
+        rewrite.file.sync_all()?;
+        self.swap(
+            &rewrite.temporary,
+            rewrite.file,
+            rewrite.folder,
+            rewrite.len,
+        )
+    }
+
+    fn swap(&mut self, temporary: &Path, file: File, folder: Option<File>, len: u64) -> Result<()> {
+        fs::rename(temporary, &self.path)?;
+        self.file = file;
+        self.synced_len = Arc::new(AtomicU64::new(len));
         if let Some(folder) = folder {
             if let Err(e) = folder.sync_all() {
                 // After a power loss, the old log could be back.
@@ -301,6 +349,55 @@ impl Wal {
             return Err(DatastoreError::WriteFailed(
                 "the write-ahead log failed earlier, restart the server to recover".to_string(),
             ));
+        }
+        Ok(())
+    }
+}
+
+/// A new log on its way to replace the old one, to which more is appended meanwhile.
+pub struct Rewrite {
+    old: File,
+    folder: Option<File>,
+    temporary: PathBuf,
+    file: File,
+    number: u64,
+    /// Up to where the new log covers the old one.
+    copied: u64,
+    /// How much of the old log is complete and synced.
+    appended: Arc<AtomicU64>,
+    len: u64,
+}
+
+impl Rewrite {
+    /// Writes the state, given as lines, and what is appended to the old log meanwhile. Leaves
+    /// little to do for `finish_rewrite`, unless the disk can't keep up.
+    pub fn run(&mut self, lines: &[u8]) -> Result<()> {
+        for part in to_batch(self.number, lines).chunks(SYNC_EVERY) {
+            self.file.write_all(part)?;
+            self.file.sync_data()?;
+            self.len += part.len() as u64;
+        }
+        for _ in 0..MAX_CATCH_UPS {
+            if self.appended.load(SeqCst) - self.copied < FEW_BYTES {
+                break;
+            }
+            self.copy_appended()?;
+        }
+        Ok(())
+    }
+
+    fn copy_appended(&mut self) -> Result<()> {
+        let end = self.appended.load(SeqCst);
+        self.old.seek(SeekFrom::Start(self.copied))?;
+        while self.copied < end {
+            let part = (end - self.copied).min(SYNC_EVERY as u64);
+            let copied = io::copy(&mut (&self.old).take(part), &mut self.file)?;
+            if copied != part {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            self.file.sync_data()?;
+            self.copied += part;
+            self.len += part;
         }
         Ok(())
     }
@@ -524,6 +621,17 @@ pub fn add_line(lines: &mut Vec<u8>, line: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut *lines, line)?;
     lines.push(b'\n');
     Ok(())
+}
+
+/// An empty file next to the log, ready to be written and renamed over it.
+fn create_temporary(path: &Path) -> Result<(PathBuf, File)> {
+    let temporary = path.with_extension("tmp");
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&temporary)?;
+    file.set_len(0)?;
+    Ok((temporary, file))
 }
 
 /// Makes a created or renamed file survive a power loss.
@@ -775,6 +883,27 @@ mod tests {
         wal.append(&lines(&[write("b")])).unwrap();
         assert_eq!(wal.len(), fs::metadata(&test.path).unwrap().len());
         assert_eq!(test.entries(), [START, write("b")]);
+    }
+
+    #[test]
+    fn a_rewritten_log_has_the_state_and_all_that_was_appended_meanwhile() {
+        let test = TestLog::new(b"");
+        let (mut wal, _) = Wal::open(&test.path, false).unwrap();
+        wal.append(&lines(&[START, write("a")])).unwrap();
+        wal.append(&lines(&[write("b")])).unwrap();
+        let mut rewrite = wal.start_rewrite().unwrap();
+        wal.append(&lines(&[write("c")])).unwrap();
+        rewrite.run(&lines(&[START, write("a and b")])).unwrap();
+        wal.append(&lines(&[write("d")])).unwrap();
+        // Until the end, the old log is the one that counts.
+        let old = [START, write("a"), write("b"), write("c"), write("d")];
+        assert_eq!(test.entries(), old);
+
+        wal.finish_rewrite(rewrite).unwrap();
+        wal.append(&lines(&[write("e")])).unwrap();
+        assert_eq!(wal.len(), fs::metadata(&test.path).unwrap().len());
+        let new = [START, write("a and b"), write("c"), write("d"), write("e")];
+        assert_eq!(test.entries(), new);
     }
 
     #[test]

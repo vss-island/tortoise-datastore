@@ -24,6 +24,7 @@ use std::sync::Arc;
 use tracing::warn;
 
 use super::folder::OpenFiles;
+use super::wal::SYNC_EVERY;
 use super::Record;
 use crate::error::DatastoreError;
 use crate::Result;
@@ -212,6 +213,7 @@ pub struct TableBuilder {
     writer: BufWriter<File>,
     temporary: PathBuf,
     offset: u64,
+    unsynced: usize,
     block: Vec<u8>,
     block_first_key: String,
     blocks: Vec<BlockHandle>,
@@ -228,6 +230,7 @@ impl TableBuilder {
             writer: BufWriter::new(File::create(&temporary)?),
             temporary,
             offset: 0,
+            unsynced: 0,
             block: Vec::new(),
             block_first_key: String::new(),
             blocks: Vec::new(),
@@ -293,7 +296,13 @@ impl TableBuilder {
             first_key: std::mem::take(&mut self.block_first_key),
         });
         self.offset += u64::from(len);
+        self.unsynced += self.block.len();
         self.block.clear();
+        if self.unsynced >= SYNC_EVERY {
+            self.writer.flush()?;
+            self.writer.get_ref().sync_data()?;
+            self.unsynced = 0;
+        }
         Ok(())
     }
 
