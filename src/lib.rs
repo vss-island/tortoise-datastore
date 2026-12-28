@@ -5,7 +5,8 @@ mod metrics;
 mod routes;
 
 pub use datastore::{
-    Branch, BranchInfo, Change, Conflict, LsmEngine, Merged, OnConflict, Operations, Options,
+    Branch, BranchInfo, Change, Conflict, Expected, KeyVersion, LsmEngine, Merged, OnConflict,
+    Operations, Options, Update, Updated, Version,
 };
 pub use error::Result;
 pub use limits::{limit_requests, Limits};

@@ -37,10 +37,12 @@ mod metrics;
 mod scan;
 mod table;
 mod tables;
+mod update;
 mod wal;
 
 pub use self::branches::{BranchInfo, Change};
 pub use self::lsm::{Branch, Conflict, LsmEngine, Merged, OnConflict, Options};
+pub use self::update::{Expected, KeyVersion, Update, Updated, Version};
 
 #[cfg(test)]
 mod tests {
