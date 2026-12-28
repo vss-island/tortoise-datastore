@@ -1,18 +1,14 @@
-use std::ffi::OsStr;
 use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 
-use crossbeam_skiplist::map::Entry;
-use crossbeam_skiplist::SkipMap;
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use super::memtable::MemTable;
-use super::wal::{sync_parent_dir, to_lines, write_file_atomically, Wal};
-use crate::datastore::{Index, Record};
+use super::wal::{sync_parent_dir, to_lines, Wal};
+use crate::datastore::{Record, TableSet};
 use crate::error::DatastoreError;
 use crate::Result;
 
@@ -28,7 +24,7 @@ const MAX_BATCH: usize = 1024;
 pub struct LsmEngine {
     writer: Arc<WriterHandle>,
     memtable: Arc<Mutex<MemTable>>,
-    index: Arc<Index>,
+    tables: Arc<TableSet>,
 }
 
 /// Stops the writer thread when the last engine is dropped, and waits for it. Else it
@@ -59,37 +55,26 @@ impl LsmEngine {
         fs::create_dir_all(&sst_dir)?;
         sync_parent_dir(&sst_dir)?;
 
+        // Takes the lock on the folder, so it must come before anything that reads or
+        // repairs the log. Another engine may still be appending to it.
+        let tables = TableSet::open(sst_dir)?;
         let (wal, records) = Wal::open(&path.join("wal.log"))?;
         let mut memtable = MemTable::new(Vec::new(), 0);
         for record in records {
             memtable.set(record);
         }
-        let sst_count = get_sst_count(&sst_dir)?;
-        let index = restore_index(&sst_dir, sst_count, memtable.clone())?;
-        info!(
-            "Restored {} records, {} of them from the log",
-            index.len(),
-            memtable.len()
-        );
-        LsmEngine::start(sst_dir, wal, sst_count + 1, memtable, index)
+        info!("Restored {} records from the log", memtable.len());
+        LsmEngine::start(wal, memtable, tables)
     }
 
-    fn start(
-        sst_dir: PathBuf,
-        wal: Wal,
-        next_sst: u64,
-        memtable: MemTable,
-        index: Index,
-    ) -> Result<LsmEngine> {
+    fn start(wal: Wal, memtable: MemTable, tables: TableSet) -> Result<LsmEngine> {
         let (writes, queue) = mpsc::unbounded_channel();
         let memtable = Arc::new(Mutex::new(memtable));
-        let index = Arc::new(index);
+        let tables = Arc::new(tables);
         let writer = Writer {
-            sst_dir,
             wal,
-            next_sst,
             memtable: memtable.clone(),
-            index: index.clone(),
+            tables: tables.clone(),
             flush_above: BLOCK_SIZE,
             flush_above_bytes: MAX_WAL_BYTES,
         };
@@ -102,16 +87,21 @@ impl LsmEngine {
                 thread: Some(thread),
             }),
             memtable,
-            index,
+            tables,
         })
     }
 
-    pub fn get(&self, key: String) -> Option<Entry<'_, String, Record>> {
-        self.index.get(key)
-    }
-
-    pub async fn get_memtable_record(&self, key: String) -> Option<Record> {
-        self.memtable.lock().await.get(key)
+    /// The latest record for `key`, whether it is still in memory or on disk.
+    pub async fn get(&self, key: String) -> Result<Option<Record>> {
+        // Memory first: a flush makes records visible on disk before it clears them
+        // from memory, so this order can't miss one that is moving.
+        let recent = self.memtable.lock().await.get(key.clone());
+        let tables = self.tables.clone();
+        let older = tokio::task::spawn_blocking(move || tables.get(&key)).await??;
+        Ok(match (recent, older) {
+            (Some(recent), Some(older)) if older.timestamp > recent.timestamp => Some(older),
+            (recent, older) => recent.or(older),
+        })
     }
 
     /// Returns `Ok` once the record is synced to disk. After an error the record
@@ -139,29 +129,21 @@ impl LsmEngine {
 
     /// An engine whose log cannot be written, to test how failures are reported.
     #[cfg(test)]
-    pub(crate) fn with_unwritable_log(path: &Path) -> LsmEngine {
+    pub(crate) fn with_unwritable_log(path: &std::path::Path) -> LsmEngine {
         let wal_path = path.join("wal.log");
         fs::write(&wal_path, "").unwrap();
         let wal = Wal::from_file(fs::File::open(&wal_path).unwrap()).unwrap();
-        LsmEngine::start(
-            path.join("sst"),
-            wal,
-            1,
-            MemTable::new(Vec::new(), 0),
-            Index::new(SkipMap::new()),
-        )
-        .unwrap()
+        let tables = TableSet::open(path.join("sst")).unwrap();
+        LsmEngine::start(wal, MemTable::new(Vec::new(), 0), tables).unwrap()
     }
 }
 
 /// Does all writing, on one thread, so writes need no further ordering. Writes that
 /// arrive while a sync is running are picked up together and share the next one.
 struct Writer {
-    sst_dir: PathBuf,
     wal: Wal,
-    next_sst: u64,
     memtable: Arc<Mutex<MemTable>>,
-    index: Arc<Index>,
+    tables: Arc<TableSet>,
     flush_above: usize,
     flush_above_bytes: u64,
 }
@@ -232,65 +214,10 @@ impl Writer {
     /// point leaves each record in at least one of the two.
     fn flush_memtable(&mut self) -> Result<()> {
         let records = self.memtable.blocking_lock().entries();
-        let sst_path = self.sst_dir.join(format!("{}.log", self.next_sst));
-        write_file_atomically(&sst_path, &to_lines(&records)?)?;
-        self.next_sst += 1;
-        for record in records {
-            self.index.set(record);
-        }
+        self.tables.flush(records)?;
         self.memtable.blocking_lock().clear();
         self.wal.clear()
     }
-}
-
-/// Loads the data files oldest first and the log last, because on equal timestamps
-/// the later write wins.
-fn restore_index(sst_dir: &Path, sst_count: u64, memtable: MemTable) -> Result<Index> {
-    let index = Index::new(SkipMap::new());
-    for count in 1..=sst_count {
-        let sst_path = sst_dir.join(format!("{}.log", count));
-        match fs::read(&sst_path) {
-            Ok(contents) => read_sst(&index, &sst_path, &contents)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    index.read_memtable(memtable);
-    Ok(index)
-}
-
-fn read_sst(index: &Index, path: &Path, contents: &[u8]) -> Result<()> {
-    for line in contents.split_inclusive(|b| *b == b'\n') {
-        match serde_json::from_slice(line) {
-            Ok(record) => index.set(record),
-            // Older versions wrote data files in place, so a crash could cut one
-            // short. The log was only removed afterwards and still has the record.
-            Err(_) if !line.ends_with(b"\n") => {
-                warn!("{} ends in an interrupted write", path.display())
-            }
-            Err(e) => {
-                error!("{} is damaged", path.display());
-                return Err(e.into());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn get_sst_count(sst_dir: &Path) -> Result<u64> {
-    let sst_count = fs::read_dir(sst_dir)?
-        .flat_map(|res| -> Result<_> { Ok(res?.path()) })
-        .filter(|path| path.is_file() && path.extension() == Some("log".as_ref()))
-        .flat_map(|path| {
-            path.file_name()
-                .and_then(OsStr::to_str)
-                .map(|s| s.trim_end_matches(".log"))
-                .map(str::parse::<u64>)
-        })
-        .flatten()
-        .max()
-        .unwrap_or(0);
-    Ok(sst_count)
 }
 
 #[cfg(test)]
@@ -298,10 +225,8 @@ mod tests {
     use super::*;
 
     async fn read(engine: &LsmEngine, key: &str) -> Option<String> {
-        if let Some(record) = engine.get_memtable_record(key.to_string()).await {
-            return Some(record.value);
-        }
-        engine.get(key.to_string()).map(|e| e.value().value.clone())
+        let record = engine.get(key.to_string()).await.unwrap();
+        record.map(|record| record.value)
     }
 
     async fn write_keys(engine: &LsmEngine, count: usize) {
@@ -328,7 +253,7 @@ mod tests {
         assert_keys(&engine, 2500).await;
         drop(engine);
 
-        assert!(dir.path().join("sst/2.log").exists());
+        assert!(dir.path().join("sst/2.sst").exists());
         let engine = LsmEngine::open(dir.path()).unwrap();
         assert_keys(&engine, 2500).await;
     }
@@ -344,8 +269,7 @@ mod tests {
 
         let engine = LsmEngine::open(dir.path()).unwrap();
         for (key, value) in [("a", "2"), ("b", "1"), ("c", "2")] {
-            let record = engine.get_memtable_record(key.into()).await.unwrap();
-            assert_eq!(record.value, value);
+            assert_eq!(read(&engine, key).await, Some(value.to_string()));
         }
     }
 
@@ -357,9 +281,9 @@ mod tests {
         engine.set("k1".into(), "newer".into(), 1).await.unwrap();
         drop(engine);
 
-        assert!(dir.path().join("sst/1.log").exists());
+        assert!(dir.path().join("sst/1.sst").exists());
         let engine = LsmEngine::open(dir.path()).unwrap();
-        assert_eq!(engine.get("k1".into()).unwrap().value().value, "newer");
+        assert_eq!(read(&engine, "k1").await, Some("newer".to_string()));
     }
 
     #[tokio::test]
@@ -384,7 +308,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sst_dir = dir.path().join("sst");
         let engine = LsmEngine::open(dir.path()).unwrap();
-        fs::remove_dir(&sst_dir).unwrap();
+        fs::remove_dir_all(&sst_dir).unwrap();
         write_keys(&engine, 2500).await;
         assert_keys(&engine, 2500).await;
         drop(engine);
@@ -396,7 +320,26 @@ mod tests {
         assert_keys(&engine, 2500).await;
         drop(engine);
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 2500).await;
-        assert!(sst_dir.join("1.log").exists());
+        assert!(fs::read_dir(&sst_dir).unwrap().count() > 1);
+    }
+
+    /// The log can end in half a record while another engine is appending to it.
+    /// Repairing it then would replace the file that engine is still writing to.
+    #[tokio::test]
+    async fn a_refused_open_leaves_the_log_of_the_running_engine_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("wal.log");
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        write_keys(&engine, 10).await;
+        let complete = fs::read(&wal_path).unwrap();
+        fs::write(&wal_path, [&complete[..], b"{\"key\":\"ha"].concat()).unwrap();
+
+        assert!(LsmEngine::open(dir.path()).is_err());
+
+        fs::write(&wal_path, &complete).unwrap();
+        engine.set("k10".into(), "10".into(), 1).await.unwrap();
+        drop(engine);
+        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 11).await;
     }
 
     #[tokio::test]

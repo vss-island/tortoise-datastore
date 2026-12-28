@@ -63,31 +63,16 @@ pub async fn get_probe(
     engine: web::Data<LsmEngine>,
 ) -> impl Responder {
     let probe_id = probe_id.into_inner();
-    let memtable_record = engine.get_memtable_record(probe_id.clone()).await;
-    match engine.get(probe_id.clone()) {
-        Some(entry) => {
-            let event_transmission_time = entry.value().timestamp;
-            if let Some(record) = memtable_record {
-                if record.timestamp >= event_transmission_time {
-                    let probe_response =
-                        get_probe_response(probe_id.clone(), record.value, record.timestamp);
-                    return HttpResponse::Ok().json(probe_response);
-                }
-            }
-            let probe_response = get_probe_response(
-                probe_id.clone(),
-                entry.value().value.clone(),
-                event_transmission_time,
-            );
-            HttpResponse::Ok().json(probe_response)
-        }
-        None => {
-            if let Some(record) = memtable_record {
-                let probe_response =
-                    get_probe_response(probe_id.clone(), record.value, record.timestamp);
-                return HttpResponse::Ok().json(probe_response);
-            }
-            HttpResponse::NotFound().body("Required probe not found")
+    match engine.get(probe_id.clone()).await {
+        Ok(Some(record)) => HttpResponse::Ok().json(get_probe_response(
+            probe_id,
+            record.value,
+            record.timestamp,
+        )),
+        Ok(None) => HttpResponse::NotFound().body("Required probe not found"),
+        Err(e) => {
+            error!("Could not read {}: {}", probe_id, e);
+            HttpResponse::InternalServerError().body("Error in reading the probe")
         }
     }
 }
@@ -197,9 +182,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
         assert_eq!(put_status(engine.clone()).await, StatusCode::OK);
-        assert!(engine.get_memtable_record("p".to_string()).await.is_some());
+        assert!(engine.get("p".to_string()).await.unwrap().is_some());
 
-        let broken = LsmEngine::with_unwritable_log(dir.path());
+        let unwritable = tempfile::tempdir().unwrap();
+        let broken = LsmEngine::with_unwritable_log(unwritable.path());
         assert_eq!(put_status(broken).await, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
