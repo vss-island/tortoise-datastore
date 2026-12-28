@@ -36,3 +36,35 @@ impl Index {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(key: &str, value: &str, timestamp: u128) -> Record {
+        Record {
+            key: key.to_string(),
+            value: value.to_string(),
+            timestamp,
+        }
+    }
+
+    #[test]
+    fn stores_and_reads_back_records() {
+        let index = Index::new(SkipMap::new());
+        for i in 0..2000 {
+            index.set(record(&format!("k{}", i), "v", 1));
+        }
+        assert_eq!(index.len(), 2000);
+        assert_eq!(index.get("k1999".to_string()).unwrap().value().value, "v");
+        assert!(index.get("missing".to_string()).is_none());
+    }
+
+    #[test]
+    fn ignores_older_records() {
+        let index = Index::new(SkipMap::new());
+        index.set(record("k", "new", 2));
+        index.set(record("k", "old", 1));
+        assert_eq!(index.get("k".to_string()).unwrap().value().value, "new");
+    }
+}
