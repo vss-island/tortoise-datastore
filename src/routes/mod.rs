@@ -1,5 +1,6 @@
 mod branches;
 mod kv;
+mod operations;
 
 use actix_web::{web, HttpResponse};
 use tracing::error;
@@ -21,6 +22,8 @@ pub fn configure(config: &mut web::ServiceConfig) {
             );
     }
     config
+        .route("/health", web::get().to(operations::health))
+        .route("/metrics", web::get().to(operations::metrics))
         .route("/branches", web::get().to(branches::list))
         .service(
             web::resource("/branches/{branch}")

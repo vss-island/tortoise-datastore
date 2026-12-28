@@ -1,0 +1,6 @@
+# Checks what is compiled in, while Cargo.lock also lists optional parts that aren't used.
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+
+[advisories]
+ignore = []
