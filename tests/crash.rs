@@ -43,8 +43,15 @@ async fn crash_test_writer() {
     }
 }
 
-/// Runs the writer, kills it after `run_for`, and returns what it confirmed.
-fn write_until_killed(writer: &str, dir: &Path, round: usize, run_for: Duration) -> Vec<String> {
+/// Runs the writer and returns what it confirmed. Kills it after `run_for`, but on a slow
+/// machine not before it has confirmed `at_least` this many things, or the test proves little.
+fn write_until_killed(
+    writer: &str,
+    dir: &Path,
+    round: usize,
+    run_for: Duration,
+    at_least: usize,
+) -> Vec<String> {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", writer, "--nocapture"])
         .env(DIR_VARIABLE, dir)
@@ -59,7 +66,7 @@ fn write_until_killed(writer: &str, dir: &Path, round: usize, run_for: Duration)
         if let Some(key) = line.unwrap().strip_prefix("confirmed ") {
             confirmed.push(key.to_string());
             let deadline = *deadline.get_or_insert_with(|| Instant::now() + run_for);
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline && confirmed.len() >= at_least {
                 // SIGKILL. Keep reading, to collect what was confirmed before it.
                 let _ = child.kill();
             }
@@ -86,7 +93,7 @@ async fn confirmed_writes_survive_a_kill() {
     for round in 0..ROUNDS {
         // Different lengths, so the kills land at different points.
         let run_for = Duration::from_millis(100 + 37 * round as u64);
-        let keys = write_until_killed("crash_test_writer", dir.path(), round, run_for);
+        let keys = write_until_killed("crash_test_writer", dir.path(), round, run_for, 600);
         assert!(!keys.is_empty(), "round {} confirmed nothing", round);
 
         let engine = LsmEngine::open(dir.path()).unwrap();
@@ -164,7 +171,7 @@ async fn branches_survive_a_kill() {
     let mut confirmed: Vec<(String, String)> = Vec::new();
     for round in 0..ROUNDS / 2 {
         let run_for = Duration::from_millis(100 + 37 * round as u64);
-        let lines = write_until_killed("crash_test_brancher", dir.path(), round, run_for);
+        let lines = write_until_killed("crash_test_brancher", dir.path(), round, run_for, 500);
         assert!(!lines.is_empty(), "round {} confirmed nothing", round);
         confirmed.extend(lines.iter().map(|line| {
             let (what, name) = line.split_once(' ').unwrap();
@@ -261,7 +268,7 @@ async fn updates_survive_a_kill_whole() {
     let mut confirmed: HashMap<String, u64> = HashMap::new();
     for round in 0..ROUNDS / 2 {
         let run_for = Duration::from_millis(100 + 37 * round as u64);
-        let lines = write_until_killed("crash_test_updater", dir.path(), round, run_for);
+        let lines = write_until_killed("crash_test_updater", dir.path(), round, run_for, 100);
         assert!(!lines.is_empty(), "round {} confirmed nothing", round);
         for line in lines {
             let (writer, i) = line.split_once(' ').unwrap();
