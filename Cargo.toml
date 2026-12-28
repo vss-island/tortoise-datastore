@@ -42,3 +42,7 @@ harness = false
 [lints.clippy]
 # Handlers return a ready response as the error.
 result_large_err = "allow"
+
+[profile.test]
+# The tests of the storage engine take twice as long without it.
+opt-level = 1

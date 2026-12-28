@@ -19,8 +19,8 @@
 //! Versions without batches drop lines that they can't read before they check the version.
 //! So that they refuse this log and leave it alone, a header also passes for a bare record.
 
-use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
@@ -28,6 +28,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
+use super::disk::{self as fs, read_exact_at, File, OpenOptions};
 use super::folder::Temporary;
 use super::ids::{zero_is_none, BranchId, FileId};
 use crate::datastore::{BranchName, Record};
@@ -246,6 +247,9 @@ impl Wal {
                 );
             }
             file.set_len(parsed.complete_len as u64)?;
+        }
+        if has_batches && !damaged {
+            save_again(path, parsed.last_batch_at..parsed.complete_len)?;
         }
         file.sync_all()?;
         sync_parent_dir(path)?;
@@ -514,6 +518,8 @@ struct Parsed {
     damaged_at: Option<usize>,
     /// Length of the part before an incomplete last batch.
     complete_len: usize,
+    /// Where the last complete batch starts.
+    last_batch_at: usize,
     /// The incomplete last batch is a clear case of an interrupted write.
     is_cut_off: bool,
     next_batch: u64,
@@ -542,6 +548,7 @@ fn parse_batches(bytes: &[u8]) -> std::result::Result<Parsed, String> {
                 }
             }
             parsed.next_batch = number + 1;
+            parsed.last_batch_at = offset;
             offset += HEADER_LEN + lines.len();
             parsed.complete_len = offset;
             continue;
@@ -660,6 +667,21 @@ pub fn check(path: &Path) -> Result<Vec<Entry>> {
         )),
         None => Ok(found.parsed.entries),
     }
+}
+
+/// Writes this part of the log once more, unchanged, and syncs it.
+///
+/// If the sync of the last batch failed, the system may have given up on saving it and still
+/// show it to us. Another sync would then succeed without saving it, but not after this. No
+/// earlier batch can be affected, because nothing is appended after a failed sync.
+fn save_again(path: &Path, part: Range<usize>) -> Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut bytes = vec![0; part.len()];
+    read_exact_at(&file, &mut bytes, part.start as u64)?;
+    file.seek(SeekFrom::Start(part.start as u64))?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Copies the log before damaged parts are dropped from it.

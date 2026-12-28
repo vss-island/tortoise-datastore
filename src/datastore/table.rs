@@ -14,7 +14,6 @@
 //! Keys and the bloom filter inside `meta` are prefixed with a u32 length.
 //! Only `meta` is held in memory. Records are read from disk on demand.
 
-use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -23,6 +22,7 @@ use std::sync::Arc;
 
 use tracing::warn;
 
+use super::disk::{self as fs, read_exact_at, File};
 use super::folder::{OpenFiles, Temporary};
 use super::ids::FileId;
 use super::wal::SYNC_EVERY;
@@ -51,24 +51,6 @@ fn corrupt(path: &Path, reason: &str) -> DatastoreError {
 pub fn sync_dir(dir: &Path) -> Result<()> {
     if cfg!(unix) {
         File::open(dir)?.sync_all()?;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
-    while !buf.is_empty() {
-        let read = std::os::windows::fs::FileExt::seek_read(file, buf, offset)?;
-        if read == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        buf = &mut buf[read..];
-        offset += read as u64;
     }
     Ok(())
 }
@@ -434,7 +416,7 @@ impl Table {
     pub fn delete_when_unused(&self) {
         // Tests put these files back to see what a crash just before this would leave.
         #[cfg(test)]
-        let _ = fs::copy(&self.path, self.path.with_extension("deleted"));
+        let _ = std::fs::copy(&self.path, self.path.with_extension("deleted"));
         self.unused.store(true, SeqCst);
     }
 

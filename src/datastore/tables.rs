@@ -13,7 +13,6 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::fs;
 use std::io::ErrorKind;
 use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
@@ -22,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 
 use tracing::{error, info, warn};
 
+use super::disk as fs;
 use super::folder::Folder;
 use super::ids::FileId;
 use super::table::{sync_dir, Table, TableBuilder, TableIter};

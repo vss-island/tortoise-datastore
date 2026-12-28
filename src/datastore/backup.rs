@@ -7,13 +7,14 @@
 //! snapshot as a read does, copies the files that it lists, and writes a log that holds only
 //! that state. Writes go on meanwhile, and the files stay until the copy is done.
 
-use std::fs::{self, File, TryLockError};
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use serde::Serialize;
 
 use super::branches::Branches;
+use super::disk::{self as fs, File};
 use super::folder::Folder;
 use super::table::sync_dir;
 use super::tables::write_guard;

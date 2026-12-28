@@ -31,8 +31,11 @@ where
     Option::deserialize(deserializer)
 }
 
+#[cfg(test)]
+mod anomalies;
 mod backup;
 mod branches;
+mod disk;
 mod folder;
 mod ids;
 mod lsm;

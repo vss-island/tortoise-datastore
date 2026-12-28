@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use super::disk::{self as fs, File};
 use super::ids::FileId;
 
 /// The folder of the data files, and the few of them that are open right now.
@@ -42,7 +42,7 @@ impl Temporary {
 
     pub fn rename(mut self, to: &Path) -> io::Result<()> {
         if let Some(path) = &self.0 {
-            std::fs::rename(path, to)?;
+            fs::rename(path, to)?;
         }
         self.0 = None;
         Ok(())
@@ -53,7 +53,7 @@ impl Drop for Temporary {
     fn drop(&mut self) {
         if let Some(path) = &self.0 {
             // If this fails too, the next start removes it.
-            let _ = std::fs::remove_file(path);
+            let _ = fs::remove_file(path);
         }
     }
 }

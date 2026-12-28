@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
-use std::fs::{self, File};
 use std::ops::Bound;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -14,6 +13,7 @@ use tracing::{error, info, warn};
 
 use super::backup::{self, Checked};
 use super::branches::{BranchData, BranchInfo, Branches, Change, State};
+use super::disk::{self as fs, File};
 use super::folder::Folder;
 use super::ids::{BranchId, FileId};
 use super::merge::MergePlan;
@@ -403,7 +403,7 @@ impl LsmEngine {
     }
 
     #[cfg(test)]
-    async fn settle(&self) {
+    pub(super) async fn settle(&self) {
         let (answer, settled) = oneshot::channel();
         assert!(self.writer.commands.send(Command::Settle(answer)).is_ok());
         settled.await.unwrap();
@@ -945,7 +945,9 @@ impl Writer {
 
     /// Logs the batch, then shows it to reads and confirms it.
     fn commit(&mut self, mut batch: Batch) -> Result<()> {
-        if !batch.lines.is_empty() {
+        // Also if there is nothing to log, once the log has failed. What failed can be there
+        // after a restart, so even "there was nothing to delete" could turn out wrong.
+        if !batch.lines.is_empty() || self.wal.failed() {
             let started = Instant::now();
             let appended = self.wal.append(&batch.lines);
             // Before the answers, so that a client that sees a failure can see it here too.
@@ -1443,6 +1445,7 @@ mod tests {
     use crate::datastore::{Expected, Version};
     use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
     use std::collections::BTreeMap;
+    use std::fs;
 
     const RECOVER: Options = Options {
         max_recent_records: 1000,
