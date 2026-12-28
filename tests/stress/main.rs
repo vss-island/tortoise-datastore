@@ -1,0 +1,503 @@
+//! Drives the real server with many clients at once, kills it again and again, and compares
+//! every answer with a simple model of what it should be.
+//!
+//! `cargo test` runs it for a few seconds. For a long run, which is what finds rare bugs:
+//!
+//! ```sh
+//! TORTOISE_STRESS_SECONDS=3600 cargo test --release --test stress -- --nocapture
+//! ```
+//!
+//! Other settings, with their defaults:
+//!
+//! - `TORTOISE_STRESS_WORKERS=8`: clients, each with its own branches and its own keys in main.
+//! - `TORTOISE_STRESS_BRANCHES=20`: the most branches of each worker.
+//! - `TORTOISE_STRESS_KEYS=2000`: the most keys of each worker in each branch.
+//! - `TORTOISE_STRESS_KILL_EVERY=3`: average seconds between two kills or stops.
+//! - `TORTOISE_STRESS_SEED`: repeats the choices of an earlier run, though not its timing.
+//! - `TORTOISE_STRESS_DIR`: folder for the data, by default the one for temporary files.
+//!
+//! What it checks:
+//!
+//! - Workers read, write, scan, branch, merge and drop. Each answer has to be the exact one.
+//! - Now and then a worker sends several at once: a large merge, and changes to both branches.
+//!   Some order of them has to explain all answers and what is there afterwards.
+//! - They also move amounts between shared accounts, which shows lost and half-made updates.
+//! - After each kill or stop, every branch has to hold everything that was confirmed, and all
+//!   or nothing of the one request that each worker was waiting for.
+//! - Each backup is started as a server of its own. It has to show one single moment.
+//!
+//! It kills the server, not the machine, so it doesn't show what a power loss does. When it
+//! finds something it says so, and keeps the data folder as it was at that moment.
+#![cfg(unix)]
+
+mod api;
+mod check;
+mod http;
+mod model;
+mod race;
+mod server;
+mod worker;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rand::{rngs::StdRng, Rng, SeedableRng};
+
+use api::{Answer, Ask};
+use check::{matching, Problem, SHARED};
+use http::Client;
+use model::{Model, Text, MAIN};
+use server::Server;
+use worker::{common_moment, moment, History, Moment, Worker};
+
+const ACCOUNTS: usize = 16;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub seconds: u64,
+    pub workers: usize,
+    pub branches: usize,
+    pub keys: usize,
+    pub kill_every: u64,
+    pub seed: u64,
+}
+
+fn setting(name: &str, default: u64) -> u64 {
+    let name = format!("TORTOISE_STRESS_{name}");
+    match std::env::var(&name) {
+        Ok(value) => value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name} must be a whole number")),
+        Err(_) => default,
+    }
+}
+
+impl Config {
+    fn load() -> Config {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        Config {
+            seconds: setting("SECONDS", 12),
+            workers: setting("WORKERS", 8).clamp(1, 100) as usize,
+            branches: setting("BRANCHES", 20).max(1) as usize,
+            keys: setting("KEYS", 2000).max(1) as usize,
+            kill_every: setting("KILL_EVERY", 3).max(1),
+            seed: setting("SEED", now.as_secs()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Slowest {
+    read: Duration,
+    write: Duration,
+    check: Duration,
+    start: Duration,
+}
+
+/// What the workers and the threads that kill and back up know in common.
+pub struct Shared {
+    pub config: Config,
+    /// Counts the servers so far, with the address of the current one.
+    current: Mutex<(u64, String)>,
+    started: Condvar,
+    pub finished: AtomicBool,
+    failure: Mutex<Option<String>>,
+    /// Workers keep all of their states meanwhile.
+    pub backing_up: AtomicBool,
+    /// The most transfers that anyone has seen.
+    pub transfers: AtomicU64,
+    pub merges: AtomicU64,
+    /// Large merges with other requests at the same time.
+    pub races: AtomicU64,
+    requests: AtomicU64,
+    checks: AtomicU64,
+    backups: AtomicU64,
+    slowest: Mutex<Slowest>,
+}
+
+impl Shared {
+    /// Reports the first thing that is wrong, and ends the test.
+    pub fn fail(&self, reason: String) {
+        self.failure.lock().unwrap().get_or_insert(reason);
+        self.finished.store(true, SeqCst);
+        self.started.notify_all();
+    }
+
+    fn failed(&self) -> bool {
+        self.failure.lock().unwrap().is_some()
+    }
+
+    fn announce(&self, address: &str) {
+        let mut current = self.current.lock().unwrap();
+        *current = (current.0 + 1, address.to_string());
+        self.started.notify_all();
+    }
+
+    pub fn wait_for_server(&self, after: u64) -> Result<(u64, String), String> {
+        let current = self.current.lock().unwrap();
+        // Also covers a request that failed although nobody killed the server.
+        let (current, timeout) = self
+            .started
+            .wait_timeout_while(current, Duration::from_secs(120), |(number, _)| {
+                *number <= after && !self.failed()
+            })
+            .unwrap();
+        if self.failed() {
+            return Err("ended because of another failure".to_string());
+        }
+        if timeout.timed_out() {
+            return Err("lost the connection, but the server is still running".to_string());
+        }
+        Ok(current.clone())
+    }
+
+    pub fn answered(&self, took: Duration, is_write: bool) {
+        self.requests.fetch_add(1, SeqCst);
+        let mut slowest = self.slowest.lock().unwrap();
+        let slowest = match is_write {
+            true => &mut slowest.write,
+            false => &mut slowest.read,
+        };
+        *slowest = took.max(*slowest);
+    }
+
+    pub fn checked(&self, took: Duration) {
+        self.checks.fetch_add(1, SeqCst);
+        let mut slowest = self.slowest.lock().unwrap();
+        slowest.check = took.max(slowest.check);
+    }
+}
+
+/// Counts from servers that have ended.
+#[derive(Default)]
+struct Totals {
+    kills: u64,
+    stops: u64,
+    interrupted_starts: u64,
+    file_merges: f64,
+    log_rewrites: f64,
+    memory: u64,
+    warnings: Vec<String>,
+}
+
+impl Totals {
+    /// Call before the server ends.
+    fn add(&mut self, server: &Server) -> Result<(), String> {
+        self.file_merges += server.metric("tortoise_data_file_merges_total");
+        self.log_rewrites += server.metric("tortoise_log_rewrite_seconds_count");
+        self.memory = self.memory.max(server.memory());
+        for name in ["log_write", "data_file"] {
+            let name = format!("tortoise_{name}_failures_total");
+            let count = server.metric(&name);
+            if count > 0.0 {
+                return Err(format!("{name} is {count}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Call after it has ended, when it can't log any more.
+    fn add_log(&mut self, server: &Server) -> Result<(), String> {
+        let problems = std::mem::take(&mut *server.problems.lock().unwrap());
+        match problems.iter().find(|line| line.contains(" ERROR ")) {
+            Some(error) => Err(format!("the server logged: {error}")),
+            None => {
+                self.warnings.extend(problems);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn disk_use(dir: &Path) -> u64 {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => disk_use(&entry.path()),
+            Ok(meta) => meta.len(),
+            // Deleted in the meantime.
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Kills, stops and restarts the server until the time is over, and leaves the last one running.
+fn control(
+    shared: &Shared,
+    data: &Path,
+    backups: &PathBuf,
+    server: &mut Server,
+    totals: &mut Totals,
+) -> Result<(), String> {
+    let config = &shared.config;
+    let mut rng = StdRng::seed_from_u64(config.seed.wrapping_add(1_000_000));
+    let started = Instant::now();
+    let mut reported = Instant::now();
+    loop {
+        // Some come so soon that workers are still checking what the last one left.
+        let pause = match rng.gen_bool(0.1) {
+            true => rng.gen_range(0..300),
+            false => rng.gen_range(0..config.kill_every * 2000),
+        };
+        let until = Instant::now() + Duration::from_millis(pause);
+        while Instant::now() < until {
+            if shared.failed() {
+                return Ok(());
+            }
+            if let Some(status) = server.ended() {
+                return Err(format!("the server ended by itself: {status}"));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        // On a slow machine, not before there was something to check.
+        let enough = totals.kills > 2 && shared.backups.load(SeqCst) > 0;
+        let seconds = started.elapsed().as_secs();
+        if (seconds >= config.seconds && enough) || seconds > config.seconds + 300 {
+            return Ok(());
+        }
+        if reported.elapsed() > Duration::from_secs(30) {
+            reported = Instant::now();
+            report(shared, totals, data, seconds);
+        }
+
+        totals.add(server)?;
+        if rng.gen_bool(0.25) {
+            server.stop()?;
+            totals.stops += 1;
+            server::check(data)?;
+        } else {
+            server.kill();
+            totals.kills += 1;
+            if rng.gen_bool(0.2) {
+                Server::interrupt_start(data, Duration::from_millis(rng.gen_range(0..60)))?;
+                totals.interrupted_starts += 1;
+            }
+        }
+        totals.add_log(server)?;
+        let starting = Instant::now();
+        *server = Server::start(data, Some(backups))?;
+        let mut slowest = shared.slowest.lock().unwrap();
+        slowest.start = slowest.start.max(starting.elapsed());
+        drop(slowest);
+        shared.announce(&server.address);
+    }
+}
+
+fn report(shared: &Shared, totals: &Totals, data: &Path, seconds: u64) {
+    let slowest = std::mem::take(&mut *shared.slowest.lock().unwrap());
+    println!(
+        "{seconds} s: {} requests, {} merges, {} races, {} transfers, {} kills, {} stops, {} interrupted \
+         starts, {} checks, {} backups, {} log rewrites, {} data file merges, {} MB of memory at \
+         most, {} MB on disk. Longest since the last report: read {:.0?}, write {:.0?}, start \
+         {:.0?}, check {:.0?}",
+        shared.requests.load(SeqCst),
+        shared.merges.load(SeqCst),
+        shared.races.load(SeqCst),
+        shared.transfers.load(SeqCst),
+        totals.kills,
+        totals.stops,
+        totals.interrupted_starts,
+        shared.checks.load(SeqCst),
+        shared.backups.load(SeqCst),
+        totals.log_rewrites,
+        totals.file_merges,
+        totals.memory,
+        disk_use(data) / 1_000_000,
+        slowest.read,
+        slowest.write,
+        slowest.start,
+        slowest.check,
+    );
+}
+
+/// Makes backups all the time, and checks each of them.
+fn back_up(shared: &Shared, folder: &Path, histories: &[History]) -> Result<(), String> {
+    let mut generation: u64 = 0;
+    while !shared.finished.load(SeqCst) {
+        thread::sleep(Duration::from_millis(500));
+        let address;
+        (generation, address) = shared.wait_for_server(generation.saturating_sub(1))?;
+        shared.backing_up.store(true, SeqCst);
+        let made = Client::new(address).ask(&Ask::Backup);
+        let states: Vec<Vec<Moment>> = histories
+            .iter()
+            .map(|history| history.lock().unwrap().clone())
+            .collect();
+        shared.backing_up.store(false, SeqCst);
+        let same_server = shared.current.lock().unwrap().0 == generation;
+
+        match made {
+            Ok(Answer::Backup(name)) => {
+                let backup = folder.join(name);
+                server::check(&backup)?;
+                // Else a worker may have started a new history.
+                if same_server {
+                    let checked = check_backup(&backup, states);
+                    checked.map_err(|e| format!("backup {}: {e}", backup.display()))?;
+                    shared.backups.fetch_add(1, SeqCst);
+                }
+            }
+            Ok(other) => return Err(format!("making a backup got {other:?}")),
+            // One that is complete has to be good, even if nobody heard of it.
+            Err(_) => {
+                shared.wait_for_server(generation)?;
+                for entry in fs::read_dir(folder).map_err(|e| e.to_string())?.flatten() {
+                    if !entry.path().to_string_lossy().ends_with(".partial") {
+                        server::check(&entry.path())?;
+                    }
+                }
+            }
+        }
+        for entry in fs::read_dir(folder).map_err(|e| e.to_string())?.flatten() {
+            fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Starts a server with the backup and looks for a moment that it shows.
+fn check_backup(backup: &Path, states: Vec<Vec<Moment>>) -> Result<(), String> {
+    let server = Server::start(backup, None)?;
+    let mut client = Client::new(&server.address);
+    let mut found = Vec::new();
+    for (worker, moments) in states.into_iter().enumerate() {
+        // Numbers the states, to find their times again.
+        let models = moments.iter().map(|m| m.model.clone()).enumerate();
+        let models: Vec<_> = models
+            .map(|(number, mut model)| {
+                model.tag = number;
+                model
+            })
+            .collect();
+        let matched = matching(&mut client, worker, models).map_err(|problem| match problem {
+            Problem::Wrong(reason) => format!("worker {worker}: {reason}"),
+            Problem::Lost(failure) => format!("lost the restored server: {failure:?}"),
+        })?;
+        let matched = matched.iter().map(|model| moments[model.tag].clone());
+        found.push(matched.collect());
+    }
+    if !common_moment(&found) {
+        return Err("it mixes different moments".to_string());
+    }
+    Ok(())
+}
+
+/// Accounts that add up to 0, and a count of transfers for each worker.
+fn set_up_accounts(server: &Server, workers: usize) {
+    let accounts = (0..ACCOUNTS).map(|i| (format!("{SHARED}account-{i:02}"), "0 0 none"));
+    let counts = (0..workers).map(|i| (format!("{SHARED}transfers-{i:02}"), "0"));
+    let changes = accounts.chain(counts);
+    let changes = changes.map(|(key, value)| (key.into(), Some(Text::from(value))));
+    let ask = Ask::Update {
+        branch: MAIN.to_string(),
+        conditions: Vec::new(),
+        changes: changes.collect(),
+    };
+    let answer = Client::new(&server.address).ask(&ask);
+    assert!(matches!(answer, Ok(Answer::Updated(_))), "{answer:?}");
+}
+
+#[test]
+fn answers_match_a_model_through_kills_and_backups() {
+    let config = Config::load();
+    println!("{config:?}");
+    let dir = match std::env::var_os("TORTOISE_STRESS_DIR") {
+        Some(dir) => tempfile::tempdir_in(dir),
+        None => tempfile::tempdir(),
+    };
+    let dir = dir.unwrap();
+    let (data, backups) = (dir.path().join("data"), dir.path().join("backups"));
+    let mut server = Server::start(&data, Some(&backups)).unwrap();
+    set_up_accounts(&server, config.workers);
+
+    let shared = Arc::new(Shared {
+        config: config.clone(),
+        current: Mutex::default(),
+        started: Condvar::new(),
+        finished: AtomicBool::new(false),
+        failure: Mutex::default(),
+        backing_up: AtomicBool::new(false),
+        transfers: AtomicU64::new(0),
+        merges: AtomicU64::new(0),
+        races: AtomicU64::new(0),
+        requests: AtomicU64::new(0),
+        checks: AtomicU64::new(0),
+        backups: AtomicU64::new(0),
+        slowest: Mutex::default(),
+    });
+    shared.announce(&server.address);
+    let histories: Vec<History> = (0..config.workers)
+        .map(|_| Arc::new(Mutex::new(vec![moment(Model::new())])))
+        .collect();
+    let mut threads: Vec<_> = histories
+        .iter()
+        .enumerate()
+        .map(|(number, history)| {
+            let worker = Worker::new(number, config.seed, shared.clone(), history.clone());
+            // A panic, such as from a failed lookup in the model, must end the test too.
+            let shared = shared.clone();
+            thread::spawn(move || {
+                let _guard = FailOnPanic(shared);
+                worker.run();
+            })
+        })
+        .collect();
+    threads.push({
+        let (shared, backups) = (shared.clone(), backups.clone());
+        thread::spawn(move || {
+            let _guard = FailOnPanic(shared.clone());
+            if let Err(reason) = back_up(&shared, &backups, &histories) {
+                shared.fail(reason);
+            }
+        })
+    });
+
+    let started = Instant::now();
+    let mut totals = Totals::default();
+    if let Err(reason) = control(&shared, &data, &backups, &mut server, &mut totals) {
+        shared.fail(reason);
+    }
+    // Workers check everything once more before they end.
+    shared.finished.store(true, SeqCst);
+    for thread in threads {
+        let _ = thread.join();
+    }
+    if !shared.failed() {
+        let ended = totals
+            .add(&server)
+            .and_then(|()| server.stop())
+            .and_then(|()| totals.add_log(&server))
+            .and_then(|()| server::check(&data));
+        if let Err(reason) = ended {
+            shared.fail(reason);
+        }
+    }
+    server.kill();
+    report(&shared, &totals, &data, started.elapsed().as_secs());
+    if !totals.warnings.is_empty() {
+        let (count, first) = (totals.warnings.len(), &totals.warnings[0]);
+        println!("The server logged {count} warnings, the first one: {first}");
+    }
+    if let Some(reason) = shared.failure.lock().unwrap().take() {
+        let kept = dir.keep();
+        let seed = config.seed;
+        panic!("{reason}\nSeed {seed}. The files are in {}", kept.display());
+    }
+    assert!(totals.kills > 0 && shared.backups.load(SeqCst) > 0);
+    assert!(shared.merges.load(SeqCst) > 0 && shared.transfers.load(SeqCst) > 0);
+}
+
+struct FailOnPanic(Arc<Shared>);
+
+impl Drop for FailOnPanic {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.fail("the stress test itself panicked".to_string());
+        }
+    }
+}

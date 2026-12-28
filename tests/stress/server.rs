@@ -1,0 +1,138 @@
+//! Starts, stops and kills the real server.
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::http::Client;
+
+pub struct Server {
+    process: Child,
+    pub address: String,
+    /// Warnings and errors that it logged.
+    pub problems: Arc<Mutex<Vec<String>>>,
+}
+
+fn command(data: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
+    command
+        .env("TORTOISE_ADDR", "127.0.0.1:0")
+        .env("TORTOISE_DATA_DIR", data)
+        .env("NO_COLOR", "1")
+        .env_remove("RUST_LOG")
+        .env_remove("TORTOISE_ADMIN_TOKEN")
+        .env_remove("TORTOISE_RECOVER")
+        .stdout(Stdio::piped());
+    command
+}
+
+impl Server {
+    pub fn start(data: &Path, backups: Option<&PathBuf>) -> Result<Server, String> {
+        let mut command = command(data);
+        if let Some(backups) = backups {
+            command.env("TORTOISE_BACKUP_DIR", backups);
+        }
+        let mut process = command.spawn().map_err(|e| e.to_string())?;
+        let mut lines = BufReader::new(process.stdout.take().unwrap()).lines();
+        let problems = Arc::new(Mutex::new(Vec::new()));
+        let note = {
+            let problems = problems.clone();
+            move |line: &str| {
+                if line.contains(" WARN ") || line.contains(" ERROR ") {
+                    problems.lock().unwrap().push(line.to_string());
+                }
+            }
+        };
+        let address = lines.by_ref().map_while(Result::ok).find_map(|line| {
+            note(&line);
+            Some(line.split_once("http://")?.1.to_string())
+        });
+        let Some(address) = address else {
+            let status = process.wait().map_err(|e| e.to_string())?;
+            let problems = problems.lock().unwrap().join("\n");
+            return Err(format!("the server did not start: {status}\n{problems}"));
+        };
+        // Keeps reading, else the server could not log any more.
+        std::thread::spawn(move || lines.map_while(Result::ok).for_each(|line| note(&line)));
+        Ok(Server {
+            process,
+            address,
+            problems,
+        })
+    }
+
+    /// Starts a server and kills it before it can be ready.
+    pub fn interrupt_start(data: &Path, after: Duration) -> Result<(), String> {
+        let run = || {
+            let mut process = command(data).stdout(Stdio::null()).spawn()?;
+            std::thread::sleep(after);
+            process.kill()?;
+            process.wait()
+        };
+        run().map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// `None` while it runs.
+    pub fn ended(&mut self) -> Option<ExitStatus> {
+        self.process.try_wait().ok().flatten()
+    }
+
+    /// SIGKILL, so the server can't do anything about it.
+    pub fn kill(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        let pid = self.process.id().to_string();
+        let sent = Command::new("kill").args(["-TERM", &pid]).status();
+        if !sent.is_ok_and(|status| status.success()) {
+            return Err("could not send SIGTERM".to_string());
+        }
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(30) {
+            match self.ended() {
+                Some(status) if status.success() => return Ok(()),
+                Some(status) => return Err(format!("the server stopped with {status}")),
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        Err("the server did not stop within 30 s of SIGTERM".to_string())
+    }
+
+    /// The value of a metric, or 0.
+    pub fn metric(&self, name: &str) -> f64 {
+        Client::new(&self.address).metric(name)
+    }
+
+    /// Memory in MB, where the system tells.
+    pub fn memory(&self) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.process.id()));
+        let status = status.unwrap_or_default();
+        let line = status.lines().find(|line| line.starts_with("VmRSS:"));
+        line.and_then(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map_or(0, |kb| kb / 1024)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Runs `server check`, which reads everything in a folder.
+pub fn check(folder: &Path) -> Result<(), String> {
+    let output = Command::new(env!("CARGO_BIN_EXE_server"))
+        .arg("check")
+        .arg(folder)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let reason = String::from_utf8_lossy(&output.stderr);
+    Err(format!("{} is damaged: {reason}", folder.display()))
+}
