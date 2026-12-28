@@ -70,6 +70,11 @@ impl Values {
         self.hash
     }
 
+    /// Equal for the same known versions.
+    pub fn versions(&self) -> u64 {
+        self.versions
+    }
+
     /// Returns whether that changed anything, which deleting a missing key doesn't.
     pub fn set(&mut self, key: &Text, value: Option<Bytes>) -> bool {
         let old = match &value {

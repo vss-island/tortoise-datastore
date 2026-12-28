@@ -13,7 +13,7 @@
 //! - `TORTOISE_STRESS_BRANCHES=20`: the most branches of each worker.
 //! - `TORTOISE_STRESS_KEYS=2000`: the most keys of each worker in each branch.
 //! - `TORTOISE_STRESS_KILL_EVERY=3`: average seconds between two kills or stops.
-//! - `TORTOISE_STRESS_RACES=4`: how many of 1,000 steps are several requests at once.
+//! - `TORTOISE_STRESS_RACES=4`: how many of 1,000 steps are several requests at once, 500 at most.
 //! - `TORTOISE_STRESS_SEED`: repeats the choices of an earlier run, though not its timing.
 //! - `TORTOISE_STRESS_DIR`: folder for the data, by default the one for temporary files.
 //!
@@ -50,13 +50,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use api::{Answer, Ask};
-use check::{matching, Problem, SHARED};
-use model::{Bytes, Model, MAIN};
+use check::{first_accounts, matching, Problem};
+use model::{Model, MAIN};
 use resp::Client;
 use server::Server;
 use worker::{common_moment, moment, History, Moment, Worker};
-
-const ACCOUNTS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -88,7 +86,8 @@ impl Config {
             branches: setting("BRANCHES", 20).max(1) as usize,
             keys: setting("KEYS", 2000).max(1) as usize,
             kill_every: setting("KILL_EVERY", 3).max(1),
-            races: setting("RACES", 4).min(1000) as u32,
+            // The other steps make the branches that they need.
+            races: setting("RACES", 4).min(500) as u32,
             seed: setting("SEED", now.as_secs()),
         }
     }
@@ -191,12 +190,20 @@ struct Totals {
 impl Totals {
     /// Call before the server ends.
     fn add(&mut self, server: &Server) -> Result<(), String> {
-        self.file_merges += server.metric("tortoise_data_file_merges_total");
-        self.log_rewrites += server.metric("tortoise_log_rewrite_seconds_count");
+        let metrics = server.metrics()?;
+        // Those that are missing count as 0.
+        let metric = |name: &str| -> f64 {
+            let mut lines = metrics.lines();
+            lines
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+                .unwrap_or(0.0)
+        };
+        self.file_merges += metric("tortoise_data_file_merges_total");
+        self.log_rewrites += metric("tortoise_log_rewrite_seconds_count");
         self.memory = self.memory.max(server.memory());
         for name in ["log_write", "data_file"] {
             let name = format!("tortoise_{name}_failures_total");
-            let count = server.metric(&name);
+            let count = metric(&name);
             if count > 0.0 {
                 return Err(format!("{name} is {count}"));
             }
@@ -326,13 +333,23 @@ fn back_up(shared: &Shared, folder: &Path, histories: &[History]) -> Result<(), 
         let address;
         (generation, address) = shared.wait_for_server(generation.saturating_sub(1))?;
         shared.backing_up.store(true, SeqCst);
+        let started = Instant::now();
         let made = Client::new(address).ask(&Ask::Backup);
+        let ended = Instant::now();
+        let is_current = || shared.current.lock().unwrap().0 == generation;
         let states: Vec<Vec<Moment>> = histories
             .iter()
-            .map(|history| history.lock().unwrap().clone())
+            .map(|history| loop {
+                let states = history.lock().unwrap().clone();
+                let is_pending = states.last().is_some_and(|last| last.is_pending);
+                if !is_pending || !is_current() || shared.failed() {
+                    return states;
+                }
+                thread::sleep(Duration::from_millis(1));
+            })
             .collect();
         shared.backing_up.store(false, SeqCst);
-        let same_server = shared.current.lock().unwrap().0 == generation;
+        let same_server = is_current();
 
         match made {
             Ok(Answer::Backup(name)) => {
@@ -340,7 +357,7 @@ fn back_up(shared: &Shared, folder: &Path, histories: &[History]) -> Result<(), 
                 server::check(&backup)?;
                 // Else a worker may have started a new history.
                 if same_server {
-                    let checked = check_backup(&backup, states);
+                    let checked = check_backup(&backup, states, started, ended);
                     checked.map_err(|e| format!("backup {}: {e}", backup.display()))?;
                     shared.backups.fetch_add(1, SeqCst);
                 }
@@ -364,7 +381,13 @@ fn back_up(shared: &Shared, folder: &Path, histories: &[History]) -> Result<(), 
 }
 
 /// Starts a server with the backup and looks for a moment that it shows.
-fn check_backup(backup: &Path, states: Vec<Vec<Moment>>) -> Result<(), String> {
+fn check_backup(
+    backup: &Path,
+    states: Vec<Vec<Moment>>,
+    started: Instant,
+    ended: Instant,
+) -> Result<(), String> {
+    let workers = states.len();
     let server = Server::start(backup, None)?;
     let mut client = Client::new(&server.address);
     let mut found = Vec::new();
@@ -377,29 +400,27 @@ fn check_backup(backup: &Path, states: Vec<Vec<Moment>>) -> Result<(), String> {
                 model
             })
             .collect();
-        let matched = matching(&mut client, worker, models).map_err(|problem| match problem {
-            Problem::Wrong(reason) => format!("worker {worker}: {reason}"),
-            Problem::Lost(failure) => format!("lost the restored server: {failure:?}"),
-        })?;
+        let matched =
+            matching(&mut client, worker, workers, models).map_err(|problem| match problem {
+                Problem::Wrong(reason) => format!("worker {worker}: {reason}"),
+                Problem::Lost(failure) => format!("lost the restored server: {failure:?}"),
+            })?;
         let matched = matched.iter().map(|model| moments[model.tag].clone());
         found.push(matched.collect());
     }
-    if !common_moment(&found) {
-        return Err("it mixes different moments".to_string());
+    if !common_moment(&found, started, ended) {
+        return Err(
+            "it mixes different moments, or shows one from before or after the backup".to_string(),
+        );
     }
     Ok(())
 }
 
-/// Accounts that add up to 0, and a count of transfers for each worker.
 fn set_up_accounts(server: &Server, workers: usize) {
-    let accounts = (0..ACCOUNTS).map(|i| (format!("{SHARED}account-{i:02}"), "0 0 none"));
-    let counts = (0..workers).map(|i| (format!("{SHARED}transfers-{i:02}"), "0"));
-    let changes = accounts.chain(counts);
-    let changes = changes.map(|(key, value)| (key.into(), Some(Bytes::from(value))));
     let ask = Ask::Update {
         branch: MAIN.to_string(),
         conditions: Vec::new(),
-        changes: changes.collect(),
+        changes: first_accounts(workers),
     };
     let answer = Client::new(&server.address).ask(&ask);
     assert!(matches!(answer, Ok(Answer::Updated(_))), "{answer:?}");

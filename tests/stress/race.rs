@@ -11,6 +11,7 @@ use std::time::Instant;
 use crate::api::{short, Answer, Ask, Failure};
 use crate::model::{Merge, Model, MAIN};
 use crate::resp::Client;
+use crate::worker::Moment;
 
 /// Makes the change in the model, and returns what the answer should be.
 fn apply(ask: &Ask, model: &mut Model) -> Answer {
@@ -129,8 +130,8 @@ pub fn run(address: &str, lanes: Vec<Vec<Ask>>) -> Raced {
 /// The states that explain the answers.
 pub struct Explained {
     /// After some of the requests, but not all that were answered.
-    pub between: Vec<Model>,
-    pub after: Vec<Model>,
+    pub between: Vec<Moment>,
+    pub after: Vec<Moment>,
 }
 
 impl Raced {
@@ -145,7 +146,7 @@ impl Raced {
     }
 
     /// Tries every order that is possible.
-    pub fn explain(&self, before: &Model) -> Explained {
+    pub fn explain(&self, before: &Model, started: Instant) -> Explained {
         let mut found = Explained {
             between: Vec::new(),
             after: Vec::new(),
@@ -184,9 +185,19 @@ impl Raced {
                 open.push((done, model));
             }
             let complete = rest().flatten().all(|sent| sent.answer.is_none());
+            // It can't begin before the last of its requests was sent, and it is over when one of
+            // the others is answered.
+            let sent = self.lanes.iter().zip(&done);
+            let sent = sent.filter_map(|(lane, done)| Some(lane[..*done].last()?.from));
+            let moment = Moment {
+                model,
+                from: sent.max().unwrap_or(started),
+                until: first_answer,
+                is_pending: false,
+            };
             match complete {
-                true => found.after.push(model),
-                false => found.between.push(model),
+                true => found.after.push(moment),
+                false => found.between.push(moment),
             }
         }
         found

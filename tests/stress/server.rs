@@ -7,6 +7,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::api::short;
+
 pub struct Server {
     process: Child,
     /// For Redis clients.
@@ -110,19 +112,21 @@ impl Server {
         Err("the server did not stop within 30 s of SIGTERM".to_string())
     }
 
-    /// The value of a metric, or 0.
-    pub fn metric(&self, name: &str) -> f64 {
+    /// All metrics, as text.
+    pub fn metrics(&self) -> Result<String, String> {
         let read = || {
             let mut stream = TcpStream::connect(&self.http_address)?;
+            let timeout = Some(Duration::from_secs(60));
+            stream.set_read_timeout(timeout)?;
+            stream.set_write_timeout(timeout)?;
             stream
                 .write_all(b"GET /metrics HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")?;
             io::read_to_string(stream)
         };
-        let metrics = read().unwrap_or_default();
-        let mut lines = metrics.lines();
-        lines
-            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
-            .unwrap_or(0.0)
+        match read() {
+            Ok(metrics) if metrics.starts_with("HTTP/1.1 200 ") => Ok(metrics),
+            other => Err(format!("reading the metrics got {}", short(&other, 300))),
+        }
     }
 
     /// Memory in MB, where the system tells.

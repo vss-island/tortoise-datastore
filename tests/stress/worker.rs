@@ -26,6 +26,8 @@ pub struct Moment {
     pub model: Model,
     pub from: Instant,
     pub until: Option<Instant>,
+    /// Whether the request that leads to it still runs, so it may turn out to be wrong.
+    pub is_pending: bool,
 }
 
 /// Oldest first. Holds only the current state, and the one that a running request leads to,
@@ -37,6 +39,7 @@ pub fn moment(model: Model) -> Moment {
         model,
         from: Instant::now(),
         until: None,
+        is_pending: false,
     }
 }
 
@@ -54,6 +57,7 @@ pub struct Worker {
     /// Versions that a key once had in a branch, and never has again.
     old_versions: VecDeque<(String, Text, Text)>,
     written: u64,
+    last_answer: Instant,
     /// The last requests, to show when something is wrong.
     recent: VecDeque<String>,
 }
@@ -132,6 +136,7 @@ impl Worker {
             generation: 0,
             old_versions: VecDeque::new(),
             written: 0,
+            last_answer: Instant::now(),
             recent: VecDeque::new(),
         }
     }
@@ -683,41 +688,35 @@ impl Worker {
         let mut history = shared_history.lock().unwrap();
         let from = Instant::now();
         let raced = race::run(&self.address, lanes);
-        let until = Instant::now();
         for line in raced.describe() {
             self.note(line);
         }
-        let explained = raced.explain(&self.model);
+        let explained = raced.explain(&self.model, from);
         if explained.after.is_empty() {
             return Err("no order of the requests explains the answers".to_string());
         }
+        let after = explained.after.iter().map(|moment| moment.model.clone());
+        let after: Vec<_> = after.collect();
         self.shared.races.fetch_add(1, SeqCst);
         // Which of the versions are still current isn't known.
         self.old_versions.clear();
         if !self.shared.backing_up.load(SeqCst) {
             history.clear();
         } else if let Some(last) = history.last_mut() {
-            last.until = Some(until);
+            // The first of the states between, which is the same, has its end.
+            last.until = Some(from);
         }
-        let between = explained.between.into_iter();
-        history.extend(between.map(|model| Moment {
-            model,
-            from,
-            until: Some(until),
-        }));
-        let after = explained.after.iter().cloned();
-        history.extend(after.map(|model| Moment {
-            model,
-            from,
-            until: None,
-        }));
-        let before_these = history.len() - explained.after.len();
+        history.extend(explained.between);
+        let before_these = history.len();
+        history.extend(explained.after.iter().cloned());
         drop(history);
         if raced.lost {
             // The next server may make a backup before this is done.
-            return self.recover(explained.after);
+            return self.recover(after);
         }
-        self.settle(explained.after)?;
+        // All requests were answered, so this is the same for all states.
+        let from = explained.after[0].from;
+        self.settle(after)?;
         if self.generation == generation {
             // Only one of them was right, and the next request goes on from that one.
             let mut history = shared_history.lock().unwrap();
@@ -726,6 +725,7 @@ impl Worker {
                 model: self.model.clone(),
                 from,
                 until: None,
+                is_pending: false,
             });
         }
         Ok(())
@@ -746,7 +746,12 @@ impl Worker {
 
     /// Finds out which of the states the running server is in.
     fn settle(&mut self, possible: Vec<Model>) -> Checked {
-        match matching(&mut self.client, self.number, possible.clone()) {
+        match matching(
+            &mut self.client,
+            self.number,
+            self.config.workers,
+            possible.clone(),
+        ) {
             Ok(mut found) => {
                 self.model = found.swap_remove(0);
                 Ok(())
@@ -761,7 +766,7 @@ impl Worker {
     /// `at_least` is how many transfers had been seen before this could be the current state.
     fn accounts(&mut self, branch: &str, at_least: u64) -> Result<Option<Accounts>, String> {
         self.note(format!("read the accounts in {branch}"));
-        let accounts = match Accounts::read(&mut self.client, branch) {
+        let accounts = match Accounts::read(&mut self.client, branch, self.config.workers) {
             Ok(accounts) => accounts,
             Err(Problem::Wrong(reason)) => return Err(reason),
             Err(Problem::Lost(_)) => {
@@ -888,6 +893,7 @@ impl Worker {
         let sent = self.client.ask(ask);
         if let (Ok(answer), Some(last)) = (&sent, self.recent.back_mut()) {
             last.push_str(&format!(" -> {}", short(answer, 100)));
+            self.last_answer = Instant::now();
             self.shared.answered(started.elapsed(), ask.is_write());
         }
         sent
@@ -896,7 +902,13 @@ impl Worker {
     /// Sends a request that doesn't change what the model describes.
     fn read(&mut self, ask: Ask, check: impl FnOnce(&mut Model, &Answer) -> Checked) -> Checked {
         match self.send(&ask) {
-            Ok(answer) => check(&mut self.model, &answer),
+            Ok(answer) => {
+                check(&mut self.model, &answer)?;
+                // It may have told versions, which a backup has to show too.
+                let mut history = self.history.lock().unwrap();
+                history.last_mut().unwrap().model = self.model.clone();
+                Ok(())
+            }
             Err(_) => self.recover(vec![self.model.clone()]),
         }
     }
@@ -927,17 +939,25 @@ impl Worker {
                 let old = history.len() - 1;
                 history.drain(..old);
             }
-            history.push(moment(after.clone()));
+            history.push(Moment {
+                is_pending: true,
+                ..moment(after.clone())
+            });
         }
         match self.send(&ask) {
             Ok(answer) => {
                 let mut after = after;
                 let made = check(&self.model, &mut after, &answer)?;
                 let mut history = self.history.lock().unwrap();
-                let current = history.pop().unwrap();
+                let sent = history.pop().unwrap();
                 if made {
                     history.last_mut().unwrap().until = Some(Instant::now());
-                    history.push(current);
+                    // With the versions that the answer told.
+                    history.push(Moment {
+                        model: after.clone(),
+                        is_pending: false,
+                        ..sent
+                    });
                     self.model = after;
                 }
                 Ok(())
@@ -963,17 +983,21 @@ impl Worker {
             "check everything, {} possible states",
             possible.len()
         ));
-        // It has been in that state since before the crash, and a backup may show it already.
-        let from = Instant::now();
+        // It has been in that state since the crash, which was after the last answer. A backup
+        // may show it before this worker notices the crash.
+        let from = self.last_answer;
         loop {
             self.reconnect()?;
             let started = Instant::now();
             // What is left of a transfer isn't part of the model.
             let name = transfer_branch(self.number);
             let found = match self.client.ask(&Ask::Drop { name }) {
-                Ok(Answer::Dropped | Answer::NoBranch) => {
-                    matching(&mut self.client, self.number, possible.clone())
-                }
+                Ok(Answer::Dropped | Answer::NoBranch) => matching(
+                    &mut self.client,
+                    self.number,
+                    self.config.workers,
+                    possible.clone(),
+                ),
                 Ok(other) => return wrong(&other),
                 Err(failure) => Err(Problem::Lost(failure)),
             };
@@ -984,6 +1008,7 @@ impl Worker {
                         model: self.model.clone(),
                         from,
                         until: None,
+                        is_pending: false,
                     }];
                     self.shared.checked(started.elapsed());
                     return Ok(());
@@ -995,8 +1020,9 @@ impl Worker {
     }
 }
 
-/// Finds one moment at which every worker's part was in one of its given states.
-pub fn common_moment(states: &[Vec<Moment>]) -> bool {
+/// Finds one moment during the backup at which every worker's part was in one of its given
+/// states.
+pub fn common_moment(states: &[Vec<Moment>], started: Instant, ended: Instant) -> bool {
     let at = |time: Instant| {
         states.iter().all(|moments| {
             moments
@@ -1004,5 +1030,8 @@ pub fn common_moment(states: &[Vec<Moment>]) -> bool {
                 .any(|m| m.from <= time && m.until.is_none_or(|until| time <= until))
         })
     };
-    states.iter().flatten().any(|moment| at(moment.from))
+    // If there is one, it lasts from when the last of these states could begin.
+    let moments = states.iter().flatten();
+    let mut times = moments.map(|moment| moment.from.max(started));
+    times.any(|time| time <= ended && at(time))
 }

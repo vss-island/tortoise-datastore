@@ -1,13 +1,30 @@
 //! Reads everything a worker owns and compares it with what the worker expects.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::api::{short, Answer, Ask, Failure, Item};
-use crate::model::{changes, hash_of, Bytes, Change, Model, Text, MAIN};
+use crate::model::{changes, hash_of, Bytes, Change, Model, Text, Values, MAIN};
 use crate::resp::Client;
 
 /// Keys that all workers change, and their prefix.
 pub const SHARED: &str = "shared/";
+const ACCOUNTS: usize = 16;
+
+fn account(number: usize) -> Text {
+    format!("{SHARED}account-{number:02}").into()
+}
+
+/// The key that counts the transfers of a worker.
+fn transfers_of(worker: usize) -> Text {
+    format!("{SHARED}transfers-{worker:02}").into()
+}
+
+/// Accounts that add up to 0, and a count of transfers for each worker.
+pub fn first_accounts(workers: usize) -> Vec<(Text, Option<Bytes>)> {
+    let accounts = (0..ACCOUNTS).map(|i| (account(i), Some("0 0 none".into())));
+    let counts = (0..workers).map(|i| (transfers_of(i), Some("0".into())));
+    accounts.chain(counts).collect()
+}
 
 #[derive(Debug)]
 pub enum Problem {
@@ -47,15 +64,19 @@ fn read_all<T>(
     page: impl Fn(Answer) -> Result<(Vec<T>, Option<Text>), Answer>,
 ) -> Result<Vec<T>, Problem> {
     let mut all = Vec::new();
-    let mut start = None;
+    let mut start: Option<Text> = None;
     loop {
-        let ask = ask(start);
+        let ask = ask(start.clone());
         let (items, next) = page(client.ask(&ask)?)
             .map_err(|answer| format!("{ask:?} got {}", short(&answer, 300)))?;
         all.extend(items);
         match next {
-            Some(_) => start = next,
             None => return Ok(all),
+            // Else this would never end.
+            Some(_) if next <= start => {
+                return Err(format!("{ask:?} says that the next page starts at {next:?}").into())
+            }
+            Some(_) => start = next,
         }
     }
 }
@@ -96,7 +117,7 @@ pub struct Accounts {
 }
 
 impl Accounts {
-    pub fn read(client: &mut Client, branch: &str) -> Result<Accounts, Problem> {
+    pub fn read(client: &mut Client, branch: &str, workers: usize) -> Result<Accounts, Problem> {
         let items = read_keys(client, branch, SHARED)?;
         let mut text = String::new();
         let (mut accounts, mut transfers) = (Vec::new(), Vec::new());
@@ -118,11 +139,16 @@ impl Accounts {
             transfers,
             text: text.into(),
         };
+        let accounts = all.accounts.iter().map(|(item, _, _)| &item.key);
+        let transfers = all.transfers.iter().map(|(item, _)| &item.key);
+        let complete = accounts.eq(&(0..ACCOUNTS).map(account).collect::<Vec<_>>())
+            && transfers.eq(&(0..workers).map(transfers_of).collect::<Vec<_>>());
         let balance: i64 = all.accounts.iter().map(|(_, balance, _)| balance).sum();
         let counted: u64 = all.accounts.iter().map(|(_, _, count)| count).sum();
-        if balance != 0 || counted != 2 * all.total() || all.transfers.is_empty() {
+        if !complete || balance != 0 || counted != 2 * all.total() {
             let text = &all.text;
-            let wrong = format!("the shared accounts in {branch} don't add up:\n{text}");
+            let wrong =
+                format!("the shared accounts in {branch} are incomplete or don't add up:\n{text}");
             return Err(wrong.into());
         }
         Ok(all)
@@ -138,6 +164,7 @@ impl Accounts {
 pub fn matching(
     client: &mut Client,
     worker: usize,
+    workers: usize,
     mut possible: Vec<Model>,
 ) -> Result<Vec<Model>, Problem> {
     let mut branches = match client.ask(&Ask::Branches)? {
@@ -161,24 +188,31 @@ pub fn matching(
         let hash = items.iter().fold(0u64, |sum, item| {
             sum.wrapping_add(hash_of(&item.key, &item.value))
         });
-        // Else this would take long for the many states during a backup.
-        let few = possible.len() <= 100;
         keep(&mut possible, |model| {
-            let values = &mut model.branches[name].values;
+            let values = &model.branches[name].values;
             if values.hash() != hash {
                 return Err(format!("in {name}, {}", difference(values, &items)));
             }
-            if few {
+            Ok(())
+        })?;
+        // During a backup there are many states, but most of them know the same about a branch.
+        let mut checked: HashMap<u64, Result<Values, String>> = HashMap::new();
+        keep(&mut possible, |model| {
+            let values = &mut model.branches[name].values;
+            let result = checked.entry(values.versions()).or_insert_with(|| {
+                let mut values = values.clone();
                 for item in &items {
                     values
                         .check_version(&item.key, Some(&item.version))
                         .map_err(|e| format!("in {name}, {e}"))?;
                 }
-            }
+                Ok(values)
+            });
+            *values = result.clone()?;
             Ok(())
         })?;
 
-        let shared = Accounts::read(client, name)?;
+        let shared = Accounts::read(client, name, workers)?;
         let transfers = shared.transfers[worker].1;
         keep(&mut possible, |model| {
             let made = model.transfers;
@@ -236,7 +270,7 @@ fn keep(
     Ok(())
 }
 
-fn difference(expected: &crate::model::Values, found: &[Item]) -> String {
+fn difference(expected: &Values, found: &[Item]) -> String {
     let found: BTreeMap<&str, &Bytes> = found.iter().map(|i| (&*i.key, &i.value)).collect();
     let wanted: BTreeMap<&str, &Bytes> = expected.iter().map(|(k, h)| (&**k, &h.value)).collect();
     let mut keys: Vec<_> = found.keys().chain(wanted.keys()).collect();
