@@ -5,7 +5,7 @@ pub enum DatastoreError {
     #[error("Parsing error")]
     Serde(#[from] serde_json::Error),
 
-    #[error("IO error")]
+    #[error("IO error: {0}")]
     IO(#[from] std::io::Error),
 
     #[error("Join error")]

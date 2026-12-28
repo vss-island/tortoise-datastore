@@ -1,0 +1,133 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// The folder of the data files, and the few of them that are open right now.
+///
+/// Branches with many changes have files of their own, so there can be far more files than
+/// a process may have open. Each is opened again when a read needs it.
+#[derive(Clone)]
+pub struct Folder {
+    pub path: Arc<Path>,
+    pub open_files: Arc<OpenFiles>,
+}
+
+impl Folder {
+    pub fn new(path: &Path, max_open_files: usize) -> Folder {
+        Folder {
+            path: path.into(),
+            open_files: Arc::new(OpenFiles {
+                max: max_open_files.min(allowed_open_files() / 4).max(1),
+                state: Mutex::default(),
+            }),
+        }
+    }
+
+    pub fn path_of(&self, id: u64) -> PathBuf {
+        self.path.join(format!("{}.sst", id))
+    }
+}
+
+/// How many files the system lets this process have open. Connections count too.
+#[cfg(unix)]
+fn allowed_open_files() -> usize {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the call only writes to `limit`, which is valid for the whole call.
+    match unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } {
+        0 => usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX),
+        _ => usize::MAX,
+    }
+}
+
+#[cfg(not(unix))]
+fn allowed_open_files() -> usize {
+    usize::MAX
+}
+
+pub struct OpenFiles {
+    max: usize,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// By number, with the time of the last use.
+    files: HashMap<u64, (Arc<File>, u64)>,
+    /// Goes up by one with each use.
+    now: u64,
+}
+
+impl OpenFiles {
+    /// Opens the file, unless it still is. A read keeps the file open until it drops it, so
+    /// the limit can be exceeded by the number of reads going on.
+    pub fn get(&self, id: u64, path: &Path) -> io::Result<Arc<File>> {
+        if let Some(file) = self.find(id) {
+            return Ok(file);
+        }
+        // Not under the lock, so that other reads can go on meanwhile.
+        let file = Arc::new(File::open(path)?);
+        let mut state = self.state.lock().unwrap();
+        while state.files.len() >= self.max {
+            let oldest = state.files.iter().min_by_key(|(_, (_, used))| *used);
+            let Some(oldest) = oldest.map(|(id, _)| *id) else {
+                break;
+            };
+            state.files.remove(&oldest);
+        }
+        state.now += 1;
+        let now = state.now;
+        state.files.insert(id, (file.clone(), now));
+        Ok(file)
+    }
+
+    fn find(&self, id: u64) -> Option<Arc<File>> {
+        let mut state = self.state.lock().unwrap();
+        state.now += 1;
+        let now = state.now;
+        let (file, used) = state.files.get_mut(&id)?;
+        *used = now;
+        Some(file.clone())
+    }
+
+    pub fn close(&self, id: u64) {
+        self.state.lock().unwrap().files.remove(&id);
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.state.lock().unwrap().files.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closes_the_file_that_was_used_least_recently() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::new(dir.path(), 2);
+        for id in 1..=3 {
+            File::create(folder.path_of(id)).unwrap();
+        }
+        let get = |id| folder.open_files.get(id, &folder.path_of(id));
+        for id in [1, 2, 1, 3] {
+            get(id).unwrap();
+        }
+        assert_eq!(folder.open_files.count(), 2);
+        // Only a file that is still open can be read once it is gone.
+        for id in 1..=3 {
+            std::fs::remove_file(folder.path_of(id)).unwrap();
+        }
+        assert!(get(1).is_ok());
+        assert!(get(2).is_err());
+        assert!(get(3).is_ok());
+        folder.open_files.close(3);
+        assert!(get(3).is_err());
+    }
+}
