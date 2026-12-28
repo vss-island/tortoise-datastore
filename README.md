@@ -31,5 +31,3 @@ Keys and values are UTF-8 text. Percent-encode special characters in keys.
 ```
 
 `next` is null on the last page. Otherwise, send it as `start` to get the next page.
-
-Probe readings are stored under their probe id in the same set of keys, so they show up here too.

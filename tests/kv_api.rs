@@ -4,11 +4,9 @@ use actix_web::{
     web::Data,
     App,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use tempfile::TempDir;
-use tortoise_datastore::{
-    delete_key, get_key, get_probe, put_key, scan_keys, update_probe, LsmEngine,
-};
+use tortoise_datastore::{delete_key, get_key, put_key, scan_keys, LsmEngine};
 
 fn new_store() -> (TempDir, LsmEngine) {
     let dir = tempfile::tempdir().unwrap();
@@ -21,8 +19,6 @@ macro_rules! app {
         init_service(
             App::new()
                 .app_data(Data::new($engine.clone()))
-                .service(update_probe)
-                .service(get_probe)
                 .service(scan_keys)
                 .service(get_key)
                 .service(put_key)
@@ -166,43 +162,4 @@ async fn delete_wins_over_a_timestamp_ahead_of_the_clock() {
     engine.put("k".into(), "new".into()).await.unwrap();
     let record = engine.get("k".into()).await.unwrap().unwrap();
     assert_eq!(record.value.as_deref(), Some("new"));
-}
-
-#[actix_web::test]
-async fn probe_routes_still_work_and_probes_can_be_deleted() {
-    let (_dir, engine) = new_store();
-    let app = app!(engine);
-    let payload = json!({
-        "probeId": "p1", "eventId": "e1", "messageType": "spaceCartography",
-        "eventTransmissionTime": 1000,
-        "messageData": [{
-            "measureName": "n", "measureCode": "SCSED", "measureUnit": "u", "measureValue": "1",
-            "measureValueDescription": "d", "measureType": "t", "componentReading": "2"
-        }]
-    });
-    let request = TestRequest::put()
-        .uri("/probe/p1/event/e1")
-        .set_json(&payload)
-        .to_request();
-    assert_eq!(call_service(&app, request).await.status(), StatusCode::OK);
-
-    let response = send!(app, get, "/probe/p1/latest");
-    let body: Value = read_body_json(response).await;
-    assert_eq!(body["eventId"], "e1");
-    assert_eq!(body["eventTransmissionTime"], 1000);
-
-    assert_eq!(
-        send!(app, delete, "/kv/p1").status(),
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        send!(app, get, "/probe/p1/latest").status(),
-        StatusCode::NOT_FOUND
-    );
-
-    send!(app, put, "/kv/p2", "not a probe");
-    assert_eq!(
-        send!(app, get, "/probe/p2/latest").status(),
-        StatusCode::NOT_FOUND
-    );
 }

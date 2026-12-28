@@ -350,7 +350,8 @@ fn next_timestamp(current: Option<&Record>) -> u128 {
         .expect("Time went backwards")
         .as_millis();
     match current {
-        // Probe timestamps come from clients, so the current one can be ahead of our clock.
+        // The current one can be ahead of our clock if the clock was set back, or if an
+        // older version stored it with a timestamp from the client.
         Some(record) => now.max(record.timestamp.saturating_add(1)),
         None => now,
     }

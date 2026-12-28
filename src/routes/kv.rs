@@ -143,7 +143,33 @@ fn internal_error(e: DatastoreError) -> HttpResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::prefix_end;
+    use super::*;
+    use actix_web::{
+        http::StatusCode,
+        test::{call_service, init_service, TestRequest},
+        App,
+    };
+
+    #[actix_web::test]
+    async fn reports_a_write_that_could_not_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::with_unwritable_log(dir.path());
+        let app = init_service(
+            App::new()
+                .app_data(web::Data::new(engine.clone()))
+                .service(put_key),
+        )
+        .await;
+        let request = TestRequest::put()
+            .uri("/kv/a")
+            .set_payload("v")
+            .to_request();
+        assert_eq!(
+            call_service(&app, request).await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(engine.get("a".to_string()).await.unwrap().is_none());
+    }
 
     #[test]
     fn prefix_end_is_just_past_the_prefix() {
