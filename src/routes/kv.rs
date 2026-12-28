@@ -12,7 +12,7 @@ use super::{error_response, updates};
 use crate::auth::{Access, AccessError, Caller};
 use crate::datastore::key_range;
 use crate::error::DatastoreError;
-use crate::{BranchName, PageLimit, Updated, Version};
+use crate::{BranchName, PageLimit, Updated, Value, Version};
 
 /// The branch in the request path, or the main branch if the path has none.
 pub struct BranchPath {
@@ -92,7 +92,7 @@ pub struct ScanQuery {
 #[derive(Debug, Serialize)]
 struct ScanItem {
     key: String,
-    value: String,
+    value: Value,
     version: Option<Version>,
 }
 
@@ -108,8 +108,11 @@ pub async fn get_key(caller: Caller, path: KeyPath) -> Result<HttpResponse, Acce
     Ok(match caller.branch(&branch, Access::Read)?.get(key).await {
         Ok(record) => match record.and_then(|record| Some((record.version(), record.value?))) {
             Some((version, value)) => updates::with_version(HttpResponse::Ok(), version)
-                .content_type("text/plain; charset=utf-8")
-                .body(value),
+                .content_type(match value.as_text() {
+                    Some(_) => "text/plain; charset=utf-8",
+                    None => "application/octet-stream",
+                })
+                .body(value.into_bytes()),
             None => HttpResponse::NotFound().body("Key not found"),
         },
         Err(e) => error_response(e),
@@ -124,11 +127,7 @@ pub async fn put_key(
 ) -> Result<HttpResponse, AccessError> {
     let KeyPath { branch, key } = path;
     let branch = caller.branch(&branch, Access::Write)?;
-    let value = match String::from_utf8(body.to_vec()) {
-        Ok(value) => value,
-        Err(_) => return Ok(HttpResponse::BadRequest().body("The value must be UTF-8 text")),
-    };
-    let update = match updates::single(&request, key, Some(value)) {
+    let update = match updates::single(&request, key, Some(body[..].into())) {
         Ok(update) => update,
         Err(response) => return Ok(response),
     };

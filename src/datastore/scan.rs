@@ -55,7 +55,7 @@ mod tests {
     fn record(key: &str, value: Option<&str>, timestamp: u128) -> Record {
         Record {
             key: key.to_string(),
-            value: value.map(str::to_string),
+            value: value.map(Into::into),
             timestamp,
         }
     }

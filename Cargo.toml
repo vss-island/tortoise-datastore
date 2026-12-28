@@ -26,6 +26,7 @@ tokio-openssl = "0.6"
 percent-encoding = "2.1"
 rand = "0.8.4"
 rlimit = "0.10"
+base64 = "0.22"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

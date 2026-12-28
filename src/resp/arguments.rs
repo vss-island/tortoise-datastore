@@ -5,7 +5,7 @@ use bytes::Bytes;
 use super::reply::Failure;
 use crate::error::DatastoreError;
 use crate::limits::{MAX_KEY_LEN, MAX_VALUE_LEN};
-use crate::BranchName;
+use crate::{BranchName, Value};
 
 pub struct Arguments {
     command: &'static str,
@@ -41,12 +41,16 @@ impl Arguments {
         }
     }
 
+    fn bytes(&mut self) -> Result<Bytes, Failure> {
+        self.rest.next().ok_or_else(|| self.wrong_number())
+    }
+
     pub fn text(&mut self) -> Result<String, Failure> {
-        let bytes = self.rest.next().ok_or_else(|| self.wrong_number())?;
+        let bytes = self.bytes()?;
         // Copied, because this may be kept, and the bytes can be part of a larger buffer.
-        std::str::from_utf8(&bytes).map(str::to_string).map_err(|_| {
-            Failure::new("Keys, values and options must be UTF-8 text. Encode binary data, for example as Base64")
-        })
+        std::str::from_utf8(&bytes)
+            .map(str::to_string)
+            .map_err(|_| Failure::new("Keys and options must be UTF-8 text"))
     }
 
     /// The name of an option in upper case, or `None` after the last argument.
@@ -78,14 +82,15 @@ impl Arguments {
         Ok(key)
     }
 
-    pub fn value(&mut self) -> Result<String, Failure> {
-        let value = self.text()?;
+    pub fn value(&mut self) -> Result<Value, Failure> {
+        let value = self.bytes()?;
         if value.len() > MAX_VALUE_LEN {
             return Err(Failure::new(format!(
                 "Values can have up to {MAX_VALUE_LEN} bytes"
             )));
         }
-        Ok(value)
+        // Copied for the same reason as text.
+        Ok(Value::from(&value[..]))
     }
 
     /// All other arguments as keys, of which there must be at least one.

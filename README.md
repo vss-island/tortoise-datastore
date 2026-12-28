@@ -36,7 +36,7 @@ curl -X DELETE http://127.0.0.1:8088/kv/user:1
 | `GET /kv` | Lists keys and values in key order. |
 | `POST /kv` | [Changes several keys at once](#change-several-keys-at-once). |
 
-Keys and values are UTF-8 text, and anything else gets a 400. Percent-encode special characters in keys. A value can be up to 256 KiB (262,144 bytes), and a larger one gets a 413.
+Keys are UTF-8 text, and anything else gets a 400. Percent-encode special characters in keys. A value can hold any bytes. In JSON, one that isn't UTF-8 text is an object like `{"base64": "/w=="}` instead of a string. A value can be up to 256 KiB (262,144 bytes), and a larger one gets a 413.
 
 `GET /kv` accepts these query parameters, all optional:
 
@@ -174,7 +174,7 @@ The user in the address is the branch that commands work on. Without one it is `
 | `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` | Transactions, with the commands above, and with `KV.GET` and `KV.SCAN` if nothing is written. If any command in one is refused, none of them runs. A watched key that didn't exist, and was made and deleted again, counts as unchanged. |
 | `AUTH`, `HELLO`, `PING`, `ECHO`, `SELECT 0`, `RESET`, `QUIT`, `INFO`, `CLIENT`, `COMMAND` | As far as clients need them to connect. |
 
-Any other command or option is an error, never ignored. Keys and values must be UTF-8 text. A key can have up to 16 KiB, and a value up to 4 MiB. An update or a transaction can have up to 1,000 keys, and also 4 MiB in total.
+Any other command or option is an error, never ignored. Keys must be UTF-8 text, and values can hold any bytes. A key can have up to 16 KiB, and a value up to 4 MiB. An update or a transaction can have up to 1,000 keys, and also 4 MiB in total.
 
 ### Tortoise's own commands
 

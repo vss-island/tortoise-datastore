@@ -2,8 +2,8 @@ use crate::Result;
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub trait Operations {
-    fn get(key: String) -> Result<Option<String>>;
-    fn set(&mut self, key: String, value: String) -> Result<()>;
+    fn get(key: String) -> Result<Option<Value>>;
+    fn set(&mut self, key: String, value: Value) -> Result<()>;
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -11,7 +11,7 @@ pub struct Record {
     pub key: String,
     /// `None` marks the key as deleted. It is stored as `"value":null`.
     #[serde(deserialize_with = "required")]
-    pub value: Option<String>,
+    pub value: Option<Value>,
     pub timestamp: u128,
 }
 
@@ -44,6 +44,7 @@ mod scan;
 mod table;
 mod tables;
 mod update;
+mod value;
 mod wal;
 
 pub use self::backup::{check_store, Checked};
@@ -52,6 +53,7 @@ pub use self::lsm::{Branch, Conflict, LsmEngine, Merged, OnConflict, Options, Sn
 pub use self::name::BranchName;
 pub use self::page::{first_page, key_range, Page, PageLimit};
 pub use self::update::{Expected, KeyVersion, Update, Updated, Version};
+pub use self::value::Value;
 
 #[cfg(test)]
 mod tests {
@@ -61,7 +63,7 @@ mod tests {
     fn existing_log_lines_still_parse_and_serialize_unchanged() {
         let line = r#"{"key":"k","value":"v","timestamp":5}"#;
         let record: Record = serde_json::from_str(line).unwrap();
-        assert_eq!(record.value.as_deref(), Some("v"));
+        assert_eq!(record.value, Some("v".into()));
         assert_eq!(serde_json::to_string(&record).unwrap(), line);
     }
 
