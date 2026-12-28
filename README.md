@@ -34,6 +34,7 @@ curl -X DELETE http://127.0.0.1:8088/kv/user:1
 | `GET /kv/{key}` | Returns the value, or 404. |
 | `DELETE /kv/{key}` | Returns 204 once the delete is saved to disk, or 404 if the key doesn't exist. |
 | `GET /kv` | Lists keys and values in key order. |
+| `POST /kv` | [Changes several keys at once](#change-several-keys-at-once). |
 
 Keys and values are UTF-8 text, and anything else gets a 400. Percent-encode special characters in keys. A value can be up to 256 KiB (262,144 bytes), and a larger one gets a 413.
 
@@ -45,10 +46,63 @@ Keys and values are UTF-8 text, and anything else gets a 400. Percent-encode spe
 - `limit`: how many to return, from 1 to 1000. The default is 100.
 
 ```json
-{"items": [{"key": "user:1", "value": "Ada"}], "next": "user:2"}
+{"items": [{"key": "user:1", "value": "Ada", "version": "1a2be031368-3df5cf7e"}], "next": "user:2"}
 ```
 
 `next` is null on the last page. Otherwise, send it as `start` to get the next page. A page also ends once its keys and values reach 4 MiB, so it can hold fewer items than `limit` even if more follow.
+
+## Safe updates
+
+When several agents work on the same keys, one can overwrite what another just wrote. These requests prevent that. They work the same way on every branch.
+
+### Change a key only if nobody else did
+
+Every write gives a key a new version. Reading a key returns its version in the `ETag` header, and so does storing it. Send that back in `If-Match`:
+
+```sh
+curl -i http://127.0.0.1:8088/kv/user:1
+curl -X PUT http://127.0.0.1:8088/kv/user:1 -H 'If-Match: "1a2be031368-3df5cf7e"' -d 'Ada Lovelace'
+```
+
+If the key was written or deleted in the meantime, nothing changes and you get a 412. Read the key again and decide what to do.
+
+| Header on `PUT` or `DELETE` | The change is made only if the key |
+| --- | --- |
+| `If-Match: "{version}"` | still has this version. |
+| `If-Match: *` | exists. |
+| `If-None-Match: *` | doesn't exist. |
+
+Anything else in these headers gets a 400.
+
+### Change several keys at once
+
+`POST /kv` makes all of its changes or none, even if the server crashes. No other request sees only some of them.
+
+```sh
+curl http://127.0.0.1:8088/kv -d '{
+  "if": [{"key": "stock", "version": "1a2be031368-1ad5be0d"}, {"key": "order:7", "version": null}],
+  "changes": [{"key": "stock", "value": "2"}, {"key": "order:7", "value": "1 book"}, {"key": "cart:7", "value": null}]
+}'
+```
+
+- `changes`: the new value of each key, or null to delete it. A key can only be listed once.
+- `if`: optional. The version that each of these keys must still have, or null if it must not exist. They can be keys that you only read.
+
+It returns the new version of every changed key, or null for the deleted ones:
+
+```json
+{"items": [{"key": "stock", "version": "1a2be03138c-1ad5be0d"}, {"key": "order:7", "version": "1a2be03138c-8cdc1683"}, {"key": "cart:7", "version": null}]}
+```
+
+If a condition doesn't hold, nothing changes and you get a 412 with the current versions of the keys that are in the way:
+
+```json
+{"refused": [{"key": "stock", "version": "1a2be0312f0-6dd28e9b"}]}
+```
+
+An update can have up to 1,000 changes and 1,000 conditions, keys of up to 16 KiB, and 256 KiB in total. For more than that, make the changes in a branch and merge it, which is also all or nothing.
+
+If you get no answer or a 500, the change may still have been saved, and sending it again can then get a 412. Read the keys to find out.
 
 ## Branches
 

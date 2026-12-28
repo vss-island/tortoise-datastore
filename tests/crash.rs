@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tortoise_datastore::{LsmEngine, Merged, OnConflict, Options};
+use tortoise_datastore::{Expected, LsmEngine, Merged, OnConflict, Options, Update, Updated};
 
 const DIR_VARIABLE: &str = "TORTOISE_CRASH_TEST_DIR";
 const ROUND_VARIABLE: &str = "TORTOISE_CRASH_TEST_ROUND";
@@ -43,8 +43,15 @@ async fn crash_test_writer() {
     }
 }
 
-/// Runs the writer, kills it after `run_for`, and returns what it confirmed.
-fn write_until_killed(writer: &str, dir: &Path, round: usize, run_for: Duration) -> Vec<String> {
+/// Runs the writer and returns what it confirmed. Kills it after `run_for`, but on a slow
+/// machine not before it has confirmed `at_least` this many things, or the test proves little.
+fn write_until_killed(
+    writer: &str,
+    dir: &Path,
+    round: usize,
+    run_for: Duration,
+    at_least: usize,
+) -> Vec<String> {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", writer, "--nocapture"])
         .env(DIR_VARIABLE, dir)
@@ -59,7 +66,7 @@ fn write_until_killed(writer: &str, dir: &Path, round: usize, run_for: Duration)
         if let Some(key) = line.unwrap().strip_prefix("confirmed ") {
             confirmed.push(key.to_string());
             let deadline = *deadline.get_or_insert_with(|| Instant::now() + run_for);
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline && confirmed.len() >= at_least {
                 // SIGKILL. Keep reading, to collect what was confirmed before it.
                 let _ = child.kill();
             }
@@ -86,7 +93,7 @@ async fn confirmed_writes_survive_a_kill() {
     for round in 0..ROUNDS {
         // Different lengths, so the kills land at different points.
         let run_for = Duration::from_millis(100 + 37 * round as u64);
-        let keys = write_until_killed("crash_test_writer", dir.path(), round, run_for);
+        let keys = write_until_killed("crash_test_writer", dir.path(), round, run_for, 600);
         assert!(!keys.is_empty(), "round {} confirmed nothing", round);
 
         let engine = LsmEngine::open(dir.path()).unwrap();
@@ -164,7 +171,7 @@ async fn branches_survive_a_kill() {
     let mut confirmed: Vec<(String, String)> = Vec::new();
     for round in 0..ROUNDS / 2 {
         let run_for = Duration::from_millis(100 + 37 * round as u64);
-        let lines = write_until_killed("crash_test_brancher", dir.path(), round, run_for);
+        let lines = write_until_killed("crash_test_brancher", dir.path(), round, run_for, 500);
         assert!(!lines.is_empty(), "round {} confirmed nothing", round);
         confirmed.extend(lines.iter().map(|line| {
             let (what, name) = line.split_once(' ').unwrap();
@@ -210,4 +217,77 @@ async fn count_keys(engine: &LsmEngine, branch: &str) -> HashMap<String, usize> 
         *counts.entry(name).or_default() += 1;
     }
     counts
+}
+
+/// Not a test by itself: `updates_survive_a_kill_whole` runs it in a new process.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs as the child process of the crash test"]
+async fn crash_test_updater() {
+    let dir = std::env::var(DIR_VARIABLE).expect("started by the crash test");
+    let engine = open_small(dir);
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let main = engine.main();
+            tokio::spawn(async move {
+                let keys: Vec<_> = (0..KEYS_PER_BRANCH)
+                    .map(|k| format!("{}/{}", writer, k))
+                    .collect();
+                // Goes on from where the last round was killed.
+                let found = main.get(keys[0].clone()).await.unwrap();
+                let mut expected = found
+                    .as_ref()
+                    .and_then(|record| record.version())
+                    .map_or(Expected::Missing, Expected::Version);
+                let last = found.map_or(0, |r| r.value.unwrap().parse::<u64>().unwrap());
+                for i in last + 1.. {
+                    let update = Update {
+                        conditions: vec![(keys[0].clone(), expected)],
+                        changes: keys
+                            .iter()
+                            .map(|key| (key.clone(), Some(i.to_string())))
+                            .collect(),
+                    };
+                    let updated = main.update(update).await.unwrap();
+                    let Updated::Done { versions, .. } = updated else {
+                        panic!("nobody else writes these keys: {:?}", updated);
+                    };
+                    confirm(format!("{} {}", writer, i));
+                    expected = Expected::Version(versions[0].version.unwrap());
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn updates_survive_a_kill_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut confirmed: HashMap<String, u64> = HashMap::new();
+    for round in 0..ROUNDS / 2 {
+        let run_for = Duration::from_millis(100 + 37 * round as u64);
+        let lines = write_until_killed("crash_test_updater", dir.path(), round, run_for, 100);
+        assert!(!lines.is_empty(), "round {} confirmed nothing", round);
+        for line in lines {
+            let (writer, i) = line.split_once(' ').unwrap();
+            let last = confirmed.entry(writer.to_string()).or_default();
+            *last = (*last).max(i.parse().unwrap());
+        }
+
+        let main = open_small(dir.path()).main();
+        for (writer, last) in &confirmed {
+            let mut found = HashSet::new();
+            for k in 0..KEYS_PER_BRANCH {
+                let record = main.get(format!("{}/{}", writer, k)).await.unwrap();
+                found.insert(record.unwrap().value.unwrap().parse::<u64>().unwrap());
+            }
+            assert_eq!(found.len(), 1, "half of an update by {}", writer);
+            assert!(found.iter().all(|i| i >= last), "lost one by {}", writer);
+        }
+    }
+    let count: u64 = confirmed.values().sum();
+    assert!(count > 200, "only {} updates", count);
+    println!("{} confirmed updates, none lost or split", count);
 }

@@ -3,6 +3,7 @@ mod branches;
 mod kv;
 mod operations;
 mod tokens;
+mod updates;
 
 use actix_web::{web, HttpResponse};
 use tracing::error;
@@ -18,7 +19,11 @@ pub fn configure(config: &mut web::ServiceConfig) {
     // that is given the address of a branch can't change another one by mistake.
     for prefix in ["", "/branches/{branch}"] {
         config
-            .route(&format!("{prefix}/kv"), web::get().to(kv::scan_keys))
+            .service(
+                web::resource(format!("{prefix}/kv"))
+                    .route(web::get().to(kv::scan_keys))
+                    .route(web::post().to(updates::update)),
+            )
             .service(
                 web::resource(format!("{prefix}/kv/{{key:.+}}"))
                     .route(web::get().to(kv::get_key))
@@ -59,9 +64,11 @@ fn error_response(e: DatastoreError) -> HttpResponse {
         DatastoreError::BranchExists(_)
         | DatastoreError::NoParent(_)
         | DatastoreError::NoAdminToken => HttpResponse::Conflict(),
-        DatastoreError::MainBranch | DatastoreError::BranchName | DatastoreError::TokenLifetime => {
-            HttpResponse::BadRequest()
-        }
+        DatastoreError::MainBranch
+        | DatastoreError::BranchName
+        | DatastoreError::TokenLifetime
+        | DatastoreError::InvalidVersion
+        | DatastoreError::RepeatedKey(_) => HttpResponse::BadRequest(),
         _ => {
             error!("Datastore error: {}", e);
             return HttpResponse::InternalServerError().body("Datastore error");

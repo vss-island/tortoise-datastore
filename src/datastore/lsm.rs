@@ -19,6 +19,7 @@ use super::tables::{
     clear_unused_files, has_guard, merge_files, open_unbranched, remove_temporary_files,
     write_guard, write_table, DataFile,
 };
+use super::update::{KeyVersion, Update, Updated};
 use super::wal::{add_line, sync_parent_dir, Entry, Wal, MAIN};
 use crate::datastore::Record;
 use crate::error::DatastoreError;
@@ -121,13 +122,10 @@ impl Drop for WriterHandle {
 type Answer<T> = oneshot::Sender<Result<T>>;
 
 enum Command {
-    /// Sets the key, or deletes it if there is no value. Answers whether anything changed:
-    /// deleting does nothing if the key holds no live value.
-    Write {
+    Update {
         branch: String,
-        key: String,
-        value: Option<String>,
-        answer: Answer<bool>,
+        update: Update,
+        answer: Answer<Updated>,
     },
     Create {
         name: String,
@@ -405,13 +403,27 @@ impl Branch {
         self.write(key, None).await
     }
 
+    /// Whether anything changed: deleting does nothing if the key holds no live value.
     async fn write(&self, key: String, value: Option<String>) -> Result<bool> {
+        let update = Update {
+            changes: vec![(key, value)],
+            ..Update::default()
+        };
+        let updated = self.update(update).await?;
+        Ok(matches!(updated, Updated::Done { written: 1.., .. }))
+    }
+
+    /// Makes all changes of the update or, if one of its conditions doesn't hold, none. No
+    /// read sees only some of them, and a crash never leaves only some. Nothing else can
+    /// change the branch between checking the conditions and making the changes. Errors are
+    /// the same as for `LsmEngine::put`.
+    pub async fn update(&self, update: Update) -> Result<Updated> {
+        update.check()?;
         let branch = self.name.clone();
         self.engine
-            .send(|answer| Command::Write {
+            .send(|answer| Command::Update {
                 branch,
-                key,
-                value,
+                update,
                 answer,
             })
             .await
@@ -607,13 +619,12 @@ impl Writer {
     /// Later commands in a batch see the changes of the earlier ones.
     fn run_command(&mut self, command: Command, batch: &mut Batch) {
         match command {
-            Command::Write {
+            Command::Update {
                 branch,
-                key,
-                value,
+                update,
                 answer,
             } => {
-                let outcome = write(batch, &branch, key, value);
+                let outcome = apply_update(batch, &branch, update);
                 batch.answer(answer, outcome);
             }
             Command::Create {
@@ -823,18 +834,39 @@ fn elapsed(started: Instant) -> f64 {
 
 type Outcome<T> = Result<(T, Option<Entry>)>;
 
-fn write(batch: &mut Batch, branch: &str, key: String, value: Option<String>) -> Outcome<bool> {
+fn apply_update(batch: &mut Batch, branch: &str, update: Update) -> Outcome<Updated> {
     let branch = batch.branches.find(branch)?.clone();
-    let record = next_record(&branch.state, key, value)?;
-    let Some(record) = record else {
-        return Ok((false, None));
-    };
-    batch.written.push(branch.id);
-    let entry = Entry::Write {
-        branch: branch.id,
-        records: vec![record],
-    };
-    Ok((true, Some(entry)))
+    let mut refused = Vec::new();
+    for (key, expected) in update.conditions {
+        let version = branch.state.get(&key)?.and_then(|r| r.version());
+        if !expected.holds(version) {
+            refused.push(KeyVersion { key, version });
+        }
+    }
+    if !refused.is_empty() {
+        // Not an error, because those are sent at once. This may depend on an earlier change
+        // in the batch, so it has to wait until that is saved.
+        return Ok((Updated::Refused(refused), None));
+    }
+
+    let mut versions = Vec::with_capacity(update.changes.len());
+    let mut records = Vec::with_capacity(update.changes.len());
+    for (key, value) in update.changes {
+        let record = next_record(&branch.state, key.clone(), value)?;
+        let version = record.as_ref().and_then(Record::version);
+        versions.push(KeyVersion { key, version });
+        records.extend(record);
+    }
+    let written = records.len();
+    let entry = (written > 0).then(|| {
+        batch.written.push(branch.id);
+        // One entry, so that a crash can't split the update.
+        Entry::Write {
+            branch: branch.id,
+            records,
+        }
+    });
+    Ok((Updated::Done { versions, written }, entry))
 }
 
 fn create(batch: &Batch, name: String, parent: &str) -> Outcome<()> {
@@ -927,7 +959,8 @@ fn next_timestamp(current: Option<&Record>) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use crate::datastore::{Expected, Version};
+    use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
     use std::collections::BTreeMap;
 
     const RECOVER: Options = Options {
@@ -1323,7 +1356,7 @@ mod tests {
         let branch = engine.branch(&name);
         let values = &mut model.get_mut(&name).unwrap().values;
         match rng.gen_range(0..100) {
-            0..=69 => {
+            0..=49 => {
                 let key = format!("k{:02}", rng.gen_range(0..60));
                 if rng.gen_bool(0.25) {
                     let existed = values.remove(&key).is_some();
@@ -1333,6 +1366,46 @@ mod tests {
                     let value = "v".repeat(rng.gen_range(0..4));
                     values.insert(key.clone(), value.clone());
                     branch.put(key, value).await.unwrap();
+                }
+            }
+            50..=69 => {
+                let mut update = Update::default();
+                let mut result = values.clone();
+                let mut holds = true;
+                let mut keys: Vec<String> = (0..60).map(|i| format!("k{:02}", i)).collect();
+                keys.shuffle(rng);
+                for key in keys.drain(..rng.gen_range(0..3)) {
+                    let version = branch.get(key.clone()).await.unwrap();
+                    let version = version.and_then(|record| record.version());
+                    let expected = match (rng.gen_range(0..8), version) {
+                        (0, _) => Expected::Missing,
+                        (1, _) => Expected::Exists,
+                        (_, Some(version)) => Expected::Version(version),
+                        (_, None) => Expected::Missing,
+                    };
+                    holds &= match expected {
+                        Expected::Missing => version.is_none(),
+                        _ => version.is_some(),
+                    };
+                    update.conditions.push((key, expected));
+                }
+                let mut written = 0;
+                for key in keys.drain(..rng.gen_range(0..12)) {
+                    let value = rng.gen_bool(0.7).then(|| "v".repeat(rng.gen_range(0..4)));
+                    let old = match &value {
+                        Some(value) => result.insert(key.clone(), value.clone()),
+                        None => result.remove(&key),
+                    };
+                    written += usize::from(value.is_some() || old.is_some());
+                    update.changes.push((key, value));
+                }
+                match branch.update(update).await.unwrap() {
+                    Updated::Done { written: count, .. } => {
+                        assert!(holds);
+                        assert_eq!(count, written);
+                        *values = result;
+                    }
+                    Updated::Refused(_) => assert!(!holds),
                 }
             }
             70..=81 => {
@@ -1741,6 +1814,141 @@ mod tests {
         assert_eq!(results.7.unwrap(), Merged::Done(1));
         assert!(!results.8.unwrap());
         assert_eq!(read(&engine, "k").await, None);
+    }
+
+    fn set(key: &str, value: &str) -> (String, Option<String>) {
+        (key.to_string(), Some(value.to_string()))
+    }
+
+    async fn version(branch: &Branch, key: &str) -> Option<Version> {
+        branch.get(key.to_string()).await.unwrap()?.version()
+    }
+
+    #[tokio::test]
+    async fn updates_change_all_keys_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        let branch = engine.main().create_branch("b").await.unwrap();
+        for branch in [engine.main(), branch] {
+            branch.put("a".into(), "1".into()).await.unwrap();
+            let read = version(&branch, "a").await.unwrap();
+            let update = Update {
+                conditions: vec![
+                    ("a".into(), Expected::Version(read)),
+                    ("b".into(), Expected::Missing),
+                ],
+                changes: vec![set("a", "1"), set("b", "2"), ("none".into(), None)],
+            };
+            let updated = branch.update(update.clone()).await.unwrap();
+            let Updated::Done { versions, written } = updated else {
+                panic!("{updated:?}");
+            };
+            assert_eq!(written, 2);
+            for found in &versions {
+                assert_eq!(found.version, version(&branch, &found.key).await);
+            }
+            // The value of `a` is the same, but it was written since.
+            assert_ne!(versions[0].version, Some(read));
+            assert_eq!(versions[2].version, None);
+            let refused = branch.update(update).await.unwrap();
+            assert_eq!(refused, Updated::Refused(versions[..2].to_vec()));
+
+            // Deleting and writing the same value again doesn't bring the version back.
+            branch.delete("a".into()).await.unwrap();
+            branch.put("a".into(), "1".into()).await.unwrap();
+            let now = version(&branch, "a").await;
+            assert!(now.is_some() && now != versions[0].version);
+        }
+        let repeated = Update {
+            conditions: Vec::new(),
+            changes: vec![set("a", "x"), set("a", "y")],
+        };
+        let result = engine.main().update(repeated).await;
+        assert!(matches!(result, Err(DatastoreError::RepeatedKey(_))));
+        assert_eq!(read(&engine, "a").await.as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn versions_stay_the_same_across_flushes_restarts_and_new_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        engine.put("a".into(), "1".into()).await.unwrap();
+        let first = version(&engine.main(), "a").await;
+        write_keys(&engine, 200).await;
+        engine.settle().await;
+        assert_eq!(version(&engine.main(), "a").await, first);
+        drop(engine);
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        assert_eq!(version(&engine.main(), "a").await, first);
+
+        // A merge that doesn't change a key leaves its version alone too.
+        let branch = engine.main().create_branch("b").await.unwrap();
+        assert_eq!(version(&branch, "a").await, first);
+        branch.put("other".into(), "1".into()).await.unwrap();
+        branch.merge(OnConflict::Fail).await.unwrap();
+        assert_eq!(version(&engine.main(), "a").await, first);
+        branch.put("a".into(), "2".into()).await.unwrap();
+        branch.merge(OnConflict::Fail).await.unwrap();
+        assert_ne!(version(&engine.main(), "a").await, first);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn conditional_updates_lose_no_increments() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        let counters = ["x", "y"];
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let main = engine.main();
+                tokio::spawn(async move {
+                    let mut done = 0;
+                    while done < 25 {
+                        let mut update = Update::default();
+                        for key in counters {
+                            let found = main.get(key.into()).await.unwrap();
+                            let expected = found
+                                .as_ref()
+                                .and_then(Record::version)
+                                .map_or(Expected::Missing, Expected::Version);
+                            let count = found.map_or(0, |r| r.value.unwrap().parse().unwrap());
+                            update.conditions.push((key.into(), expected));
+                            update.changes.push(set(key, &(count + 1u32).to_string()));
+                        }
+                        let updated = main.update(update).await.unwrap();
+                        done += usize::from(matches!(updated, Updated::Done { .. }));
+                        // Reads never see half of an update.
+                        let all = main
+                            .scan(Bound::Included("x".into()), Bound::Unbounded, 2)
+                            .await
+                            .unwrap();
+                        assert_eq!(all[0].value, all[1].value);
+                    }
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        for key in counters {
+            assert_eq!(read(&engine, key).await.as_deref(), Some("400"));
+        }
+    }
+
+    /// Refusing because of a change that then can't be saved would be wrong.
+    #[tokio::test]
+    async fn an_update_is_not_refused_because_of_an_unsaved_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::with_unwritable_log(dir.path());
+        let main = engine.main();
+        let update = Update {
+            conditions: vec![("k".into(), Expected::Missing)],
+            changes: vec![set("k", "second")],
+        };
+        // Hands both over before the writer can answer either, so that they mostly share a
+        // batch. In one of their own, each fails too.
+        let (first, second) =
+            tokio::join!(main.put("k".into(), "first".into()), main.update(update));
+        assert!(first.is_err() && second.is_err());
     }
 
     #[tokio::test]

@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::future::{ready, Ready};
 use std::ops::Bound;
 
-use super::error_response;
+use super::{error_response, updates};
 use crate::auth::{Access, AccessError, Caller};
-use crate::PageLimit;
+use crate::{PageLimit, Updated, Version};
 
 const DEFAULT_SCAN_LIMIT: usize = 100;
 const MAX_SCAN_LIMIT: usize = 1000;
@@ -68,6 +68,7 @@ pub struct ScanQuery {
 struct ScanItem {
     key: String,
     value: String,
+    version: Option<Version>,
 }
 
 #[derive(Debug, Serialize)]
@@ -80,8 +81,8 @@ struct ScanResponse {
 pub async fn get_key(caller: Caller, path: KeyPath) -> Result<HttpResponse, AccessError> {
     let KeyPath { branch, key } = path;
     Ok(match caller.branch(&branch, Access::Read)?.get(key).await {
-        Ok(record) => match record.and_then(|record| record.value) {
-            Some(value) => HttpResponse::Ok()
+        Ok(record) => match record.and_then(|record| Some((record.version(), record.value?))) {
+            Some((version, value)) => updates::with_version(HttpResponse::Ok(), version)
                 .content_type("text/plain; charset=utf-8")
                 .body(value),
             None => HttpResponse::NotFound().body("Key not found"),
@@ -93,6 +94,7 @@ pub async fn get_key(caller: Caller, path: KeyPath) -> Result<HttpResponse, Acce
 pub async fn put_key(
     caller: Caller,
     path: KeyPath,
+    request: HttpRequest,
     body: Bytes,
 ) -> Result<HttpResponse, AccessError> {
     let KeyPath { branch, key } = path;
@@ -101,18 +103,35 @@ pub async fn put_key(
         Ok(value) => value,
         Err(_) => return Ok(HttpResponse::BadRequest().body("The value must be UTF-8 text")),
     };
-    Ok(match branch.put(key, value).await {
-        Ok(()) => HttpResponse::NoContent().finish(),
+    let update = match updates::single(&request, key, Some(value)) {
+        Ok(update) => update,
+        Err(response) => return Ok(response),
+    };
+    Ok(match branch.update(update).await {
+        Ok(Updated::Done { versions, .. }) => {
+            let version = versions.first().and_then(|written| written.version);
+            updates::with_version(HttpResponse::NoContent(), version).finish()
+        }
+        Ok(Updated::Refused(_)) => updates::refused(),
         Err(e) => error_response(e),
     })
 }
 
-pub async fn delete_key(caller: Caller, path: KeyPath) -> Result<HttpResponse, AccessError> {
+pub async fn delete_key(
+    caller: Caller,
+    path: KeyPath,
+    request: HttpRequest,
+) -> Result<HttpResponse, AccessError> {
     let KeyPath { branch, key } = path;
     let branch = caller.branch(&branch, Access::Write)?;
-    Ok(match branch.delete(key).await {
-        Ok(true) => HttpResponse::NoContent().finish(),
-        Ok(false) => HttpResponse::NotFound().body("Key not found"),
+    let update = match updates::single(&request, key, None) {
+        Ok(update) => update,
+        Err(response) => return Ok(response),
+    };
+    Ok(match branch.update(update).await {
+        Ok(Updated::Done { written: 0, .. }) => HttpResponse::NotFound().body("Key not found"),
+        Ok(Updated::Done { .. }) => HttpResponse::NoContent().finish(),
+        Ok(Updated::Refused(_)) => updates::refused(),
         Err(e) => error_response(e),
     })
 }
@@ -153,6 +172,7 @@ pub async fn scan_keys(
                     .into_iter()
                     .filter_map(|record| {
                         Some(ScanItem {
+                            version: record.version(),
                             key: record.key,
                             value: record.value?,
                         })
