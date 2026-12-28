@@ -23,6 +23,7 @@ use std::sync::{Arc, OnceLock};
 use tracing::{error, info, warn};
 
 use super::folder::Folder;
+use super::ids::FileId;
 use super::table::{sync_dir, Table, TableBuilder, TableIter};
 use super::Record;
 use crate::error::DatastoreError;
@@ -52,13 +53,13 @@ pub type FileList = Arc<Vec<Arc<DataFile>>>;
 /// A data file, which is opened only once it is known to be needed. While the log is read
 /// at startup, it can mention files that a later line makes obsolete and that are gone.
 pub struct DataFile {
-    pub id: u64,
+    pub id: FileId,
     path: PathBuf,
     table: OnceLock<Arc<Table>>,
 }
 
 impl DataFile {
-    pub fn unopened(folder: &Folder, id: u64) -> DataFile {
+    pub fn unopened(folder: &Folder, id: FileId) -> DataFile {
         DataFile {
             id,
             path: folder.path_of(id),
@@ -191,7 +192,7 @@ pub fn pick_merge(sizes: &[u64], split: &[bool]) -> Option<Range<usize>> {
 /// Merges neighbouring files into a new one. Returns `None` if `stop` was set meanwhile.
 pub fn merge_files(
     folder: &Folder,
-    id: u64,
+    id: FileId,
     inputs: &[Arc<DataFile>],
     drop_deleted: bool,
     stop: &AtomicBool,
@@ -273,12 +274,12 @@ pub fn remove_temporary_files(dir: &Path) -> Result<()> {
 /// them. Returns the highest file number seen.
 pub fn clear_unused_files(
     dir: &Path,
-    is_used: impl Fn(u64) -> bool,
+    is_used: impl Fn(FileId) -> bool,
     set_aside: bool,
-) -> Result<u64> {
-    let mut highest = 0;
+) -> Result<Option<FileId>> {
+    let mut highest = None;
     for (id, path) in numbered_files(dir, "sst")? {
-        highest = highest.max(id);
+        highest = highest.max(Some(id));
         if is_used(id) || path.ends_with(GUARD) {
             continue;
         }
@@ -403,7 +404,7 @@ impl Iterator for Scan {
 /// `Ok` the file is durable, but it belongs to no branch until the log says so.
 pub fn write_table<'a>(
     folder: &Folder,
-    id: u64,
+    id: FileId,
     records: impl IntoIterator<Item = &'a Record, IntoIter: ExactSizeIterator>,
 ) -> Result<Table> {
     let records = records.into_iter();
@@ -427,10 +428,15 @@ fn files_with_extension(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
 }
 
 /// Files named `<number>.<extension>`, in ascending order.
-fn numbered_files(dir: &Path, extension: &str) -> Result<Vec<(u64, PathBuf)>> {
-    let mut files: Vec<(u64, PathBuf)> = files_with_extension(dir, extension)?
+fn numbered_files(dir: &Path, extension: &str) -> Result<Vec<(FileId, PathBuf)>> {
+    let mut files: Vec<(FileId, PathBuf)> = files_with_extension(dir, extension)?
         .into_iter()
-        .filter_map(|path| Some((path.file_stem()?.to_str()?.parse().ok()?, path)))
+        .filter_map(|path| {
+            Some((
+                path.file_stem()?.to_str()?.parse().map(FileId::new).ok()?,
+                path,
+            ))
+        })
         .collect();
     files.sort();
     Ok(files)
@@ -465,7 +471,7 @@ fn convert_legacy_files(folder: &Folder, tables: &mut Vec<Arc<Table>>) -> Result
             let id = match existing {
                 // An earlier version of Tortoise wrote here after the
                 // conversion, so these records are the newest.
-                Some(_) => tables.last().map_or(1, |table| table.id + 1),
+                Some(_) => tables.last().map_or(FileId::FIRST, |table| table.id.next()),
                 None => last_id,
             };
             let table = write_table(folder, id, records.values())?;
@@ -572,11 +578,21 @@ mod tests {
     }
 
     fn file(dir: &TempDir, id: u64, records: &[Record]) -> Arc<DataFile> {
-        Arc::new(write_table(&folder(dir), id, records).unwrap().into())
+        Arc::new(
+            write_table(&folder(dir), FileId::new(id), records)
+                .unwrap()
+                .into(),
+        )
     }
 
     fn merge(dir: &TempDir, id: u64, inputs: &[Arc<DataFile>]) -> Arc<DataFile> {
-        let merged = merge_files(&folder(dir), id, inputs, false, &AtomicBool::new(false));
+        let merged = merge_files(
+            &folder(dir),
+            FileId::new(id),
+            inputs,
+            false,
+            &AtomicBool::new(false),
+        );
         Arc::new(merged.unwrap().unwrap())
     }
 
@@ -663,8 +679,14 @@ mod tests {
     fn a_merge_that_is_stopped_leaves_no_file() {
         let dir = tempdir().unwrap();
         let inputs = [file(&dir, 1, &[record("a", "", 1)])];
-        let stopped =
-            merge_files(&folder(&dir), 2, &inputs, false, &AtomicBool::new(true)).unwrap();
+        let stopped = merge_files(
+            &folder(&dir),
+            FileId::new(2),
+            &inputs,
+            false,
+            &AtomicBool::new(true),
+        )
+        .unwrap();
         assert!(stopped.is_none());
         assert_eq!(file_names(&dir), ["1.sst"]);
     }
@@ -762,7 +784,7 @@ mod tests {
         let path = dir.path().join("1.sst");
         let good = fs::read(&path).unwrap();
         let read = || {
-            let file = Arc::new(DataFile::unopened(&folder(&dir), 1));
+            let file = Arc::new(DataFile::unopened(&folder(&dir), FileId::FIRST));
             file.open(&folder(&dir))?;
             get_from(&[file], "k", None)
         };
@@ -854,6 +876,6 @@ mod tests {
     fn rejects_unsorted_records() {
         let dir = tempdir().unwrap();
         let unsorted = [record("b", "", 1), record("a", "", 1)];
-        assert!(write_table(&folder(&dir), 1, &unsorted).is_err());
+        assert!(write_table(&folder(&dir), FileId::FIRST, &unsorted).is_err());
     }
 }

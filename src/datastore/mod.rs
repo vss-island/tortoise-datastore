@@ -34,6 +34,7 @@ where
 mod backup;
 mod branches;
 mod folder;
+mod ids;
 mod lsm;
 mod merge;
 mod metrics;
