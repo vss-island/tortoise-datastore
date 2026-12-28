@@ -5,7 +5,7 @@ use actix_web::{
 };
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::info;
+use tracing::{error, info};
 
 use crate::LsmEngine;
 
@@ -65,31 +65,14 @@ pub async fn get_probe(
     engine: web::Data<LsmEngine>,
 ) -> impl Responder {
     let probe_id = probe_id.into_inner();
-    let memtable_record = engine.get_memtable_record(probe_id.clone()).await;
-    match engine.get(probe_id.clone()) {
-        Some(entry) => {
-            let event_transmission_time = entry.value().timestamp;
-            if let Some(record) = memtable_record {
-                if record.timestamp > event_transmission_time {
-                    let probe_response =
-                        get_probe_response(probe_id.clone(), record.value, record.timestamp);
-                    return HttpResponse::Ok().json(probe_response);
-                }
-            }
-            let probe_response = get_probe_response(
-                probe_id.clone(),
-                entry.value().value.clone(),
-                event_transmission_time,
-            );
-            HttpResponse::Ok().json(probe_response)
+    match engine.get(probe_id.clone()).await {
+        Ok(Some(record)) => {
+            HttpResponse::Ok().json(get_probe_response(probe_id, record.value, record.timestamp))
         }
-        None => {
-            if let Some(record) = memtable_record {
-                let probe_response =
-                    get_probe_response(probe_id.clone(), record.value, record.timestamp);
-                return HttpResponse::Ok().json(probe_response);
-            }
-            HttpResponse::NotFound().body("Required probe not found")
+        Ok(None) => HttpResponse::NotFound().body("Required probe not found"),
+        Err(e) => {
+            error!("Could not read {}: {}", probe_id, e);
+            HttpResponse::InternalServerError().body("Error in reading the probe")
         }
     }
 }

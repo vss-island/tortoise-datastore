@@ -13,10 +13,11 @@ pub struct Record {
     pub timestamp: u128,
 }
 
-mod index;
 mod lsm;
 mod memtable;
+mod table;
+mod tables;
 
-pub use self::index::Index;
 pub use self::lsm::LsmEngine;
 pub use self::memtable::MemTable;
+pub use self::tables::TableSet;

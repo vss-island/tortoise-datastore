@@ -1,0 +1,510 @@
+//! One immutable, sorted data file (`N.sst`).
+//!
+//! Layout, all integers little-endian:
+//!
+//! ```text
+//! block*  : entry* crc32
+//! entry   : key_len u32, value_len u32, timestamp u128, kind u8, key, value
+//! meta    : version u32, count u64, max_timestamp u128, last_key,
+//!           bloom_hashes u32, bloom bytes, block_count u32,
+//!           (offset u64, len u32, first_key)*, crc32
+//! footer  : meta_offset u64, meta_len u64, magic [u8; 8]
+//! ```
+//!
+//! Keys and the bloom filter inside `meta` are prefixed with a u32 length.
+//! Only `meta` is held in memory. Records are read from disk on demand.
+
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::Record;
+use crate::error::DatastoreError;
+use crate::Result;
+
+const MAGIC: &[u8; 8] = b"TORTSST\0";
+const VERSION: u32 = 1;
+const BLOCK_SIZE: usize = 4096;
+const FOOTER_SIZE: usize = 24;
+const CRC_SIZE: usize = 4;
+
+const KIND_VALUE: u8 = 0;
+
+const BLOOM_BITS_PER_KEY: u64 = 10;
+const BLOOM_HASHES: u32 = 7;
+
+fn corrupt(path: &Path, reason: &str) -> DatastoreError {
+    DatastoreError::Corrupt(format!("{}: {}", path.display(), reason))
+}
+
+/// Flushes a directory entry, so that a rename or removal survives a power cut.
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    if cfg!(unix) {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let read = std::os::windows::fs::FileExt::seek_read(file, buf, offset)?;
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[read..];
+        offset += read as u64;
+    }
+    Ok(())
+}
+
+/// The filter is stored on disk, so this hash must never change between
+/// versions. That rules out the standard library's hasher.
+fn bloom_hash(key: &[u8]) -> u64 {
+    // FNV-1a, then the splitmix64 finalizer to spread the bits.
+    let mut hash = key.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^ (hash >> 31)
+}
+
+/// Answers "could this file hold the key?" without touching the disk.
+struct Bloom {
+    hashes: u32,
+    bits: Vec<u8>,
+}
+
+impl Bloom {
+    fn new(expected_keys: u64) -> Self {
+        let bits = (expected_keys * BLOOM_BITS_PER_KEY).max(64);
+        Bloom {
+            hashes: BLOOM_HASHES,
+            bits: vec![0; bits.div_ceil(8) as usize],
+        }
+    }
+
+    fn positions(&self, key: &str) -> impl Iterator<Item = (usize, u8)> {
+        let hash = bloom_hash(key.as_bytes());
+        let step = hash.rotate_left(32) | 1;
+        let bit_count = self.bits.len() as u64 * 8;
+        (0..u64::from(self.hashes)).map(move |i| {
+            let bit = hash.wrapping_add(i.wrapping_mul(step)) % bit_count;
+            ((bit / 8) as usize, 1u8 << (bit % 8))
+        })
+    }
+
+    fn insert(&mut self, key: &str) {
+        for (byte, mask) in self.positions(key) {
+            self.bits[byte] |= mask;
+        }
+    }
+
+    fn may_contain(&self, key: &str) -> bool {
+        self.positions(key)
+            .all(|(byte, mask)| self.bits[byte] & mask != 0)
+    }
+}
+
+struct BlockHandle {
+    offset: u64,
+    len: u32,
+    first_key: String,
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    out.extend_from_slice(&length(bytes)?.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn length(bytes: &[u8]) -> Result<u32> {
+    u32::try_from(bytes.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a record or block is larger than 4 GiB",
+        )
+        .into()
+    })
+}
+
+/// Reads fields off the front of a buffer. `None` means it ended too early.
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        if len > self.0.len() {
+            return None;
+        }
+        let (head, tail) = self.0.split_at(len);
+        self.0 = tail;
+        Some(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.array().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.array().map(u64::from_le_bytes)
+    }
+
+    fn u128(&mut self) -> Option<u128> {
+        self.array().map(u128::from_le_bytes)
+    }
+
+    fn string(&mut self, len: usize) -> Option<String> {
+        String::from_utf8(self.take(len)?.to_vec()).ok()
+    }
+
+    fn prefixed_string(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        self.string(len)
+    }
+
+    fn record(&mut self) -> Option<Record> {
+        let key_len = self.u32()? as usize;
+        let value_len = self.u32()? as usize;
+        let timestamp = self.u128()?;
+        let [kind] = self.array()?;
+        let key = self.string(key_len)?;
+        let value = self.string(value_len)?;
+        if kind != KIND_VALUE {
+            return None;
+        }
+        Some(Record {
+            key,
+            value,
+            timestamp,
+        })
+    }
+}
+
+/// Splits the trailing checksum off `bytes` and verifies it.
+fn checked(bytes: &[u8]) -> Option<&[u8]> {
+    let (body, crc) = bytes.split_at(bytes.len().checked_sub(CRC_SIZE)?);
+    (crc32fast::hash(body).to_le_bytes() == crc).then_some(body)
+}
+
+/// Writes a data file under a temporary name. Nothing is visible under the
+/// final name until `finish` has made the whole file durable.
+pub struct TableBuilder {
+    writer: BufWriter<File>,
+    temporary: PathBuf,
+    offset: u64,
+    block: Vec<u8>,
+    block_first_key: String,
+    blocks: Vec<BlockHandle>,
+    bloom: Bloom,
+    count: u64,
+    max_timestamp: u128,
+    last_key: Option<String>,
+}
+
+impl TableBuilder {
+    /// `expected_keys` sizes the bloom filter and should be an upper bound.
+    pub fn create(temporary: PathBuf, expected_keys: u64) -> Result<Self> {
+        Ok(TableBuilder {
+            writer: BufWriter::new(File::create(&temporary)?),
+            temporary,
+            offset: 0,
+            block: Vec::new(),
+            block_first_key: String::new(),
+            blocks: Vec::new(),
+            bloom: Bloom::new(expected_keys),
+            count: 0,
+            max_timestamp: 0,
+            last_key: None,
+        })
+    }
+
+    /// Records must arrive in strictly ascending key order.
+    pub fn add(&mut self, record: &Record) -> Result<()> {
+        if self
+            .last_key
+            .as_ref()
+            .is_some_and(|last| *last >= record.key)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "records for a data file must be sorted by key, without duplicates",
+            )
+            .into());
+        }
+        let key = record.key.as_bytes();
+        let value = record.value.as_bytes();
+        let (key_len, value_len) = (length(key)?, length(value)?);
+
+        if self.block.is_empty() {
+            self.block_first_key = record.key.clone();
+        }
+        self.block.extend_from_slice(&key_len.to_le_bytes());
+        self.block.extend_from_slice(&value_len.to_le_bytes());
+        self.block
+            .extend_from_slice(&record.timestamp.to_le_bytes());
+        self.block.push(KIND_VALUE);
+        self.block.extend_from_slice(key);
+        self.block.extend_from_slice(value);
+
+        self.bloom.insert(&record.key);
+        self.count += 1;
+        self.max_timestamp = self.max_timestamp.max(record.timestamp);
+        self.last_key = Some(record.key.clone());
+        if self.block.len() >= BLOCK_SIZE {
+            self.finish_block()?;
+        }
+        Ok(())
+    }
+
+    fn finish_block(&mut self) -> Result<()> {
+        if self.block.is_empty() {
+            return Ok(());
+        }
+        let crc = crc32fast::hash(&self.block);
+        self.block.extend_from_slice(&crc.to_le_bytes());
+        let len = length(&self.block)?;
+        self.writer.write_all(&self.block)?;
+        self.blocks.push(BlockHandle {
+            offset: self.offset,
+            len,
+            first_key: std::mem::take(&mut self.block_first_key),
+        });
+        self.offset += u64::from(len);
+        self.block.clear();
+        Ok(())
+    }
+
+    /// Makes the file durable, then moves it to `path`, replacing any file
+    /// already there in one step.
+    pub fn finish(mut self, id: u64, path: &Path) -> Result<Table> {
+        self.finish_block()?;
+
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&VERSION.to_le_bytes());
+        meta.extend_from_slice(&self.count.to_le_bytes());
+        meta.extend_from_slice(&self.max_timestamp.to_le_bytes());
+        put_bytes(&mut meta, self.last_key.unwrap_or_default().as_bytes())?;
+        meta.extend_from_slice(&self.bloom.hashes.to_le_bytes());
+        put_bytes(&mut meta, &self.bloom.bits)?;
+        let block_count = u32::try_from(self.blocks.len())
+            .map_err(|_| corrupt(path, "too many blocks for one data file"))?;
+        meta.extend_from_slice(&block_count.to_le_bytes());
+        for block in &self.blocks {
+            meta.extend_from_slice(&block.offset.to_le_bytes());
+            meta.extend_from_slice(&block.len.to_le_bytes());
+            put_bytes(&mut meta, block.first_key.as_bytes())?;
+        }
+        let crc = crc32fast::hash(&meta);
+        meta.extend_from_slice(&crc.to_le_bytes());
+
+        self.writer.write_all(&meta)?;
+        self.writer.write_all(&self.offset.to_le_bytes())?;
+        self.writer.write_all(&(meta.len() as u64).to_le_bytes())?;
+        self.writer.write_all(MAGIC)?;
+        self.writer.flush()?;
+        self.writer.get_ref().sync_all()?;
+        drop(self.writer);
+
+        fs::rename(&self.temporary, path)?;
+        if let Some(dir) = path.parent() {
+            sync_dir(dir)?;
+        }
+        Table::open(id, path)
+    }
+}
+
+/// An open data file, with its block index and bloom filter in memory.
+pub struct Table {
+    pub id: u64,
+    path: PathBuf,
+    file: File,
+    size: u64,
+    count: u64,
+    max_timestamp: u128,
+    last_key: String,
+    bloom: Bloom,
+    blocks: Vec<BlockHandle>,
+}
+
+impl Table {
+    pub fn open(id: u64, path: &Path) -> Result<Table> {
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        let footer_offset = size
+            .checked_sub(FOOTER_SIZE as u64)
+            .ok_or_else(|| corrupt(path, "file is too short"))?;
+        let mut footer = [0; FOOTER_SIZE];
+        read_exact_at(&file, &mut footer, footer_offset)?;
+        if &footer[16..] != MAGIC {
+            return Err(corrupt(path, "not a Tortoise data file, or cut short"));
+        }
+        let mut footer = Cursor(&footer);
+        let meta_offset = footer.u64().unwrap_or_default();
+        let meta_len = footer.u64().unwrap_or_default();
+        if meta_offset.checked_add(meta_len) != Some(footer_offset) {
+            return Err(corrupt(path, "footer is damaged"));
+        }
+
+        let mut meta = vec![0; meta_len as usize];
+        read_exact_at(&file, &mut meta, meta_offset)?;
+        let meta = checked(&meta).ok_or_else(|| corrupt(path, "index checksum mismatch"))?;
+        let mut meta = Cursor(meta);
+        if meta.u32() != Some(VERSION) {
+            return Err(corrupt(path, "unsupported data file version"));
+        }
+        let parse = |mut meta: Cursor| -> Option<Table> {
+            let count = meta.u64()?;
+            let max_timestamp = meta.u128()?;
+            let last_key = meta.prefixed_string()?;
+            let hashes = meta.u32()?;
+            let bloom_len = meta.u32()? as usize;
+            let bits = meta.take(bloom_len)?.to_vec();
+            if bits.is_empty() {
+                return None;
+            }
+            let mut blocks = Vec::new();
+            for _ in 0..meta.u32()? {
+                let offset = meta.u64()?;
+                let len = meta.u32()?;
+                if offset.checked_add(u64::from(len))? > meta_offset {
+                    return None;
+                }
+                let first_key = meta.prefixed_string()?;
+                blocks.push(BlockHandle {
+                    offset,
+                    len,
+                    first_key,
+                });
+            }
+            Some(Table {
+                id,
+                path: path.to_path_buf(),
+                file,
+                size,
+                count,
+                max_timestamp,
+                last_key,
+                bloom: Bloom { hashes, bits },
+                blocks,
+            })
+        };
+        parse(meta).ok_or_else(|| corrupt(path, "index is damaged"))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn max_timestamp(&self) -> u128 {
+        self.max_timestamp
+    }
+
+    /// The only block that can hold `key`, or `None` if it sorts before all.
+    fn block_for(&self, key: &str) -> Option<usize> {
+        self.blocks
+            .partition_point(|block| block.first_key.as_str() <= key)
+            .checked_sub(1)
+    }
+
+    fn read_block(&self, index: usize) -> Result<Vec<Record>> {
+        let block = &self.blocks[index];
+        let mut bytes = vec![0; block.len as usize];
+        read_exact_at(&self.file, &mut bytes, block.offset)?;
+        let body = checked(&bytes).ok_or_else(|| corrupt(&self.path, "block checksum mismatch"))?;
+        let mut cursor = Cursor(body);
+        let mut records = Vec::new();
+        while !cursor.0.is_empty() {
+            records.push(
+                cursor
+                    .record()
+                    .ok_or_else(|| corrupt(&self.path, "block holds an unreadable record"))?,
+            );
+        }
+        Ok(records)
+    }
+
+    pub fn get(&self, key: &str) -> Result<Option<Record>> {
+        if key > self.last_key.as_str() || !self.bloom.may_contain(key) {
+            return Ok(None);
+        }
+        let Some(block) = self.block_for(key) else {
+            return Ok(None);
+        };
+        Ok(self
+            .read_block(block)?
+            .into_iter()
+            .find(|record| record.key == key))
+    }
+
+    /// Streams records from `start` to the end of the file, a block at a time.
+    pub fn iter_from(self: &Arc<Self>, start: Bound<String>) -> TableIter {
+        let next_block = match &start {
+            Bound::Included(key) | Bound::Excluded(key) => self.block_for(key).unwrap_or(0),
+            Bound::Unbounded => 0,
+        };
+        TableIter {
+            table: self.clone(),
+            next_block,
+            records: Vec::new().into_iter(),
+            start,
+        }
+    }
+}
+
+pub struct TableIter {
+    table: Arc<Table>,
+    next_block: usize,
+    records: std::vec::IntoIter<Record>,
+    start: Bound<String>,
+}
+
+impl Iterator for TableIter {
+    type Item = Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            for record in self.records.by_ref() {
+                let before_start = match &self.start {
+                    Bound::Included(key) => record.key < *key,
+                    Bound::Excluded(key) => record.key <= *key,
+                    Bound::Unbounded => false,
+                };
+                if !before_start {
+                    self.start = Bound::Unbounded;
+                    return Some(Ok(record));
+                }
+            }
+            if self.next_block >= self.table.blocks.len() {
+                return None;
+            }
+            match self.table.read_block(self.next_block) {
+                Ok(records) => self.records = records.into_iter(),
+                Err(error) => {
+                    self.next_block = self.table.blocks.len();
+                    return Some(Err(error));
+                }
+            }
+            self.next_block += 1;
+        }
+    }
+}
