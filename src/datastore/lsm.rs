@@ -582,6 +582,8 @@ struct Batch {
     touched: Vec<(u64, String)>,
     /// Branches that started again from their parent.
     refreshed: Vec<u64>,
+    /// Parents of branches that let go of files. Only these branches may have kept them apart.
+    released: Vec<u64>,
 }
 
 impl Batch {
@@ -748,9 +750,11 @@ impl Writer {
         }
         let written = std::mem::take(&mut batch.written);
         let refreshed = std::mem::take(&mut batch.refreshed);
+        let released = std::mem::take(&mut batch.released);
         let committed = self.commit(batch).is_ok();
         if committed {
             self.note_due(written);
+            self.check_for_merges.extend(released);
             if let Some(flushing) = &mut self.flushing {
                 flushing.is_obsolete |= refreshed.contains(&flushing.branch);
             }
@@ -798,6 +802,7 @@ impl Writer {
                 .collect(),
             touched: Vec::new(),
             refreshed: Vec::new(),
+            released: Vec::new(),
         }
     }
 
@@ -855,8 +860,7 @@ impl Writer {
                 let outcome = match batch.branches.find(&name) {
                     Ok(branch) if branch.id == MAIN => Err(DatastoreError::MainBranch),
                     Ok(branch) => {
-                        // Files that only this one shared with it may be worth merging now.
-                        self.check_for_merges.push(branch.parent);
+                        batch.released.push(branch.parent);
                         Ok(((), Some(Entry::Drop { branch: branch.id })))
                     }
                     Err(e) => Err(e),
@@ -1336,6 +1340,7 @@ fn to_entry(
         Err(conflicts) => return (Merged::Conflicts(conflicts), None),
     };
     let merged = Merged::Done(records.len());
+    batch.released.push(branch.parent);
     let id = branch.id;
     let entry = if refresh {
         batch.written.push(id);
@@ -2644,6 +2649,37 @@ mod tests {
                 let found = read(&engine, &format!("{}-{}", writer, key)).await;
                 assert_eq!(found, Some(value.to_string()));
             }
+        }
+    }
+
+    /// The branch was made between the first file and the others, so these can't be merged
+    /// until it no longer needs the first one by itself.
+    #[tokio::test]
+    async fn files_are_merged_once_no_branch_keeps_them_apart() {
+        for refresh in [false, true] {
+            let options = Options {
+                max_recent_records: 100,
+                ..Options::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+            let main = engine.main();
+            let count_files = || engine.branches.read().unwrap().files().count();
+            put_many(&main, "0-", 101).await;
+            engine.settle().await;
+            let child = main.create_branch("child").await.unwrap();
+            for i in 1..4 {
+                put_many(&main, &format!("{}-", i), 101).await;
+                engine.settle().await;
+            }
+            assert_eq!(count_files(), 4);
+            if refresh {
+                child.refresh(OnConflict::Fail).await.unwrap();
+            } else {
+                child.drop_branch().await.unwrap();
+            }
+            engine.settle().await;
+            assert_eq!(count_files(), 1, "refresh: {}", refresh);
         }
     }
 
