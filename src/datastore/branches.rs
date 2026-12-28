@@ -24,6 +24,7 @@ use super::ids::{BranchId, FileId};
 use super::name::BranchName;
 use super::scan::merge;
 use super::tables::{get_from, pick_merge, pick_stale, DataFile, FileList, Scan};
+use super::vectors::Sources;
 use super::wal::{add_line, Entry, SavedState, VERSION};
 use super::{Record, Value};
 use crate::error::DatastoreError;
@@ -34,7 +35,7 @@ const BATCH_BYTES: usize = 256 * 1024;
 /// About how much a record takes in the log besides its key and value.
 const RECORD_OVERHEAD: u64 = 60;
 
-type Recent = OrdMap<Arc<str>, Arc<Record>>;
+pub type Recent = OrdMap<Arc<str>, Arc<Record>>;
 
 /// Everything in a branch at one moment. Cloning it takes constant time.
 #[derive(Clone, Default)]
@@ -60,6 +61,13 @@ impl State {
 
     pub fn value(&self, key: &str) -> Result<Option<Value>> {
         Ok(self.get(key)?.and_then(|record| record.value))
+    }
+
+    pub fn sources(&self) -> Sources<'_> {
+        Sources {
+            files: &self.files,
+            recent: &self.recent,
+        }
     }
 
     /// The records in the range in key order, delete markers included.

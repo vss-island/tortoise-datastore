@@ -311,6 +311,7 @@ mod tests {
                 backups: None,
                 transactions: Semaphore::new(1000),
                 arriving: Semaphore::new(100_000),
+                searches: crate::resp::Searches::new(),
             });
             Server {
                 shared,

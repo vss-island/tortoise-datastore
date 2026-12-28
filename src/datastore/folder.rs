@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::ids::FileId;
+use super::vectors::PartCache;
 
 /// The folder of the data files, and the few of them that are open right now.
 ///
@@ -17,12 +18,13 @@ pub struct Folder {
 }
 
 impl Folder {
-    pub fn new(path: &Path, max_open_files: usize) -> Folder {
+    pub fn new(path: &Path, max_open_files: usize, max_vector_bytes: usize) -> Folder {
         Folder {
             path: path.into(),
             open_files: Arc::new(OpenFiles {
                 max: max_open_files.min(allowed_open_files() / 4).max(1),
                 state: Mutex::default(),
+                parts: PartCache::new(max_vector_bytes),
             }),
         }
     }
@@ -80,6 +82,8 @@ fn allowed_open_files() -> usize {
 pub struct OpenFiles {
     max: usize,
     state: Mutex<State>,
+    /// What searches for vectors keep of the files, open or not.
+    pub parts: PartCache,
 }
 
 #[derive(Default)]
@@ -122,8 +126,10 @@ impl OpenFiles {
         Some(file.clone())
     }
 
+    /// For a file that nothing uses any more.
     pub fn close(&self, id: FileId) {
         self.state.lock().unwrap().files.remove(&id);
+        self.parts.forget(id);
     }
 
     #[cfg(test)]
@@ -139,7 +145,7 @@ mod tests {
     #[test]
     fn closes_the_file_that_was_used_least_recently() {
         let dir = tempfile::tempdir().unwrap();
-        let folder = Folder::new(dir.path(), 2);
+        let folder = Folder::new(dir.path(), 2, 0);
         for id in (1..=3).map(FileId::new) {
             File::create(folder.path_of(id)).unwrap();
         }

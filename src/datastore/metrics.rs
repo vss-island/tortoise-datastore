@@ -5,6 +5,7 @@ use prometheus::proto::MetricFamily;
 use prometheus::{Histogram, HistogramOpts, IntCounter, IntGauge};
 
 use super::branches::Branches;
+use super::vectors::PartCache;
 use super::wal::Wal;
 
 /// What the writer thread counts, for `LsmEngine::metrics`.
@@ -57,12 +58,22 @@ impl EngineMetrics {
         self.log_failed.load(SeqCst)
     }
 
-    pub fn collect(&self, branches: &Branches, writable: bool) -> Vec<MetricFamily> {
+    pub fn collect(
+        &self,
+        branches: &Branches,
+        vectors: &PartCache,
+        writable: bool,
+    ) -> Vec<MetricFamily> {
         let current = |name, help, value| {
             let gauge = gauge(name, help);
             gauge.set(value);
             gauge.collect()
         };
+        let vector_reads = counter(
+            "tortoise_vector_reads_total",
+            "Parts of data files that searches had to read, because they were not in memory.",
+        );
+        vector_reads.inc_by(vectors.loads());
         let (files, bytes) = branches
             .file_sizes()
             .fold((0, 0), |(files, bytes), size| (files + 1, bytes + size));
@@ -83,12 +94,18 @@ impl EngineMetrics {
                 "Total size of the data files in use.",
                 bytes as i64,
             ),
+            current(
+                "tortoise_vector_memory_bytes",
+                "Memory used for vectors, so that searches need not read them again.",
+                vectors.bytes() as i64,
+            ),
             self.log_bytes.collect(),
             self.log_write_seconds.collect(),
             self.log_rewrite_seconds.collect(),
             self.log_write_failures.collect(),
             self.merges.collect(),
             self.data_file_failures.collect(),
+            vector_reads.collect(),
         ]
         .concat()
     }

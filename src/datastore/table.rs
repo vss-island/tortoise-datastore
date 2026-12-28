@@ -25,6 +25,7 @@ use tracing::warn;
 
 use super::folder::{OpenFiles, Temporary};
 use super::ids::FileId;
+use super::vectors::{Part, PartCache};
 use super::wal::SYNC_EVERY;
 use super::{Record, Value};
 use crate::error::DatastoreError;
@@ -33,6 +34,9 @@ use crate::Result;
 const MAGIC: &[u8; 8] = b"TORTSST\0";
 const VERSION: u32 = 1;
 const BLOCK_SIZE: usize = 4096;
+/// The blocks that start in the same stretch of this many bytes are kept in memory together for
+/// searches. Each is a part, numbered by its stretch.
+const PART_SIZE: u64 = 256 * 1024;
 const FOOTER_SIZE: usize = 24;
 const CRC_SIZE: usize = 4;
 
@@ -498,6 +502,62 @@ impl Table {
             .read_block(block)?
             .into_iter()
             .find(|record| record.key == key))
+    }
+
+    pub fn part_cache(&self) -> &PartCache {
+        &self.open_files.parts
+    }
+
+    fn part_of(&self, block: usize) -> u64 {
+        self.blocks[block].offset / PART_SIZE
+    }
+
+    /// The only part that can hold `key`, or `None` if the file doesn't have it.
+    pub fn part_with(&self, key: &str) -> Option<u64> {
+        if key > self.last_key.as_str() || !self.bloom.may_contain(key) {
+            return None;
+        }
+        self.block_for(key).map(|block| self.part_of(block))
+    }
+
+    /// All parts with keys between the bounds. They can also hold other keys.
+    pub fn parts(
+        &self,
+        start: Bound<String>,
+        end: Bound<String>,
+    ) -> impl Iterator<Item = Result<Arc<Part>>> + '_ {
+        let mut block = match &start {
+            Bound::Included(key) | Bound::Excluded(key) if *key > self.last_key => {
+                self.blocks.len()
+            }
+            Bound::Included(key) | Bound::Excluded(key) => self.block_for(key).unwrap_or(0),
+            Bound::Unbounded => 0,
+        };
+        let end = match &end {
+            Bound::Included(end) => self.blocks.partition_point(|b| b.first_key <= *end),
+            Bound::Excluded(end) => self.blocks.partition_point(|b| b.first_key < *end),
+            Bound::Unbounded => self.blocks.len(),
+        };
+        std::iter::from_fn(move || {
+            if block >= end {
+                return None;
+            }
+            let part = self.part_of(block);
+            let is_before = |b: &BlockHandle, part| b.offset / PART_SIZE < part;
+            let blocks = self.blocks.partition_point(|b| is_before(b, part))
+                ..self.blocks.partition_point(|b| is_before(b, part + 1));
+            block = blocks.end;
+            Some(self.part_cache().get((self.id, part), || {
+                // One block at a time, because large values are only needed for a moment.
+                Part::new(blocks.flat_map(|index| {
+                    let (records, error) = match self.read_block(index) {
+                        Ok(records) => (records, None),
+                        Err(error) => (Vec::new(), Some(Err(error))),
+                    };
+                    records.into_iter().map(Ok).chain(error)
+                }))
+            }))
+        })
     }
 
     /// Streams records from `start` to the end of the file, a block at a time.

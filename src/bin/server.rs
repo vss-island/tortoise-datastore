@@ -22,6 +22,7 @@ const DEFAULT_RESP_ADDR: &str = "127.0.0.1:8089";
 const DEFAULT_DATA_DIR: &str = "data";
 const DEFAULT_LOG_FILTER: &str = "warn,server=info";
 const DEFAULT_MAX_REQUESTS: usize = 1024;
+const MB: usize = 1024 * 1024;
 /// More clients wait until others disconnect. Fewer fit if the system allows few open files.
 const MAX_CONNECTIONS: usize = 10_000;
 const MAX_HTTP_CONNECTIONS: usize = 100;
@@ -46,6 +47,7 @@ struct Config {
     allow_no_auth: bool,
     recover: bool,
     max_requests: usize,
+    max_vector_bytes: usize,
 }
 
 impl Config {
@@ -72,6 +74,17 @@ impl Config {
                 _ => bail!("TORTOISE_MAX_REQUESTS must be a whole number above 0, not {value:?}"),
             },
         };
+        let max_vector_bytes = match var("TORTOISE_VECTOR_MEMORY_MB") {
+            None => Options::default().max_vector_bytes,
+            Some(value) => match value
+                .parse::<usize>()
+                .ok()
+                .and_then(|mb| mb.checked_mul(MB))
+            {
+                Some(bytes) => bytes,
+                None => bail!("TORTOISE_VECTOR_MEMORY_MB must be a whole number, not {value:?}"),
+            },
+        };
         Ok(Config {
             addr: var("TORTOISE_ADDR").unwrap_or_else(|| DEFAULT_ADDR.to_string()),
             resp_addr: var("TORTOISE_RESP_ADDR").unwrap_or_else(|| DEFAULT_RESP_ADDR.to_string()),
@@ -88,6 +101,7 @@ impl Config {
                 Some(other) => bail!("TORTOISE_RECOVER must be 0 or 1, not {other}"),
             },
             max_requests,
+            max_vector_bytes,
         })
     }
 }
@@ -254,6 +268,7 @@ async fn main() -> Result<()> {
     }
     let options = Options {
         recover: config.recover,
+        max_vector_bytes: config.max_vector_bytes,
         ..Options::default()
     };
     let engine = LsmEngine::open_with(&data_dir, options)
@@ -345,6 +360,7 @@ mod tests {
             allow_no_auth: false,
             recover: false,
             max_requests: 1024,
+            max_vector_bytes: 1024 * MB,
         };
         assert_eq!(load(&[]).unwrap(), expected);
         assert_eq!(load(&[("TORTOISE_ADDR", "")]).unwrap(), expected);
@@ -363,6 +379,7 @@ mod tests {
             ("TORTOISE_ALLOW_NO_AUTH", "1"),
             ("TORTOISE_RECOVER", "1"),
             ("TORTOISE_MAX_REQUESTS", "50"),
+            ("TORTOISE_VECTOR_MEMORY_MB", "0"),
         ])
         .unwrap();
         assert_eq!(
@@ -380,6 +397,7 @@ mod tests {
                 allow_no_auth: true,
                 recover: true,
                 max_requests: 50,
+                max_vector_bytes: 0,
             }
         );
     }

@@ -18,6 +18,8 @@ The log is needed to make sense of the data files. On its own, a data file doesn
 
 A key is UTF-8 text. A value is any bytes: as they are in a data file, and in the log as a JSON string, or as `{"base64": "..."}` if they aren't UTF-8 text.
 
+Keys that start with a NUL character belong to Tortoise, and clients can't use them. The [sets of vectors](../src/datastore/vectors/mod.rs) are such records, and each [vector](../src/datastore/vectors/vector.rs) has the version of its layout in its first bytes.
+
 ## Versions
 
 The first entry of the log has its version, and each data file has one too. A version of Tortoise reads all versions up to its own.
@@ -28,6 +30,8 @@ The first entry of the log has its version, and each data file has one too. A ve
 | 1 | 1 | Branches. Data files are sorted, have checksums and are read from disk. |
 | 2 | 1 | The log is written in batches with checksums. Later, `flush_older` and `refresh` entries were added, and the state at its start was split into parts. |
 | 3 | 1 | Values can be any bytes. |
+
+Vectors came after log version 3 and didn't change it, because they are ordinary records for the versions before.
 
 A log keeps its version until Tortoise writes it anew, which it does whenever the log has grown enough.
 

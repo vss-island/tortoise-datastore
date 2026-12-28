@@ -13,10 +13,14 @@ pub enum Protocol {
     Resp3,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Reply {
     Status(&'static str),
     Number(u64),
+    /// RESP2 has no type for it and gets 1 or 0.
+    Flag(bool),
+    /// The same, so RESP2 gets text.
+    Decimal(f64),
     /// Any bytes. Most are text.
     Bytes(Vec<u8>),
     /// There is no such value, or nothing was done.
@@ -26,6 +30,9 @@ pub enum Reply {
     List(Vec<Reply>),
     /// RESP2 has no maps, so it gets a list in which each name is followed by its value.
     Map(Vec<(&'static str, Reply)>),
+    /// Names with the same few things about each. Without any, just a list of names. RESP3 gets a
+    /// map, in which more than one thing is a list, and RESP2 one flat list.
+    About(Vec<(String, Vec<Reply>)>),
     Failure(Failure),
 }
 
@@ -72,6 +79,12 @@ impl From<DatastoreError> for Failure {
             | DatastoreError::KeyLength
             | DatastoreError::ReservedKey
             | DatastoreError::InvalidVersion
+            | DatastoreError::InvalidVector
+            | DatastoreError::InvalidAttributes
+            | DatastoreError::InvalidFilter(_)
+            | DatastoreError::Dimensions { .. }
+            | DatastoreError::SetName
+            | DatastoreError::UnknownSet
             | DatastoreError::RepeatedKey(_)
             | DatastoreError::NoAdminToken
             | DatastoreError::NoBackupFolder
@@ -82,7 +95,8 @@ impl From<DatastoreError> for Failure {
             | DatastoreError::Join(_)
             | DatastoreError::Corrupt(_)
             | DatastoreError::WriteFailed(_)
-            | DatastoreError::Random(_) => {
+            | DatastoreError::Random(_)
+            | DatastoreError::Stopped => {
                 error!("Datastore error: {}", e);
                 return Failure::with_code("FAILED", "Datastore error");
             }
@@ -126,11 +140,15 @@ impl Reply {
         match self {
             Reply::Status(text) => line(out, b'+', text),
             Reply::Number(number) => line(out, b':', &number.to_string()),
-            Reply::Bytes(bytes) => {
-                line(out, b'$', &bytes.len().to_string());
-                out.extend_from_slice(bytes);
-                out.extend_from_slice(b"\r\n");
-            }
+            Reply::Flag(flag) => match protocol {
+                Protocol::Resp2 => line(out, b':', if *flag { "1" } else { "0" }),
+                Protocol::Resp3 => line(out, b'#', if *flag { "t" } else { "f" }),
+            },
+            Reply::Decimal(number) => match protocol {
+                Protocol::Resp2 => bulk(out, number.to_string().as_bytes()),
+                Protocol::Resp3 => line(out, b',', &number.to_string()),
+            },
+            Reply::Bytes(bytes) => bulk(out, bytes),
             Reply::Null | Reply::NoList if protocol == Protocol::Resp3 => line(out, b'_', ""),
             Reply::Null => line(out, b'$', "-1"),
             Reply::NoList => line(out, b'*', "-1"),
@@ -144,10 +162,23 @@ impl Reply {
                     Protocol::Resp3 => line(out, b'%', &entries.len().to_string()),
                 }
                 for (name, value) in entries {
-                    line(out, b'$', &name.len().to_string());
-                    out.extend_from_slice(name.as_bytes());
-                    out.extend_from_slice(b"\r\n");
+                    bulk(out, name.as_bytes());
                     value.write(protocol, out);
+                }
+            }
+            Reply::About(entries) => {
+                let details = entries.first().map_or(0, |(_, details)| details.len());
+                let is_map = protocol == Protocol::Resp3 && details > 0;
+                match is_map {
+                    true => line(out, b'%', &entries.len().to_string()),
+                    false => line(out, b'*', &(entries.len() * (1 + details)).to_string()),
+                }
+                for (name, details) in entries {
+                    bulk(out, name.as_bytes());
+                    if is_map && details.len() > 1 {
+                        line(out, b'*', &details.len().to_string());
+                    }
+                    details.iter().for_each(|item| item.write(protocol, out));
                 }
             }
             Reply::Failure(failure) => {
@@ -157,6 +188,12 @@ impl Reply {
             }
         }
     }
+}
+
+fn bulk(out: &mut Vec<u8>, bytes: &[u8]) {
+    line(out, b'$', &bytes.len().to_string());
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(b"\r\n");
 }
 
 fn line(out: &mut Vec<u8>, kind: u8, text: &str) {
