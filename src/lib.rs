@@ -7,8 +7,8 @@ mod routes;
 
 pub use auth::{require_token, Access, AccessControl, AccessError, Caller};
 pub use datastore::{
-    check_store, Branch, BranchInfo, Change, Checked, Conflict, Expected, KeyVersion, LsmEngine,
-    Merged, OnConflict, Operations, Options, Page, PageLimit, Update, Updated, Version,
+    check_store, first_page, Branch, BranchInfo, Change, Checked, Conflict, Expected, KeyVersion,
+    LsmEngine, Merged, OnConflict, Operations, Options, Page, PageLimit, Update, Updated, Version,
 };
 pub use error::Result;
 pub use limits::{limit_requests, Limits};

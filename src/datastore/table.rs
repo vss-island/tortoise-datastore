@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use tracing::warn;
 
-use super::folder::OpenFiles;
+use super::folder::{OpenFiles, Temporary};
 use super::wal::SYNC_EVERY;
 use super::Record;
 use crate::error::DatastoreError;
@@ -211,7 +211,7 @@ fn checked(bytes: &[u8]) -> Option<&[u8]> {
 /// final name until `finish` has made the whole file durable.
 pub struct TableBuilder {
     writer: BufWriter<File>,
-    temporary: PathBuf,
+    temporary: Temporary,
     offset: u64,
     unsynced: usize,
     block: Vec<u8>,
@@ -228,7 +228,7 @@ impl TableBuilder {
     pub fn create(temporary: PathBuf, expected_keys: u64) -> Result<Self> {
         Ok(TableBuilder {
             writer: BufWriter::new(File::create(&temporary)?),
-            temporary,
+            temporary: Temporary::new(temporary),
             offset: 0,
             unsynced: 0,
             block: Vec::new(),
@@ -337,7 +337,7 @@ impl TableBuilder {
         self.writer.get_ref().sync_all()?;
         drop(self.writer);
 
-        fs::rename(&self.temporary, path)?;
+        self.temporary.rename(path)?;
         if let Some(dir) = path.parent() {
             sync_dir(dir)?;
         }

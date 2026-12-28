@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::error_response;
-use super::kv::{page_size, BranchPath};
+use super::kv::{page_size, BranchPath, MAX_PAGE};
 use crate::auth::{Access, AccessError, Caller};
-use crate::{Change, Merged, OnConflict};
+use crate::{first_page, Change, Merged, OnConflict};
 
 #[derive(Deserialize)]
 pub struct CreateQuery {
@@ -111,7 +111,13 @@ pub async fn merge(
     Ok(match engine.branch(&path.branch).merge(on_conflict).await {
         Ok(Merged::Done(count)) => HttpResponse::Ok().json(json!({ "merged": count })),
         Ok(Merged::Conflicts(conflicts)) => {
-            HttpResponse::Conflict().json(json!({ "conflicts": conflicts }))
+            let total = conflicts.len();
+            // Only the first ones, because there can be as many as the branch has changes.
+            match first_page(conflicts.into_iter().map(Ok), MAX_PAGE) {
+                Ok(page) => HttpResponse::Conflict()
+                    .json(json!({ "conflicts": page.items, "total": total })),
+                Err(e) => error_response(e),
+            }
         }
         Err(e) => error_response(e),
     })

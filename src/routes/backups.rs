@@ -1,5 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
 use actix_web::{web::Data, HttpResponse};
@@ -20,6 +21,7 @@ pub struct BackupFolder {
     path: PathBuf,
     /// One at a time, because each takes as much room and reading as the whole store.
     running: Arc<Mutex<()>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl BackupFolder {
@@ -27,7 +29,15 @@ impl BackupFolder {
         BackupFolder {
             path: path.into(),
             running: Arc::default(),
+            cancelled: Arc::default(),
         }
+    }
+
+    /// Cancels a backup that is running, and waits until what there is of it is removed. No
+    /// backup can be made after this.
+    pub async fn stop(&self) {
+        self.cancelled.store(true, SeqCst);
+        drop(self.running.lock().await);
     }
 }
 
@@ -59,10 +69,11 @@ pub async fn create(
     let engine = store.clone();
     // Else revoking the caller's token would have to wait for the whole backup.
     drop(store);
-    // The backup goes on if the client leaves, so the lock has to stay with it.
-    let made = tokio::spawn(async move {
+    let cancelled = folder.cancelled.clone();
+    // This goes on if the client leaves, so the lock has to stay with it.
+    let made = tokio::task::spawn_blocking(move || {
         let _running = running;
-        let made = engine.backup(&to).await;
+        let made = engine.backup_blocking(&to, &cancelled);
         match &made {
             Ok(_) => info!("Made the backup {}", to.display()),
             Err(e) => error!("Could not make the backup {}: {}", to.display(), e),

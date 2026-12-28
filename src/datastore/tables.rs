@@ -154,11 +154,9 @@ pub fn merge_files(
 ) -> Result<Option<DataFile>> {
     let temporary = folder.path.join(format!("{}.sst.tmp", id));
     let expected = inputs.iter().map(|file| file.table().count()).sum();
-    let mut builder = TableBuilder::create(temporary.clone(), expected)?;
+    let mut builder = TableBuilder::create(temporary, expected)?;
     for record in Scan::new(inputs, Bound::Unbounded, Bound::Unbounded) {
         if stop.load(SeqCst) {
-            drop(builder);
-            fs::remove_file(temporary)?;
             return Ok(None);
         }
         builder.add(&record?)?;

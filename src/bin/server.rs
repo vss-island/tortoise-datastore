@@ -251,6 +251,7 @@ async fn main() -> Result<()> {
     let metrics = Data::new(HttpMetrics::default());
     let limits = Data::new(Limits::new(config.max_requests));
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let running_backups = backups.clone();
     let server = HttpServer::new(move || {
         let mut app = App::new();
         if let Some(backups) = &backups {
@@ -286,6 +287,9 @@ async fn main() -> Result<()> {
     let server = server.run();
     let signals = actix_web::rt::spawn(stop_on_signal(server.handle()));
     server.await?;
+    if let Some(backups) = running_backups {
+        backups.stop().await;
+    }
     signals.abort();
     info!("Stopped");
     Ok(())

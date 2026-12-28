@@ -130,8 +130,10 @@ To keep an agent away from `main`, give it `http://127.0.0.1:8088/branches/try-1
 If both sides set a key to different values, a merge changes nothing and returns 409 with each such key and its values:
 
 ```json
-{"conflicts": [{"key": "user:1", "base": "Ada", "branch": "Ada Lovelace", "parent": "Ada King"}]}
+{"conflicts": [{"key": "user:1", "base": "Ada", "branch": "Ada Lovelace", "parent": "Ada King"}], "total": 1}
 ```
+
+It lists the first 1,000 of them at most, or 4 MiB. `total` is how many there are.
 
 Merge with `?on_conflict=branch` or `?on_conflict=parent` to pick a side for all of them. After a merge the branch stays, and the next merge only looks at later changes. It doesn't pick up what others changed in `main`, so make a new branch for that.
 
@@ -273,7 +275,7 @@ curl -X POST http://127.0.0.1:8088/backups
 | `POST /backups` | Copies the whole store, with all branches, as it is at that moment. Returns 201 once the copy is complete and has been read back. With [tokens](#limit-access) on, it needs one that can write to `*`. |
 | `GET /backups` | Lists the complete backups, oldest first. Needs a token that can read `*`. |
 
-Reads and writes go on during a backup. Each backup is a full copy and takes as much room as the store. The server makes one at a time and never deletes any, so remove old ones yourself. To make them regularly, run the `curl` command from cron or a similar tool. A folder that ends in `.partial` belongs to a backup that is running, or that was interrupted by a crash and can be deleted.
+Reads and writes go on during a backup. Each backup is a full copy and takes as much room as the store. The server makes one at a time and never deletes any, so remove old ones yourself. To make them regularly, run the `curl` command from cron or a similar tool. A folder that ends in `.partial` belongs to a backup that is running, or that was interrupted by a crash and can be deleted. Stopping the server cancels a backup that takes longer than the other requests in progress may take, and removes its folder.
 
 A backup is a data folder of its own. To restore one:
 
@@ -306,6 +308,8 @@ TORTOISE_ADDR=0.0.0.0:8088 TORTOISE_DATA_DIR=. TORTOISE_ALLOW_NO_AUTH=1 \
 ```
 
 The first start converts existing data files to a new format and then removes the old ones. Data files and the log, `wal.log`, both change, and the log now records which files belong to which branch, so never delete it. Earlier versions can't read either, so back up the data folder first if you may want to go back.
+
+If you start an earlier version on the data folder by mistake, it refuses to run, but some versions change the log first and keep the original as `wal.damaged.1`. If this version then reports a damaged log, stop the server and move the newest `wal.damaged.N` back to `wal.log`. `TORTOISE_RECOVER=1` would lose changes in this case.
 
 ## Test it
 

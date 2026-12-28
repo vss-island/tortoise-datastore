@@ -1,4 +1,4 @@
-use super::{Change, Record};
+use super::{Change, Conflict, Record};
 use crate::Result;
 
 /// The most a page holds, unless its first item alone is larger.
@@ -39,6 +39,17 @@ impl Item for Change {
 
     fn bytes(&self) -> usize {
         let values = [&self.before, &self.after];
+        self.key.len() + values.into_iter().flatten().map(String::len).sum::<usize>()
+    }
+}
+
+impl Item for Conflict {
+    fn into_key(self) -> String {
+        self.key
+    }
+
+    fn bytes(&self) -> usize {
+        let values = [&self.base, &self.branch, &self.parent];
         self.key.len() + values.into_iter().flatten().map(String::len).sum::<usize>()
     }
 }
