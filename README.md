@@ -92,6 +92,8 @@ TORTOISE_ADDR=0.0.0.0:8088 TORTOISE_DATA_DIR=. \
   TORTOISE_TLS_CERT=cert.pem TORTOISE_TLS_KEY=key.pem cargo run --bin server
 ```
 
+The first start converts existing data files to a new format and then removes the old ones. Earlier versions can't read the new files, so back up the data folder first if you may want to go back.
+
 ## Test it
 
 ```sh
