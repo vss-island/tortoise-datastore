@@ -10,7 +10,7 @@ pub trait Operations {
 pub struct Record {
     pub key: String,
     /// `None` marks the key as deleted. It is stored as `"value":null`.
-    #[serde(deserialize_with = "required_value")]
+    #[serde(deserialize_with = "required")]
     pub value: Option<String>,
     pub timestamp: u128,
 }
@@ -23,9 +23,10 @@ impl Record {
 
 /// Serde treats a missing `Option` field as `None`. Going through `deserialize_with` makes the
 /// field required, so a damaged line is an error and is never read as a delete.
-fn required_value<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+pub(crate) fn required<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de>,
 {
     Option::deserialize(deserializer)
 }
@@ -39,12 +40,14 @@ mod page;
 mod scan;
 mod table;
 mod tables;
+mod update;
 mod wal;
 
 pub use self::backup::{check_store, Checked};
 pub use self::branches::{BranchInfo, Change};
 pub use self::lsm::{Branch, Conflict, LsmEngine, Merged, OnConflict, Options};
 pub use self::page::{Page, PageLimit};
+pub use self::update::{Expected, KeyVersion, Update, Updated, Version};
 
 #[cfg(test)]
 mod tests {

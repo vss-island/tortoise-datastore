@@ -93,24 +93,29 @@ impl Store {
     }
 }
 
+const UPDATE: &str = r#"{"changes": [{"key": "b", "value": "v"}]}"#;
+
 /// Every request of the API, and the least that a token has to allow for it.
-const REQUESTS: [(&str, &str, &str, Needs); 26] = [
+const REQUESTS: [(&str, &str, &str, Needs); 29] = [
     ("GET", "/kv", "", Needs::ReadMain),
     ("GET", "/kv/a", "", Needs::ReadMain),
     ("PUT", "/kv/a", "v", Needs::WriteMain),
     ("DELETE", "/kv/a", "", Needs::WriteMain),
+    ("POST", "/kv", UPDATE, Needs::WriteMain),
     ("GET", "/branches/main/kv", "", Needs::ReadMain),
     ("PUT", "/branches/main/kv/a", "v", Needs::WriteMain),
     ("GET", "/branches/mine/kv", "", Needs::ReadMine),
     ("GET", "/branches/mine/kv/a", "", Needs::ReadMine),
     ("PUT", "/branches/mine/kv/a", "v", Needs::WriteMine),
     ("DELETE", "/branches/mine/kv/a", "", Needs::WriteMine),
+    ("POST", "/branches/mine/kv", UPDATE, Needs::WriteMine),
     ("GET", "/branches/mine/changes", "", Needs::ReadMine),
     ("GET", "/branches/other/kv", "", Needs::ReadAll),
     ("GET", "/branches/other/kv/a", "", Needs::ReadAll),
     ("GET", "/branches/other/changes", "", Needs::ReadAll),
     ("PUT", "/branches/other/kv/a", "v", Needs::WriteAll),
     ("DELETE", "/branches/other/kv/a", "", Needs::WriteAll),
+    ("POST", "/branches/other/kv", UPDATE, Needs::WriteAll),
     ("GET", "/branches", "", Needs::ReadAll),
     ("PUT", "/branches/new?from=mine", "", Needs::WriteAll),
     ("POST", "/branches/mine/merge", "", Needs::WriteAll),

@@ -32,6 +32,12 @@ pub enum DatastoreError {
     #[error("Branch names have 1 to 100 letters, digits, dots, dashes and underscores, and no dot at the start")]
     BranchName,
 
+    #[error("That is not a version. Pass one exactly as the server returned it")]
+    InvalidVersion,
+
+    #[error("The key {0} is changed more than once in the same update")]
+    RepeatedKey(String),
+
     #[error("Tokens need a server that was started with TORTOISE_ADMIN_TOKEN")]
     NoAdminToken,
 

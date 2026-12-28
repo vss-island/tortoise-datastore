@@ -287,6 +287,173 @@ async fn limits_the_size_of_a_value() {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
+/// Sends a request with headers, and returns its status and ETag.
+macro_rules! send_if {
+    ($app:expr, $method:ident, $uri:expr, $headers:expr) => {{
+        let mut request = TestRequest::$method().uri($uri).set_payload("new");
+        for (name, value) in $headers {
+            request = request.append_header((name, value.to_string()));
+        }
+        let response = call_service(&$app, request.to_request()).await;
+        let etag = response.headers().get("ETag");
+        let etag = etag.map(|value| value.to_str().unwrap().to_string());
+        (response.status().as_u16(), etag)
+    }};
+}
+
+const NO_HEADERS: [(&str, &str); 0] = [];
+
+#[actix_web::test]
+async fn single_changes_can_depend_on_what_the_key_holds() {
+    let (_dir, engine) = new_store();
+    let app = app!(engine);
+    send!(app, put, "/branches/b");
+    for uri in ["/kv/a", "/branches/b/kv/a"] {
+        let only_new = [("If-None-Match", "*")];
+        let only_existing = [("If-Match", "*")];
+        assert_eq!(send_if!(app, put, uri, only_existing).0, 412);
+        assert_eq!(send_if!(app, delete, uri, only_existing).0, 412);
+        assert_eq!(send!(app, get, uri).status(), StatusCode::NOT_FOUND);
+
+        let (status, first) = send_if!(app, put, uri, only_new);
+        assert_eq!(status, 204);
+        let first = first.unwrap();
+        assert_eq!(send_if!(app, put, uri, only_new), (412, None));
+        assert_eq!(
+            send_if!(app, get, uri, NO_HEADERS),
+            (200, Some(first.clone()))
+        );
+
+        let (status, second) = send_if!(app, put, uri, [("If-Match", &first)]);
+        assert_eq!(status, 204);
+        let second = second.unwrap();
+        assert_ne!(first, second);
+        for method_status in [
+            send_if!(app, put, uri, [("If-Match", &first)]).0,
+            send_if!(app, delete, uri, [("If-Match", &first)]).0,
+        ] {
+            assert_eq!(method_status, 412);
+        }
+
+        // Nothing that can't be checked is ignored.
+        let unquoted = second.trim_matches('"');
+        let bad = [
+            vec![("If-Match", "")],
+            vec![("If-Match", "\"other\"")],
+            vec![("If-Match", "W/\"1-00000000\"")],
+            vec![("If-Match", &second), ("If-Match", &first)],
+            vec![("If-Match", &second), ("If-None-Match", "*")],
+            vec![("If-None-Match", &first)],
+        ];
+        for headers in bad {
+            assert_eq!(send_if!(app, put, uri, headers.clone()).0, 400);
+            assert_eq!(send_if!(app, delete, uri, headers).0, 400);
+        }
+        assert_eq!(
+            send_if!(app, get, uri, NO_HEADERS),
+            (200, Some(second.clone()))
+        );
+        assert_eq!(send_if!(app, delete, uri, [("If-Match", unquoted)]).0, 204);
+        assert_eq!(send_if!(app, delete, uri, [("If-Match", unquoted)]).0, 412);
+    }
+}
+
+#[actix_web::test]
+async fn updates_several_keys_or_none() {
+    let (_dir, engine) = new_store();
+    let app = app!(engine);
+    send!(app, put, "/branches/b");
+    for uri in ["/kv", "/branches/b/kv"] {
+        send!(app, put, &format!("{uri}/stock"), "3");
+        send!(app, put, &format!("{uri}/cart"), "1");
+        let list: Value = read_body_json(send!(app, get, uri)).await;
+        let stock = &list["items"][1]["version"];
+        assert!(stock.is_string());
+        let update = json!({
+            "if": [{"key": "stock", "version": stock}, {"key": "order", "version": null}],
+            "changes": [
+                {"key": "stock", "value": "2"},
+                {"key": "order", "value": "1 item"},
+                {"key": "cart", "value": null},
+                {"key": "nothing", "value": null},
+            ],
+        })
+        .to_string();
+
+        let response = send!(app, post, uri, update.clone());
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = read_body_json(response).await;
+        let list: Value = read_body_json(send!(app, get, uri)).await;
+        let (order, stock) = (&list["items"][0], &list["items"][1]);
+        assert_eq!(list["items"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            (&order["value"], &stock["value"]),
+            (&json!("1 item"), &json!("2"))
+        );
+        assert_eq!(
+            body,
+            json!({"items": [
+                {"key": "stock", "version": stock["version"]},
+                {"key": "order", "version": order["version"]},
+                {"key": "cart", "version": null},
+                {"key": "nothing", "version": null},
+            ]})
+        );
+
+        let response = send!(app, post, uri, update);
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        let body: Value = read_body_json(response).await;
+        assert_eq!(
+            body,
+            json!({"refused": [
+                {"key": "stock", "version": stock["version"]},
+                {"key": "order", "version": order["version"]},
+            ]})
+        );
+        let after: Value = read_body_json(send!(app, get, uri)).await;
+        assert_eq!(after, list);
+    }
+}
+
+#[actix_web::test]
+async fn rejects_updates_that_are_not_clear() {
+    let (_dir, engine) = new_store();
+    let app = app!(engine);
+    let change = |key: &str| json!({"key": key, "value": "v"});
+    let many: Vec<Value> = (0..1001).map(|i| change(&i.to_string())).collect();
+    let check = json!({"key": "a", "version": null});
+    for body in [
+        json!(null),
+        json!({}),
+        json!({"if": []}),
+        json!({"changes": [{"key": "a"}]}),
+        json!({"changes": [{"key": "a", "value": 1}]}),
+        json!({"changes": [change("a"), change("b"), change("a")]}),
+        json!({"changes": [change("a"), change("")]}),
+        json!({"changes": [change("a"), change(&"k".repeat(16 * 1024 + 1))]}),
+        json!({"changes": many}),
+        json!({"changes": [change("a")], "if": vec![&check; 1001]}),
+        // A misspelt condition must not turn into no condition.
+        json!({"changes": [change("a")], "iff": [check]}),
+        json!({"changes": [change("a")], "if": [{"key": "a"}]}),
+        json!({"changes": [change("a")], "if": [{"key": "a", "version": "1"}]}),
+        json!({"changes": [change("a")], "if": [{"key": "a", "version": null, "x": 1}]}),
+    ] {
+        let response = send!(app, post, "/kv", body.to_string());
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+    let largest = json!({"changes": many[..1000], "if": vec![&check; 1000]});
+    let missing = send!(app, post, "/branches/no/kv", largest.to_string());
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert!(scan!(app, "/kv").0.is_empty());
+    let response = send!(app, post, "/kv", largest.to_string());
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let too_large = json!({"changes": [{"key": "a", "value": "v".repeat(256 * 1024)}]});
+    let response = send!(app, post, "/kv", too_large.to_string());
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
 #[actix_web::test]
 async fn pages_of_large_values_end_early_and_lose_nothing() {
     let (_dir, engine) = new_store();
@@ -317,5 +484,36 @@ async fn pages_of_large_values_end_early_and_lose_nothing() {
             start = next;
         }
         assert_eq!(found, expected);
+    }
+}
+
+#[actix_web::test]
+async fn every_listed_item_has_its_version_however_a_page_ends() {
+    let (_dir, engine) = new_store();
+    let app = app!(engine);
+    send!(app, put, "/branches/b");
+    for i in 10..30 {
+        let uri = format!("/branches/b/kv/k{i}");
+        send!(app, put, &uri, "v".repeat(256 * 1024));
+    }
+    // The first ends by the number of items, the second by their size.
+    for (limit, page_len) in [(3, 3), (1000, 15)] {
+        let mut count = 0;
+        let mut start = Some(String::new());
+        while let Some(from) = start {
+            let uri = format!("/branches/b/kv?limit={limit}&start={from}");
+            let page: Value = read_body_json(send!(app, get, &uri)).await;
+            let items = page["items"].as_array().unwrap();
+            start = page["next"].as_str().map(str::to_string);
+            assert!(items.len() == page_len || start.is_none());
+            for item in items {
+                let uri = format!("/branches/b/kv/{}", item["key"].as_str().unwrap());
+                let (_, etag) = send_if!(app, get, &uri, NO_HEADERS);
+                let version = item["version"].as_str().unwrap();
+                assert_eq!(etag.unwrap(), format!("\"{version}\""));
+            }
+            count += items.len();
+        }
+        assert_eq!(count, 20);
     }
 }
