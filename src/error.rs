@@ -47,7 +47,7 @@ pub enum DatastoreError {
     #[error("Another backup is running")]
     BackupRunning,
 
-    #[error("expires_in must be a number of seconds above 0")]
+    #[error("EXPIRESIN must be a number of seconds above 0")]
     TokenLifetime,
 
     #[error("Could not get random bytes: {0}")]

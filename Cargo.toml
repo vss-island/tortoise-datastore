@@ -23,7 +23,6 @@ imbl = "7"
 bytes = "1"
 socket2 = "0.6"
 tokio-openssl = "0.6"
-percent-encoding = "2.1"
 rand = "0.8.4"
 rlimit = "0.10"
 

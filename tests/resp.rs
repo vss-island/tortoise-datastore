@@ -1,135 +1,11 @@
-//! Talks to the server in the protocol of Redis, over real connections.
+//! The commands, as a client sees them.
+
+mod client;
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-use tokio::sync::watch;
-use tortoise_datastore::{AccessControl, Limits, LsmEngine, RespServer, RespStore};
-
-const ADMIN: &str = "an-admin-token-for-tests";
-
-struct Server {
-    address: String,
-    /// The server stops once this is dropped.
-    _stop: watch::Sender<bool>,
-    _dir: tempfile::TempDir,
-}
-
-impl Server {
-    async fn start(admin_token: Option<&str>) -> Server {
-        let dir = tempfile::tempdir().unwrap();
-        let store = RespStore {
-            engine: LsmEngine::open(dir.path()).unwrap(),
-            access: AccessControl::open(dir.path(), admin_token).unwrap(),
-            limits: Arc::new(Limits::new(1000)),
-            metrics: Arc::default(),
-            backups: None,
-        };
-        let server = RespServer::bind("127.0.0.1:0", None, 1000).await.unwrap();
-        let address = server.addrs().unwrap()[0].to_string();
-        let (stop, stopped) = watch::channel(false);
-        tokio::spawn(server.run(store, stopped, Duration::from_secs(5)));
-        Server {
-            address,
-            _stop: stop,
-            _dir: dir,
-        }
-    }
-
-    async fn connect(&self) -> Client {
-        let stream = TcpStream::connect(&self.address).await.unwrap();
-        Client(BufReader::new(stream))
-    }
-
-    /// A client that has sent a token, and the name of a branch if there is one.
-    async fn log_in(&self, login: &[&str]) -> Client {
-        let mut client = self.connect().await;
-        client.expect(&[&["AUTH"], login].concat(), "OK").await;
-        client
-    }
-}
-
-struct Client(BufReader<TcpStream>);
-
-fn command(parts: &[&str]) -> String {
-    let mut text = format!("*{}\r\n", parts.len());
-    for part in parts {
-        text += &format!("${}\r\n{part}\r\n", part.len());
-    }
-    text
-}
-
-impl Client {
-    async fn send(&mut self, text: &str) {
-        self.0.write_all(text.as_bytes()).await.unwrap();
-    }
-
-    /// The next answer in a short form: `[a 1 nil]` for a list, and `-CODE message` for an error.
-    async fn read(&mut self) -> String {
-        let mut line = String::new();
-        self.0.read_line(&mut line).await.unwrap();
-        let line = line.trim_end();
-        if line.is_empty() {
-            return "closed".to_string();
-        }
-        let (kind, rest) = line.split_at(1);
-        match kind {
-            "+" | ":" => rest.to_string(),
-            "_" => "nil".to_string(),
-            "$" | "*" if rest == "-1" => "nil".to_string(),
-            "$" => {
-                let mut text = vec![0; rest.parse::<usize>().unwrap() + 2];
-                self.0.read_exact(&mut text).await.unwrap();
-                text.truncate(text.len() - 2);
-                String::from_utf8(text).unwrap()
-            }
-            "*" | "%" => {
-                let each = if kind == "%" { 2 } else { 1 };
-                let mut items = Vec::new();
-                for _ in 0..rest.parse::<usize>().unwrap() * each {
-                    items.push(Box::pin(self.read()).await);
-                }
-                let (open, close) = if kind == "%" { ('{', '}') } else { ('[', ']') };
-                format!("{open}{}{close}", items.join(" "))
-            }
-            _ => line.to_string(),
-        }
-    }
-
-    async fn call(&mut self, parts: &[&str]) -> String {
-        self.send(&command(parts)).await;
-        self.read().await
-    }
-
-    #[track_caller]
-    fn expect<'a>(
-        &'a mut self,
-        parts: &'a [&'a str],
-        expected: &'a str,
-    ) -> impl std::future::Future<Output = ()> + 'a {
-        let caller = std::panic::Location::caller();
-        async move {
-            let answer = self.call(parts).await;
-            assert_eq!(answer, expected, "{parts:?} at {caller}");
-        }
-    }
-
-    #[track_caller]
-    fn expect_error<'a>(
-        &'a mut self,
-        parts: &'a [&'a str],
-        code: &'a str,
-    ) -> impl std::future::Future<Output = ()> + 'a {
-        let caller = std::panic::Location::caller();
-        async move {
-            let answer = self.call(parts).await;
-            let found = answer.split(' ').next().unwrap();
-            assert_eq!(found, format!("-{code}"), "{parts:?} at {caller}: {answer}");
-        }
-    }
-}
+use client::{command, Server};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 #[tokio::test]
 async fn standard_commands_do_what_they_do_in_redis() {
@@ -528,161 +404,6 @@ async fn branches_can_be_compared_merged_refreshed_and_dropped() {
     main.expect_error(&["BACKUP.CREATE"], "ERR").await;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Needs {
-    /// On the branch "mine".
-    Read,
-    Write,
-    ReadAll,
-    WriteAll,
-    Admin,
-}
-
-/// Every command that uses data, on the branch "mine", and the least that a token has to allow
-/// for it. The last ones are about another branch.
-const COMMANDS: [(&[&str], Needs); 28] = [
-    (&["GET", "a"], Needs::Read),
-    (&["MGET", "a"], Needs::Read),
-    (&["EXISTS", "a"], Needs::Read),
-    (&["WATCH", "a"], Needs::Read),
-    (&["UNWATCH"], Needs::Read),
-    (&["KV.GET", "a"], Needs::Read),
-    (&["KV.SCAN"], Needs::Read),
-    (&["SET", "a", "1"], Needs::Write),
-    (&["MSET", "a", "1"], Needs::Write),
-    (&["DEL", "a"], Needs::Write),
-    (&["KV.SET", "a", "1"], Needs::Write),
-    (&["KV.DEL", "a"], Needs::Write),
-    (&["KV.UPDATE", "SET", "a", "1"], Needs::Write),
-    (&["BRANCH.USE", "mine"], Needs::Read),
-    (&["BRANCH.CHANGES", "mine"], Needs::Read),
-    (&["BRANCH.LIST"], Needs::ReadAll),
-    (&["BRANCH.CREATE", "new"], Needs::WriteAll),
-    (&["BRANCH.MERGE", "mine"], Needs::WriteAll),
-    (&["BRANCH.REFRESH", "mine"], Needs::WriteAll),
-    (&["BRANCH.DROP", "new"], Needs::WriteAll),
-    (&["BACKUP.LIST"], Needs::ReadAll),
-    (&["BACKUP.CREATE"], Needs::WriteAll),
-    (&["TOKEN.CREATE", "*", "WRITE"], Needs::Admin),
-    (&["TOKEN.LIST"], Needs::Admin),
-    (&["TOKEN.REVOKE", "none"], Needs::Admin),
-    (&["BRANCH.CHANGES", "other"], Needs::ReadAll),
-    (&["BRANCH.USE", "other"], Needs::ReadAll),
-    (&["BRANCH.USE", "main"], Needs::ReadAll),
-];
-
-#[tokio::test]
-async fn every_command_checks_the_token() {
-    use Needs::*;
-    let server = Server::start(Some(ADMIN)).await;
-    let mut admin = server.log_in(&[ADMIN]).await;
-    for branch in ["mine", "other"] {
-        admin.expect(&["BRANCH.CREATE", branch], "OK").await;
-    }
-    let holders: [(&str, &str, &[Needs]); 4] = [
-        ("mine", "read", &[Read]),
-        ("mine", "write", &[Read, Write]),
-        ("*", "read", &[Read, ReadAll]),
-        ("*", "write", &[Read, Write, ReadAll, WriteAll]),
-    ];
-    for (branch, access, allowed) in holders {
-        let token = new_token(&mut admin, branch, access).await;
-        for (parts, needs) in COMMANDS {
-            let mut client = server.log_in(&["mine", &token.0]).await;
-            let answer = client.call(parts).await;
-            let refused = answer.starts_with("-NOPERM");
-            assert_eq!(
-                refused,
-                !allowed.contains(&needs),
-                "{parts:?} with {access} on {branch}: {answer}"
-            );
-        }
-        // A transaction needs what its commands need.
-        let mut client = server.log_in(&["mine", &token.0]).await;
-        client.expect(&["MULTI"], "OK").await;
-        client.expect(&["GET", "a"], "QUEUED").await;
-        assert!(client.call(&["EXEC"]).await.starts_with('['));
-        client.expect(&["MULTI"], "OK").await;
-        client.expect(&["SET", "a", "1"], "QUEUED").await;
-        match access {
-            "write" => client.expect(&["EXEC"], "[OK]").await,
-            _ => client.expect_error(&["EXEC"], "NOPERM").await,
-        }
-    }
-    let mut stranger = server.connect().await;
-    for (parts, _) in COMMANDS {
-        stranger.expect_error(parts, "NOAUTH").await;
-    }
-    for parts in [
-        &["PING"][..],
-        &["INFO"],
-        &["HELLO", "3"],
-        &["MULTI"],
-        &["NONSENSE"],
-    ] {
-        stranger.expect_error(parts, "NOAUTH").await;
-    }
-    for login in [
-        &["AUTH", "wrong"][..],
-        &["AUTH", "mine", "wrong"],
-        &["AUTH", ""],
-    ] {
-        stranger.expect_error(login, "WRONGPASS").await;
-    }
-    stranger.expect_error(&["GET", "a"], "NOAUTH").await;
-}
-
-/// Returns the token and its id.
-async fn new_token(admin: &mut Client, branch: &str, access: &str) -> (String, String) {
-    let made = admin
-        .call(&["TOKEN.CREATE", branch, access, "EXPIRESIN", "60"])
-        .await;
-    let mut parts = made.split(' ').skip(1).step_by(2);
-    let token = parts.next().unwrap().to_string();
-    (token, parts.next().unwrap().to_string())
-}
-
-#[tokio::test]
-async fn a_token_leads_to_its_branch_and_stops_working_at_once() {
-    let server = Server::start(Some(ADMIN)).await;
-    let mut admin = server.log_in(&["default", ADMIN]).await;
-    admin.expect(&["SET", "a", "main"], "OK").await;
-    admin.expect(&["BRANCH.CREATE", "mine"], "OK").await;
-    admin.expect(&["BRANCH.CREATE", "other"], "OK").await;
-    let (token, id) = new_token(&mut admin, "mine", "write").await;
-    for login in [
-        &[token.as_str()][..],
-        &["default", &token],
-        &["mine", &token],
-    ] {
-        let mut agent = server.log_in(login).await;
-        agent.expect(&["SET", "a", "mine"], "OK").await;
-        agent
-            .expect_error(&["AUTH", "other", &token], "NOPERM")
-            .await;
-        // A failed attempt changes nothing.
-        agent.expect_error(&["AUTH", "wrong"], "WRONGPASS").await;
-        agent.expect(&["GET", "a"], "mine").await;
-    }
-    admin.expect(&["GET", "a"], "main").await;
-    let mut agent = server.connect().await;
-    let hello = agent.call(&["HELLO", "3", "AUTH", "mine", &token]).await;
-    assert!(hello.starts_with("{server tortoise"), "{hello}");
-
-    agent.expect(&["MULTI"], "OK").await;
-    agent.expect(&["SET", "a", "late"], "QUEUED").await;
-    admin.expect(&["TOKEN.REVOKE", &id], "1").await;
-    agent.expect_error(&["EXEC"], "NOAUTH").await;
-    agent.expect_error(&["PING"], "NOAUTH").await;
-    admin.expect(&["TOKEN.REVOKE", &id], "0").await;
-
-    // Deleting a branch takes away its tokens.
-    let (token, _) = new_token(&mut admin, "mine", "write").await;
-    let mut agent = server.log_in(&[&token]).await;
-    admin.expect(&["BRANCH.DROP", "mine"], "OK").await;
-    agent.expect_error(&["SET", "a", "late"], "NOAUTH").await;
-}
-
 #[tokio::test]
 async fn large_values_work_and_too_large_ones_are_skipped() {
     let server = Server::start(None).await;
@@ -714,4 +435,59 @@ async fn large_values_work_and_too_large_ones_are_skipped() {
     many.extend(keys.iter().map(String::as_str));
     client.expect_error(&many, "ERR").await;
     client.expect(&many[..1001], "0").await;
+}
+
+#[tokio::test]
+async fn pages_of_large_values_end_early_and_lose_nothing() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    let keys: Vec<String> = (10..50).map(|i| format!("k{i}")).collect();
+    let mut fill = async |letter: &str| {
+        for key in &keys {
+            let value = letter.repeat(256 * 1024);
+            client.expect(&["SET", key, &value], "OK").await;
+        }
+        if letter == "a" {
+            client.expect(&["BRANCH.CREATE", "b"], "OK").await;
+            client.expect(&["BRANCH.USE", "b"], "OK").await;
+        }
+    };
+    fill("a").await;
+    fill("b").await;
+
+    // 4 MiB is 16 of these values, less the size of the keys. A change has two values.
+    for (list, page_len) in [(&["KV.SCAN"][..], 15), (&["BRANCH.CHANGES", "b"], 7)] {
+        let mut found = Vec::new();
+        let mut start = "k".to_string();
+        while start != "nil" {
+            let page = [list, &["LIMIT", "1000", "START", &start]].concat();
+            let page = client.call(&page).await;
+            let (next, items) = page[1..].split_once(' ').unwrap();
+            let keys = items.split('[').skip(2);
+            let keys: Vec<_> = keys.map(|item| item[..3].to_string()).collect();
+            assert!(keys.len() == page_len || next == "nil");
+            found.extend(keys);
+            start = next.to_string();
+        }
+        assert_eq!(found, keys);
+    }
+}
+
+#[tokio::test]
+async fn invalid_branch_names_are_like_missing_branches() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    for name in ["none", "a b", ".", ""] {
+        for missing in [
+            &["BRANCH.USE", name][..],
+            &["BRANCH.CHANGES", name],
+            &["BRANCH.MERGE", name],
+            &["BRANCH.REFRESH", name],
+            &["BRANCH.DROP", name],
+            &["BRANCH.CREATE", "new", "FROM", name],
+        ] {
+            client.expect_error(missing, "NOBRANCH").await;
+        }
+    }
+    client.expect(&["BRANCH.LIST"], "[[main nil]]").await;
 }

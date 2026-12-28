@@ -5,15 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use actix_web::dev::ServerHandle;
-use actix_web::middleware::from_fn;
-use actix_web::{get, web::Data, App, HttpResponse, HttpServer, Responder};
+use actix_web::{web::Data, App, HttpServer};
 use anyhow::{bail, Context, Result};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tortoise_datastore::{
-    check_store, configure, limit_requests, record_requests, require_token, AccessControl,
-    BackupFolder, HttpMetrics, Limits, LsmEngine, Options, RespMetrics, RespServer, RespStore,
+    check_store, configure, AccessControl, BackupFolder, Limits, LsmEngine, Options, RespMetrics,
+    RespServer, RespStore,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -23,8 +22,9 @@ const DEFAULT_RESP_ADDR: &str = "127.0.0.1:8089";
 const DEFAULT_DATA_DIR: &str = "data";
 const DEFAULT_LOG_FILTER: &str = "warn,server=info";
 const DEFAULT_MAX_REQUESTS: usize = 1024;
-/// For each protocol. More clients wait until others disconnect. Fewer fit if the system allows few open files.
+/// More clients wait until others disconnect. Fewer fit if the system allows few open files.
 const MAX_CONNECTIONS: usize = 10_000;
+const MAX_HTTP_CONNECTIONS: usize = 100;
 /// How long requests that have started may take when the server is stopped. Docker kills a
 /// container 10 seconds after asking it to stop.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
@@ -157,10 +157,10 @@ fn has_old_data(dir: &Path) -> bool {
 }
 
 /// Raises the limit on open files as far as the system allows. Connections count towards it, like
-/// data files, so those of each protocol get a quarter of it.
+/// data files, so they get half of it.
 fn max_connections() -> usize {
     let open_files = rlimit::increase_nofile_limit(rlimit::INFINITY).unwrap_or(1024);
-    MAX_CONNECTIONS.min(open_files as usize / 4)
+    MAX_CONNECTIONS.min(open_files as usize / 2)
 }
 
 /// Lets requests in progress finish when the server is asked to stop. A second request to
@@ -206,11 +206,6 @@ async fn stop_on_signal(
     Ok(())
 }
 
-#[get("/")]
-async fn hello() -> impl Responder {
-    HttpResponse::Ok().body("Hello world!")
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let filter =
@@ -245,7 +240,7 @@ async fn main() -> Result<()> {
             let path = fs::create_dir_all(dir).and_then(|_| dir.canonicalize());
             let path =
                 path.with_context(|| format!("could not create backup folder {}", dir.display()))?;
-            Some(Data::new(BackupFolder::new(path)))
+            Some(BackupFolder::new(path))
         }
     };
     // The storage engine opens some of its files relative to the current directory.
@@ -265,39 +260,25 @@ async fn main() -> Result<()> {
         .with_context(|| format!("could not open data in {}", data_dir.display()))?;
     let access = AccessControl::open(&data_dir, config.admin_token.as_deref())?;
 
-    let access_data = Data::new(access.clone());
-    let metrics = Data::new(HttpMetrics::default());
-    let limits = Data::new(Limits::new(config.max_requests));
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let running_backups = backups.clone();
-    let resp_metrics = Data::new(RespMetrics::default());
+    let metrics = Data::new(RespMetrics::default());
     let store = RespStore {
         engine: engine.clone(),
         access: access.clone(),
-        limits: limits.clone().into_inner(),
-        metrics: resp_metrics.clone().into_inner(),
-        backups: backups.as_ref().map(|backups| backups.get_ref().clone()),
+        limits: Limits::new(config.max_requests),
+        metrics: metrics.clone().into_inner(),
+        backups: backups.clone(),
     };
+    let app_access = access.clone();
     let server = HttpServer::new(move || {
-        let mut app = App::new();
-        if let Some(backups) = &backups {
-            app = app.app_data(backups.clone());
-        }
-        app.app_data(Data::new(engine.clone()))
-            .app_data(access_data.clone())
+        App::new()
+            .app_data(Data::new(engine.clone()))
+            .app_data(Data::new(app_access.clone()))
             .app_data(metrics.clone())
-            .app_data(limits.clone())
-            .app_data(resp_metrics.clone())
-            // The last one runs first. So refused requests are counted too, and those without
-            // a token take no place from others.
-            .wrap(from_fn(limit_requests))
-            .wrap(from_fn(require_token))
-            .wrap(from_fn(record_requests))
-            .service(hello)
             .configure(configure)
     })
-    .workers(workers)
-    .max_connections((max_connections / workers).max(1))
+    // Only monitoring uses it.
+    .workers(1)
+    .max_connections(MAX_HTTP_CONNECTIONS)
     .shutdown_timeout(SHUTDOWN_TIMEOUT.as_secs())
     .disable_signals();
     let (server, scheme) = match tls {
@@ -332,7 +313,7 @@ async fn main() -> Result<()> {
         Err(e) if !e.is_cancelled() => return Err(e.into()),
         _ => {}
     }
-    if let Some(backups) = running_backups {
+    if let Some(backups) = backups {
         backups.stop().await;
     }
     signals.abort();

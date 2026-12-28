@@ -1,12 +1,22 @@
-use actix_web::{web::Data, HttpResponse, Responder};
+use actix_web::web::{self, Data};
+use actix_web::{HttpResponse, Responder};
 use prometheus::TextEncoder;
 use tracing::error;
 
 use crate::auth::{Access, AccessError, Caller};
-use crate::{HttpMetrics, LsmEngine, RespMetrics};
+use crate::{LsmEngine, RespMetrics};
+
+/// Adds what monitoring needs over HTTP. It expects an `LsmEngine` and an `AccessControl` as app
+/// data. Everything about the data itself is in `resp`.
+pub fn configure(config: &mut web::ServiceConfig) {
+    config
+        .route("/", web::get().to(|| async { "Tortoise data store" }))
+        .route("/health", web::get().to(health))
+        .route("/metrics", web::get().to(metrics));
+}
 
 /// Fails only if a restart is needed, so that it can be used to trigger one.
-pub async fn health(engine: Data<LsmEngine>) -> impl Responder {
+async fn health(engine: Data<LsmEngine>) -> impl Responder {
     if engine.is_writable() {
         HttpResponse::Ok().body("ok")
     } else {
@@ -15,19 +25,15 @@ pub async fn health(engine: Data<LsmEngine>) -> impl Responder {
     }
 }
 
-pub async fn metrics(
+async fn metrics(
     caller: Caller,
-    http: Option<Data<HttpMetrics>>,
     resp: Option<Data<RespMetrics>>,
 ) -> Result<HttpResponse, AccessError> {
     let mut families = caller.store(Access::Read)?.metrics();
-    if let Some(http) = http {
-        families.extend(http.collect());
-    }
     if let Some(resp) = resp {
         families.extend(resp.collect());
     }
-    // Before a request is answered there is nothing to report about requests, and the
+    // Before a command is answered there is nothing to report about commands, and the
     // encoder refuses empty families.
     families.retain(|family| !family.get_metric().is_empty());
     Ok(match TextEncoder::new().encode_to_string(&families) {
