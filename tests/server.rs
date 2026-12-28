@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -11,12 +12,15 @@ use tempfile::TempDir;
 struct Server {
     process: Child,
     address: String,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 impl Server {
     fn start(settings: &[(&str, &str)]) -> Server {
-        let dir = tempfile::tempdir().unwrap();
+        Server::start_in(tempfile::tempdir().unwrap(), settings)
+    }
+
+    fn start_in(dir: TempDir, settings: &[(&str, &str)]) -> Server {
         let mut process = Command::new(env!("CARGO_BIN_EXE_server"))
             .env("TORTOISE_ADDR", "127.0.0.1:0")
             .env("TORTOISE_DATA_DIR", dir.path())
@@ -35,7 +39,7 @@ impl Server {
         Server {
             process,
             address,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -51,6 +55,14 @@ impl Server {
     fn get(&self, path: &str) -> String {
         read(self.send(&format!(
             "GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+        )))
+    }
+
+    fn request(&self, method: &str, path: &str, body: &str) -> String {
+        let length = body.len();
+        read(self.send(&format!(
+            "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+             Content-Length: {length}\r\n\r\n{body}"
         )))
     }
 
@@ -205,4 +217,65 @@ fn requests_without_a_token_take_no_place_and_health_stays_open() {
          Authorization: Bearer an-admin-token-for-tests\r\n\r\n",
     ));
     assert!(metrics.starts_with("HTTP/1.1 200"), "{metrics}");
+}
+
+/// Runs `server check` and returns whether it found the store undamaged.
+fn check(folder: &Path) -> bool {
+    let checked = Command::new(env!("CARGO_BIN_EXE_server"))
+        .arg("check")
+        .arg(folder)
+        .output()
+        .unwrap();
+    checked.status.success()
+}
+
+#[test]
+fn a_backup_can_be_checked_and_started() {
+    let backups = tempfile::tempdir().unwrap();
+    let setting = [("TORTOISE_BACKUP_DIR", backups.path().to_str().unwrap())];
+    let server = Server::start(&setting);
+    server.request("PUT", "/kv/a", "before");
+    server.request("PUT", "/branches/b", "");
+    server.request("PUT", "/branches/b/kv/a", "in b");
+    let made = server.request("POST", "/backups", "");
+    assert!(made.starts_with("HTTP/1.1 201"), "{made}");
+    let made: serde_json::Value =
+        serde_json::from_str(made.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(made["branches"], 2);
+    server.request("PUT", "/kv/a", "after");
+    let name = made["name"].as_str().unwrap();
+    // As a crash would leave it.
+    std::fs::create_dir(backups.path().join("unfinished.partial")).unwrap();
+    let listed = server.request("GET", "/backups", "");
+    assert!(listed.ends_with(&format!(r#"{{"items":[{{"name":"{name}"}}]}}"#)));
+
+    let backup = backups.path().join(name);
+    assert!(check(&backup));
+    assert!(!check(server.dir.path()), "it is running");
+    let copy = tempfile::tempdir().unwrap();
+    std::fs::create_dir(copy.path().join("sst")).unwrap();
+    for file in ["wal.log", "sst/00.sst"] {
+        std::fs::copy(backup.join(file), copy.path().join(file)).unwrap();
+    }
+    let restored = Server::start_in(copy, &[]);
+    assert!(restored.get("/kv/a").ends_with("before"));
+    assert!(restored.get("/branches/b/kv/a").ends_with("in b"));
+    assert!(server.get("/kv/a").ends_with("after"));
+
+    let log = backup.join("wal.log");
+    let mut bytes = std::fs::read(&log).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    std::fs::write(&log, bytes).unwrap();
+    assert!(!check(&backup));
+}
+
+#[test]
+fn backups_need_a_folder() {
+    let server = Server::start(&[]);
+    for method in ["GET", "POST"] {
+        let response = server.request(method, "/backups", "");
+        assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+        assert!(response.contains("TORTOISE_BACKUP_DIR"));
+    }
 }

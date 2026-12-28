@@ -10,6 +10,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
+use super::backup::{self, Checked};
 use super::branches::{BranchData, BranchInfo, Branches, Change, State, MAIN_NAME};
 use super::folder::Folder;
 use super::metrics::EngineMetrics;
@@ -261,6 +262,14 @@ impl LsmEngine {
     pub fn branches(&self) -> Vec<BranchInfo> {
         let branches = self.branches.read().unwrap().clone();
         branches.list()
+    }
+
+    /// Copies the store as it is now, with all branches, to the new folder `to`. Reads and
+    /// writes go on meanwhile. The copy can be opened like any store.
+    pub async fn backup(&self, to: impl Into<PathBuf>) -> Result<Checked> {
+        let to = to.into();
+        let branches = self.branches.read().unwrap().clone();
+        tokio::task::spawn_blocking(move || backup::write(&branches, &to)).await?
     }
 
     /// Whether changes can be saved. If not, only opening the store again can help.
@@ -1570,6 +1579,139 @@ mod tests {
             replaced_logs, changed_files
         );
         assert!(replaced_logs > 5 && changed_files > 40, "too few cases");
+    }
+
+    /// Backs up at moments when the content is known, and again while others write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backup_is_the_store_at_one_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut model = empty_model();
+        for round in 0..8 {
+            for step in 0..200 {
+                random_step(&engine, &mut model, &mut rng, round * 200 + step).await;
+            }
+            let to = backups.path().join(round.to_string());
+            let written = engine.backup(&to).await.unwrap();
+            assert_eq!(written.branches, model.len());
+            assert_eq!(crate::check_store(&to).unwrap(), written);
+            let copy = LsmEngine::open_with(&to, SMALL).unwrap();
+            check(&copy, &model).await;
+            // A store of its own, which can go on without the other.
+            random_step(&copy, &mut model.clone(), &mut rng, 0).await;
+            check(&engine, &model).await;
+        }
+
+        // Each writer counts up, so a backup must hold all numbers below its highest.
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let (engine, done) = (engine.clone(), done.clone());
+                tokio::spawn(async move {
+                    for i in 0..1500 {
+                        let key = format!("w{}-{:05}", writer, i);
+                        engine.put(key, i.to_string()).await.unwrap();
+                    }
+                    done.fetch_add(1, SeqCst);
+                })
+            })
+            .collect();
+        let mut during = 0;
+        for round in 0.. {
+            let running = done.load(SeqCst) < 8;
+            let to = backups.path().join(format!("during{}", round));
+            engine.backup(&to).await.unwrap();
+            let copy = LsmEngine::open(&to).unwrap();
+            for writer in 0..8 {
+                let prefix = format!("w{}-", writer);
+                let (from, end) = (prefix.clone(), format!("w{}.", writer));
+                let found = copy
+                    .scan(Bound::Included(from), Bound::Excluded(end), usize::MAX)
+                    .await
+                    .unwrap();
+                for (i, record) in found.iter().enumerate() {
+                    assert_eq!(record.key, format!("{}{:05}", prefix, i));
+                }
+                if !running {
+                    assert_eq!(found.len(), 1500);
+                }
+            }
+            if !running {
+                break;
+            }
+            during += 1;
+        }
+        assert!(during > 1, "only {} backups during writes", during);
+        for writer in writers {
+            writer.await.unwrap();
+        }
+        check_files(&engine, dir.path()).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_backup_leaves_nothing_and_never_replaces_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        write_keys(&engine, 200).await;
+        engine.settle().await;
+        let to = backups.path().join("b");
+        fs::create_dir(&to).unwrap();
+        assert!(engine.backup(&to).await.is_err());
+        fs::remove_dir(&to).unwrap();
+
+        // A damaged data file must not end up in a backup.
+        let name = data_files(dir.path()).into_keys().next().unwrap();
+        let path = dir.path().join("sst").join(name);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[30] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert!(engine.backup(&to).await.is_err());
+        assert_eq!(fs::read_dir(backups.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn checking_finds_damage_anywhere_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        write_keys(&engine, 200).await;
+        engine.settle().await;
+        assert!(crate::check_store(dir.path()).is_err(), "it is in use");
+        let copies = tempfile::tempdir().unwrap();
+        let to = copies.path().join("b");
+        engine.backup(&to).await.unwrap();
+
+        let log = to.join("wal.log");
+        let mut paths = vec![log.clone()];
+        paths.extend(
+            data_files(&to)
+                .into_keys()
+                .map(|name| to.join("sst").join(name)),
+        );
+        for path in paths {
+            if path.ends_with("00.sst") {
+                continue;
+            }
+            let good = fs::read(&path).unwrap();
+            for position in (0..good.len()).step_by(good.len() / 50 + 1) {
+                let mut bad = good.clone();
+                bad[position] ^= 1;
+                fs::write(&path, &bad).unwrap();
+                assert!(
+                    crate::check_store(&to).is_err(),
+                    "{:?} at {}",
+                    path,
+                    position
+                );
+                assert_eq!(fs::read(&path).unwrap(), bad);
+            }
+            fs::remove_file(&path).unwrap();
+            assert!(crate::check_store(&to).is_err());
+            fs::write(&path, good).unwrap();
+        }
+        crate::check_store(&to).unwrap();
     }
 
     #[tokio::test]

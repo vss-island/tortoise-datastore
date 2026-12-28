@@ -189,6 +189,7 @@ Settings are environment variables, and all of them are optional.
 | --- | --- | --- |
 | `TORTOISE_ADDR` | `127.0.0.1:8088` | Address and port to listen on. |
 | `TORTOISE_DATA_DIR` | `data` | Folder for the data files. Created if it is missing. |
+| `TORTOISE_BACKUP_DIR` | not set | Folder for [backups](#back-up-and-restore). Created if it is missing. |
 | `TORTOISE_TLS_CERT` | not set | Certificate chain file, in PEM format. Set it together with the key to serve HTTPS. |
 | `TORTOISE_TLS_KEY` | not set | Private key file, in PEM format. |
 | `TORTOISE_ADMIN_TOKEN` | not set | [Requires tokens](#limit-access), and is the one that allows everything. At least 20 characters. |
@@ -255,12 +256,44 @@ Above `TORTOISE_MAX_REQUESTS`, a request gets a 503 with a `Retry-After` header 
 
 On SIGTERM or Ctrl+C the server accepts no new connections, finishes the requests in progress within 8 seconds, and exits. A second signal stops it at once. Either way, and even if it is killed, every change it confirmed is saved.
 
+## Back up and restore
+
+Set `TORTOISE_BACKUP_DIR`, ideally to a folder on another disk. Then ask the running server for a backup:
+
+```sh
+curl -X POST http://127.0.0.1:8088/backups
+```
+
+```json
+{"name": "20261228T190000.000Z", "branches": 2, "data_files": 3, "bytes": 1048576}
+```
+
+| Request | Result |
+| --- | --- |
+| `POST /backups` | Copies the whole store, with all branches, as it is at that moment. Returns 201 once the copy is complete and has been read back. With [tokens](#limit-access) on, it needs one that can write to `*`. |
+| `GET /backups` | Lists the complete backups, oldest first. Needs a token that can read `*`. |
+
+Reads and writes go on during a backup. Each backup is a full copy and takes as much room as the store. The server makes one at a time and never deletes any, so remove old ones yourself. To make them regularly, run the `curl` command from cron or a similar tool. A folder that ends in `.partial` belongs to a backup that is running, or that was interrupted by a crash and can be deleted.
+
+A backup is a data folder of its own. To restore one:
+
+1. Stop the server.
+2. Check the backup. This reads everything in it, and changes nothing.
+   ```sh
+   cargo run --bin server check backups/20261228T190000.000Z
+   ```
+3. Copy it to a new folder, so that the backup stays as it is, and start the server with `TORTOISE_DATA_DIR` set to that folder.
+
+`check` also works on the data folder of a stopped server.
+
+Access tokens are not part of a backup, because restoring them could bring back a token that you have revoked since. To keep the current ones, copy `tokens.json` from the old data folder.
+
 ## Damaged files
 
 The log, `wal.log`, and the data files have checksums, so damage is reported and never returned as data.
 
 - **Interrupted write:** after a crash or a power loss, the end of the log can hold a write that was never confirmed. The server drops it and starts normally. If it can't rule out damage to a confirmed write, it logs a warning and keeps a copy of the log as `wal.damaged.1`.
-- **Damaged log:** if anything before the last write is damaged, the server doesn't start, because confirmed changes are missing. Restore a backup if you have one. Otherwise start the server once with `TORTOISE_RECOVER=1`. It skips the damaged parts, logs what it skipped, and keeps the original log as `wal.damaged.1` and data files that it can't place as `sst/N.sst.unused`. If the start of the log is damaged, or a data file is missing, only a backup helps.
+- **Damaged log:** if anything before the last write is damaged, the server doesn't start, because confirmed changes are missing. [Restore a backup](#back-up-and-restore) if you have one. Otherwise start the server once with `TORTOISE_RECOVER=1`. It skips the damaged parts, logs what it skipped, and keeps the original log as `wal.damaged.1` and data files that it can't place as `sst/N.sst.unused`. If the start of the log is damaged, or a data file is missing, only a backup helps.
 - **Damaged data file:** the server doesn't start if it can't open a file. If only some records in it are damaged, reading those returns a 500.
 
 ## Upgrade from an earlier version

@@ -96,7 +96,7 @@ impl Store {
 const UPDATE: &str = r#"{"changes": [{"key": "b", "value": "v"}]}"#;
 
 /// Every request of the API, and the least that a token has to allow for it.
-const REQUESTS: [(&str, &str, &str, Needs); 27] = [
+const REQUESTS: [(&str, &str, &str, Needs); 29] = [
     ("GET", "/kv", "", Needs::ReadMain),
     ("GET", "/kv/a", "", Needs::ReadMain),
     ("PUT", "/kv/a", "v", Needs::WriteMain),
@@ -121,6 +121,8 @@ const REQUESTS: [(&str, &str, &str, Needs); 27] = [
     ("POST", "/branches/mine/merge", "", Needs::WriteAll),
     ("DELETE", "/branches/new", "", Needs::WriteAll),
     ("GET", "/metrics", "", Needs::ReadAll),
+    ("GET", "/backups", "", Needs::ReadAll),
+    ("POST", "/backups", "", Needs::WriteAll),
     ("GET", "/tokens", "", Needs::Admin),
     (
         "POST",
@@ -140,6 +142,12 @@ enum Needs {
     ReadAll,
     WriteAll,
     Admin,
+}
+
+/// The access was fine, even if there was nothing to do.
+fn got_through(status: u16, uri: &str) -> bool {
+    // Without a backup folder, that is a conflict.
+    status < 300 || status == 404 || (uri == "/backups" && status == 409)
 }
 
 #[actix_web::test]
@@ -170,7 +178,7 @@ async fn every_request_checks_the_token() {
             let status = store.status(&token, method, uri, body).await;
             let what = format!("{method} {uri} with {access} on {branch}: {status}");
             if allowed.contains(&needs) {
-                assert!(status < 300 || status == 404, "{what}");
+                assert!(got_through(status, uri), "{what}");
             } else {
                 assert_eq!(status, 403, "{what}");
             }
@@ -178,7 +186,7 @@ async fn every_request_checks_the_token() {
     }
     for (method, uri, body, _) in REQUESTS {
         let status = store.status(ADMIN, method, uri, body).await;
-        assert!(status < 300 || status == 404, "{method} {uri}: {status}");
+        assert!(got_through(status, uri), "{method} {uri}: {status}");
     }
 }
 

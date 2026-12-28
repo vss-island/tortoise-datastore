@@ -1,3 +1,4 @@
+mod backups;
 mod branches;
 mod kv;
 mod operations;
@@ -8,8 +9,10 @@ use actix_web::{web, HttpResponse};
 use tracing::error;
 
 use crate::error::DatastoreError;
+pub use backups::BackupFolder;
 
-/// Adds the whole API. It expects an `LsmEngine` and an `AccessControl` as app data. Handlers
+/// Adds the whole API. It expects an `LsmEngine` and an `AccessControl` as app data, and takes
+/// backups only if there is a `BackupFolder` too. Handlers
 /// get at the data through a `Caller`, which checks what the request's token allows.
 pub fn configure(config: &mut web::ServiceConfig) {
     // The same requests work on the main branch and, below its path, on any other. So a client
@@ -42,6 +45,11 @@ pub fn configure(config: &mut web::ServiceConfig) {
             web::get().to(branches::changes),
         )
         .route("/branches/{branch}/merge", web::post().to(branches::merge))
+        .service(
+            web::resource("/backups")
+                .route(web::get().to(backups::list))
+                .route(web::post().to(backups::create)),
+        )
         .service(
             web::resource("/tokens")
                 .route(web::get().to(tokens::list))
