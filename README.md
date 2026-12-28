@@ -258,6 +258,10 @@ Above `TORTOISE_MAX_REQUESTS`, a request gets a 503 with a `Retry-After` header 
 
 On SIGTERM or Ctrl+C the server accepts no new connections, finishes the requests in progress within 8 seconds, and exits. A second signal stops it at once. Either way, and even if it is killed, every change it confirmed is saved.
 
+## Disk space
+
+Deleting keys or overwriting them with much smaller values frees their space in the background, once about half as many keys as the older files hold have been changed. Until then the old values stay on disk. They also stay as long as a branch still has them, so delete branches that you no longer need.
+
 ## Back up and restore
 
 Set `TORTOISE_BACKUP_DIR`, ideally to a folder on another disk. Then ask the running server for a backup:

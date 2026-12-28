@@ -8,7 +8,8 @@
 //! list wins. Files from earlier versions can hold an older record in a later file, so a
 //! read can't simply stop at the first file that has the key.
 //!
-//! Merging keeps delete markers, because they also hide records in older files.
+//! Merging keeps delete markers, because they also hide records in older files. Only a merge
+//! that includes the oldest file of every branch with these files can drop them.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -32,6 +33,11 @@ const MERGE_WIDTH: usize = 4;
 /// Above this many files in a branch, a merge may also combine files that other branches
 /// share with files that they don't. That costs disk space but keeps reads fast.
 const MAX_SPLIT_FILES: usize = 16;
+/// Files are out of date once the newer ones have this share of their number of records, 1 in 2,
+/// but take less than 1 in 4 of their bytes. Then they are mostly delete markers or much smaller
+/// values, and files of similar size alone would leave the old values on disk for good.
+const STALE_COUNT: u64 = 2;
+const STALE_BYTES: u64 = 4;
 /// How many old JSON files are combined into one new file on startup.
 const LEGACY_BATCH: usize = 64;
 
@@ -112,6 +118,22 @@ pub fn get_from(
     Ok(best)
 }
 
+/// Finds the longest run of files that starts with ones that are out of date. `split` is as for
+/// `pick_merge`.
+pub fn pick_stale(sizes: &[u64], counts: &[u64], split: &[bool]) -> Option<Range<usize>> {
+    (0..sizes.len()).find_map(|start| {
+        let end = (start + 1..sizes.len())
+            .find(|i| split[i - 1])
+            .unwrap_or(sizes.len());
+        let sum = |numbers: &[u64], range: Range<usize>| numbers[range].iter().sum::<u64>();
+        let is_stale = (start + 1..end).any(|newer| {
+            sum(counts, newer..end) * STALE_COUNT >= sum(counts, start..newer)
+                && sum(sizes, newer..end) * STALE_BYTES < sum(sizes, start..newer)
+        });
+        is_stale.then_some(start..end)
+    })
+}
+
 /// Finds a run of at least `MERGE_WIDTH` neighbouring files to merge. `sizes` are the files
 /// of one branch. `split[i]` says that some other branch has only one of the files `i` and
 /// `i + 1`.
@@ -150,6 +172,7 @@ pub fn merge_files(
     folder: &Folder,
     id: u64,
     inputs: &[Arc<DataFile>],
+    drop_deleted: bool,
     stop: &AtomicBool,
 ) -> Result<Option<DataFile>> {
     let temporary = folder.path.join(format!("{}.sst.tmp", id));
@@ -159,7 +182,10 @@ pub fn merge_files(
         if stop.load(SeqCst) {
             return Ok(None);
         }
-        builder.add(&record?)?;
+        let record = record?;
+        if !(drop_deleted && record.is_deleted()) {
+            builder.add(&record)?;
+        }
     }
     let merged = builder.finish(id, &folder.path_of(id), &folder.open_files)?;
     info!(
@@ -529,7 +555,7 @@ mod tests {
     }
 
     fn merge(dir: &TempDir, id: u64, inputs: &[Arc<DataFile>]) -> Arc<DataFile> {
-        let merged = merge_files(&folder(dir), id, inputs, &AtomicBool::new(false));
+        let merged = merge_files(&folder(dir), id, inputs, false, &AtomicBool::new(false));
         Arc::new(merged.unwrap().unwrap())
     }
 
@@ -616,9 +642,29 @@ mod tests {
     fn a_merge_that_is_stopped_leaves_no_file() {
         let dir = tempdir().unwrap();
         let inputs = [file(&dir, 1, &[record("a", "", 1)])];
-        let stopped = merge_files(&folder(&dir), 2, &inputs, &AtomicBool::new(true)).unwrap();
+        let stopped =
+            merge_files(&folder(&dir), 2, &inputs, false, &AtomicBool::new(true)).unwrap();
         assert!(stopped.is_none());
         assert_eq!(file_names(&dir), ["1.sst"]);
+    }
+
+    #[test]
+    fn picks_a_file_whose_values_are_mostly_replaced_or_deleted() {
+        let none = [false; 3];
+        assert_eq!(pick_stale(&[1000, 10], &[10, 5], &none), Some(0..2));
+        assert_eq!(pick_stale(&[1000, 10], &[10, 4], &none), None);
+        assert_eq!(pick_stale(&[1000, 5, 5], &[10, 3, 3], &none), Some(0..3));
+        // As large as the old values, so these are merged by size.
+        assert_eq!(pick_stale(&[1000, 500], &[10, 5], &none), None);
+        assert_eq!(
+            pick_stale(&[9000, 1000, 9], &[99, 10, 9], &none),
+            Some(1..3)
+        );
+        // None of the old files is out of date by itself.
+        assert_eq!(pick_stale(&[900, 100, 50], &[9, 1, 10], &none), Some(0..3));
+        // Another branch still needs the old file.
+        assert_eq!(pick_stale(&[1000, 10], &[10, 5], &[true, false]), None);
+        assert_eq!(pick_stale(&[1000], &[10], &none), None);
     }
 
     #[test]
