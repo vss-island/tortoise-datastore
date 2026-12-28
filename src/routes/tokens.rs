@@ -1,11 +1,8 @@
-use actix_web::{
-    web::{self, Bytes},
-    HttpResponse,
-};
+use actix_web::{web, HttpResponse};
 use serde::Serialize;
 use serde_json::json;
 
-use super::error_response;
+use super::{error_response, Body};
 use crate::auth::{AccessError, Caller, NewToken, TokenInfo};
 
 #[derive(Serialize)]
@@ -23,7 +20,7 @@ pub async fn list(caller: Caller) -> Result<HttpResponse, AccessError> {
 }
 
 /// Takes the body as JSON whatever its content type is, so that `curl -d` just works.
-pub async fn create(caller: Caller, body: Bytes) -> Result<HttpResponse, AccessError> {
+pub async fn create(caller: Caller, Body(body): Body) -> Result<HttpResponse, AccessError> {
     let tokens = caller.tokens()?;
     let new: NewToken = match serde_json::from_slice(&body) {
         Ok(new) => new,

@@ -2,7 +2,16 @@ mod branches;
 mod kv;
 mod tokens;
 
-use actix_web::{web, HttpResponse};
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use actix_web::{
+    dev::Payload,
+    error::ErrorRequestTimeout,
+    web::{self, Bytes},
+    FromRequest, HttpRequest, HttpResponse,
+};
 use tracing::error;
 
 use crate::error::DatastoreError;
@@ -40,6 +49,27 @@ pub fn configure(config: &mut web::ServiceConfig) {
                 .route(web::post().to(tokens::create)),
         )
         .route("/tokens/{id}", web::delete().to(tokens::revoke));
+}
+
+/// How long a client may take to send a body.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A whole request body, which has to arrive in time.
+pub struct Body(Bytes);
+
+impl FromRequest for Body {
+    type Error = actix_web::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self, Self::Error>>>>;
+
+    fn from_request(request: &HttpRequest, payload: &mut Payload) -> Self::Future {
+        let bytes = Bytes::from_request(request, payload);
+        Box::pin(async move {
+            match tokio::time::timeout(BODY_TIMEOUT, bytes).await {
+                Ok(bytes) => Ok(Body(bytes?)),
+                Err(_) => Err(ErrorRequestTimeout("The body took too long to arrive")),
+            }
+        })
+    }
 }
 
 fn error_response(e: DatastoreError) -> HttpResponse {

@@ -1,5 +1,7 @@
+use std::net::SocketAddr;
 use std::ops::Bound;
 use std::path::Path;
+use std::time::Duration;
 
 use actix_web::{
     body::to_bytes,
@@ -7,9 +9,11 @@ use actix_web::{
     http::{header, Method, StatusCode},
     test::{call_service, init_service, TestRequest},
     web::Data,
-    App,
+    App, HttpServer,
 };
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tortoise_datastore::{configure, AccessControl, LsmEngine};
 
 const ADMIN: &str = "an-admin-token-for-tests";
@@ -329,7 +333,7 @@ async fn tokens_expire() {
         .token(json!({"branch": "main", "access": "read", "expires_in": 2}))
         .await;
     assert_eq!(store.status(&token, "GET", "/kv", "").await, 200);
-    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
     assert_eq!(store.status(&token, "GET", "/kv", "").await, 401);
     let list = store.json("GET", "/tokens", "").await;
     assert_eq!(list["items"], json!([]));
@@ -390,4 +394,86 @@ async fn unusable_settings_stop_the_server() {
     .await;
     let response = call_service(&app, TestRequest::get().uri("/kv").to_request()).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+/// Sends the headers and half the body, and returns once the server has the headers.
+async fn start_put(addr: SocketAddr, token: &str) -> TcpStream {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "PUT /branches/try/kv/a HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
+         Expect: 100-continue\r\nContent-Length: 4\r\n\r\n"
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    // The server asks for the body when it starts to read it, after it checked the token.
+    let mut reply = [0; 25];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"HTTP/1.1 100 Continue\r\n\r\n");
+    client.write_all(b"la").await.unwrap();
+    client
+}
+
+/// Sends the rest of the body and returns the status.
+async fn finish_put(mut client: TcpStream) -> String {
+    client.write_all(b"te").await.unwrap();
+    let mut reply = [0; 12];
+    client.read_exact(&mut reply).await.unwrap();
+    String::from_utf8(reply[9..].to_vec()).unwrap()
+}
+
+#[actix_web::test]
+async fn a_body_that_arrives_after_the_token_is_gone_is_not_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path());
+    store.json("PUT", "/branches/try", "").await;
+    let (engine, access) = (store.engine.clone(), store.access.clone());
+    let server = HttpServer::new(move || {
+        App::new()
+            .app_data(Data::new(engine.clone()))
+            .app_data(Data::new(access.clone()))
+            .configure(configure)
+    })
+    .workers(1)
+    .bind("127.0.0.1:0")
+    .unwrap();
+    let addr = server.addrs()[0];
+    let server = server.run();
+    let handle = server.handle();
+    actix_web::rt::spawn(server);
+    let value = || async {
+        let uri = "/branches/try/kv/a";
+        store.status(ADMIN, "GET", uri, "").await
+    };
+
+    let limited = json!({"branch": "try", "access": "write"});
+    let (token, _) = store.token(limited.clone()).await;
+    let put = start_put(addr, &token).await;
+    assert_eq!(finish_put(put).await, "204");
+    store
+        .status(ADMIN, "DELETE", "/branches/try/kv/a", "")
+        .await;
+
+    let (token, id) = store.token(limited.clone()).await;
+    let put = start_put(addr, &token).await;
+    let uri = format!("/tokens/{id}");
+    assert_eq!(store.status(ADMIN, "DELETE", &uri, "").await, 204);
+    assert_eq!(finish_put(put).await, "401");
+    assert_eq!(value().await, 404);
+
+    let expiring = json!({"branch": "try", "access": "write", "expires_in": 2});
+    let (token, _) = store.token(expiring).await;
+    let put = start_put(addr, &token).await;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(finish_put(put).await, "401");
+    assert_eq!(value().await, 404);
+
+    let (token, _) = store.token(limited).await;
+    let put = start_put(addr, &token).await;
+    assert_eq!(
+        store.status(ADMIN, "DELETE", "/branches/try", "").await,
+        204
+    );
+    store.json("PUT", "/branches/try", "").await;
+    assert_eq!(finish_put(put).await, "401");
+    assert_eq!(value().await, 404);
+    handle.stop(false).await;
 }

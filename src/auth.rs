@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::future::{ready, Future, Ready};
 use std::io::{ErrorKind, Write};
-use std::ops::Bound;
+use std::ops::{Bound, Deref};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,7 +18,7 @@ use actix_web::{
 use openssl::{memcmp, rand::rand_bytes, sha::sha256};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedRwLockReadGuard};
 use tracing::{error, info};
 
 use crate::error::{DatastoreError, Result};
@@ -78,6 +78,10 @@ struct Grant {
     expires_at: Option<u64>,
     /// SHA-256 of the secret in hex. The secret is random, so a slow hash would add nothing.
     secret_hash: String,
+    /// Held for reading by requests that are using the token. Whoever takes the token away can
+    /// wait for them with a write lock.
+    #[serde(skip)]
+    in_use: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Grant {
@@ -166,18 +170,20 @@ impl AccessControl {
         self.0.is_some()
     }
 
-    fn role(&self, request: &HttpRequest) -> std::result::Result<Role, AccessError> {
-        let Some(tokens) = &self.0 else {
-            return Ok(Role::Admin);
-        };
-        request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok()?.split_once(' '))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .and_then(|(_, token)| tokens.role(token.trim()))
-            .ok_or(AccessError::NoToken)
+    fn role(&self, token: Option<&str>) -> std::result::Result<Role, AccessError> {
+        match &self.0 {
+            None => Ok(Role::Admin),
+            Some(tokens) => token
+                .and_then(|token| tokens.role(token))
+                .ok_or(AccessError::NoToken),
+        }
     }
+}
+
+fn bearer_token(request: &HttpRequest) -> Option<&str> {
+    let value = request.headers().get(header::AUTHORIZATION)?;
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
 }
 
 impl Tokens {
@@ -192,9 +198,14 @@ impl Tokens {
         // `memcmp::eq` panics on different lengths, which a hand-edited file could have.
         let matches = hash.len() == grant.secret_hash.len()
             && memcmp::eq(hash.as_bytes(), grant.secret_hash.as_bytes());
-        matches.then(|| Role::Limited {
+        if !matches {
+            return None;
+        }
+        Some(Role::Limited {
             branch: grant.branch.clone(),
             access: grant.access,
+            // Nobody takes the write lock before the token is gone from `grants`.
+            in_use: grant.in_use.clone().try_read_owned().ok()?,
         })
     }
 
@@ -236,12 +247,33 @@ fn save(path: &Path, grants: &Grants) -> Result<()> {
 
 enum Role {
     Admin,
-    Limited { branch: String, access: Access },
+    Limited {
+        branch: String,
+        access: Access,
+        in_use: OwnedRwLockReadGuard<()>,
+    },
 }
 
-/// Whoever sent a request, with a valid token if the server needs one.
+/// Something that the caller may use. As long as this exists, taking away the caller's token
+/// waits, so that nothing is done with a token after it is revoked.
+pub struct Allowed<T> {
+    value: T,
+    _in_use: Option<OwnedRwLockReadGuard<()>>,
+}
+
+impl<T> Deref for Allowed<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+/// Whoever sent a request. The token is checked when the request arrives, so that nobody can
+/// upload anything without one, and again by each method here, because it may have been revoked
+/// while the rest of the request was on its way.
 pub struct Caller {
-    role: Role,
+    token: Option<String>,
     access: AccessControl,
     engine: LsmEngine,
 }
@@ -257,8 +289,9 @@ impl FromRequest for Caller {
             error!("The app needs an LsmEngine and an AccessControl as app data");
             return ready(Err(AccessError::NotSetUp));
         };
-        ready(access.role(request).map(|role| Caller {
-            role,
+        let token = bearer_token(request);
+        ready(access.role(token).map(|_| Caller {
+            token: token.map(str::to_string),
             access: access.get_ref().clone(),
             engine: engine.get_ref().clone(),
         }))
@@ -267,25 +300,43 @@ impl FromRequest for Caller {
 
 impl Caller {
     /// One branch, if the caller has this access to it.
-    pub fn branch(&self, name: &str, needed: Access) -> std::result::Result<Branch, AccessError> {
-        match &self.role {
-            Role::Limited { branch, access }
-                if *access < needed || (branch != EVERY_BRANCH && branch != name) =>
-            {
-                Err(AccessError::Forbidden)
-            }
-            _ => Ok(self.engine.branch(name)),
-        }
+    pub fn branch(
+        &self,
+        name: &str,
+        needed: Access,
+    ) -> std::result::Result<Allowed<Branch>, AccessError> {
+        self.allow(name, needed, self.engine.branch(name))
     }
 
     /// The whole store, if the caller has this access to every branch.
-    pub fn store(&self, needed: Access) -> std::result::Result<&LsmEngine, AccessError> {
-        self.branch(EVERY_BRANCH, needed).map(|_| &self.engine)
+    pub fn store(&self, needed: Access) -> std::result::Result<Allowed<LsmEngine>, AccessError> {
+        self.allow(EVERY_BRANCH, needed, self.engine.clone())
+    }
+
+    fn allow<T>(
+        &self,
+        name: &str,
+        needed: Access,
+        value: T,
+    ) -> std::result::Result<Allowed<T>, AccessError> {
+        let in_use = match self.access.role(self.token.as_deref())? {
+            Role::Admin => None,
+            Role::Limited {
+                branch,
+                access,
+                in_use,
+            } if access >= needed && (branch == EVERY_BRANCH || branch == name) => Some(in_use),
+            Role::Limited { .. } => return Err(AccessError::Forbidden),
+        };
+        Ok(Allowed {
+            value,
+            _in_use: in_use,
+        })
     }
 
     /// The tokens, if the caller may manage them.
     pub fn tokens(&self) -> std::result::Result<TokenAdmin, AccessError> {
-        match self.role {
+        match self.access.role(self.token.as_deref())? {
             Role::Admin => Ok(TokenAdmin {
                 tokens: self.access.0.clone(),
                 engine: self.engine.clone(),
@@ -306,15 +357,23 @@ impl Caller {
         Ok(run_to_end(async move {
             // Held until the branch is gone, so that nobody can make a token for it meanwhile.
             let changing = tokens.changing.lock().await;
-            let limited_to_it = |grant: &Grant| grant.branch == branch.name();
-            let has_tokens = tokens.grants.read().unwrap().values().any(limited_to_it);
+            let revoked: Vec<_> = {
+                let grants = tokens.grants.read().unwrap();
+                let limited_to_it = |grant: &&Grant| grant.branch == branch.name();
+                let in_use = |grant: &Grant| grant.in_use.clone();
+                grants.values().filter(limited_to_it).map(in_use).collect()
+            };
             // Main can't be deleted, so its tokens have to stay.
-            if has_tokens && branch.name() != main {
+            if !revoked.is_empty() && branch.name() != main {
                 tokens
                     .update(&changing, |grants| {
-                        grants.retain(|_, grant| !limited_to_it(grant))
+                        grants.retain(|_, grant| grant.branch != branch.name())
                     })
                     .await?;
+                // These only use this branch, so they can't be waiting for `changing`.
+                for in_use in revoked {
+                    let _ = in_use.write().await;
+                }
             }
             branch.drop_branch().await
         })
@@ -359,6 +418,7 @@ impl TokenAdmin {
             created_at,
             expires_at,
             secret_hash: hex(&sha256(secret.as_bytes())),
+            in_use: Arc::default(),
         };
         let info = TokenInfo::new(&id, &grant);
         run_to_end(async move {
@@ -401,14 +461,18 @@ impl TokenAdmin {
         let tokens = self.tokens.ok_or(DatastoreError::NoAdminToken)?;
         run_to_end(async move {
             let changing = tokens.changing.lock().await;
-            if !tokens.grants.read().unwrap().contains_key(&id) {
+            let grant = tokens.grants.read().unwrap().get(&id).cloned();
+            let Some(grant) = grant else {
                 return Ok(false);
-            }
+            };
             tokens
                 .update(&changing, |grants| {
                     grants.remove(&id);
                 })
                 .await?;
+            // A request with this token may be waiting for `changing` to delete a branch.
+            drop(changing);
+            let _ = grant.in_use.write().await;
             info!("Revoked token {}", id);
             Ok(true)
         })
@@ -437,4 +501,73 @@ fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn caller(engine: &LsmEngine, access: &AccessControl, token: &str) -> Caller {
+        Caller {
+            token: Some(token.to_string()),
+            access: access.clone(),
+            engine: engine.clone(),
+        }
+    }
+
+    /// A request that was allowed just before still belongs to the old branch, so a new one with
+    /// the same name can't be made until it is done.
+    #[actix_web::test]
+    async fn taking_a_token_away_waits_for_requests_that_use_it() {
+        const ADMIN: &str = "an-admin-token-for-tests";
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        let access = AccessControl::open(dir.path(), Some(ADMIN)).unwrap();
+        let admin = caller(&engine, &access, ADMIN);
+        engine.main().create_branch("try").await.unwrap();
+        let new = |branch: &str| NewToken {
+            branch: branch.to_string(),
+            access: Access::Write,
+            expires_in: None,
+        };
+        let make = |branch: &str| admin.tokens().unwrap().create(new(branch));
+        let wait = Duration::from_millis(100);
+
+        let (token, info) = make("try").await.unwrap();
+        let agent = caller(&engine, &access, &token);
+        let allowed = agent.branch("try", Access::Write).unwrap();
+        let mut revoke = Box::pin(admin.tokens().unwrap().revoke(info.id));
+        assert!(tokio::time::timeout(wait, &mut revoke).await.is_err());
+        assert!(agent.branch("try", Access::Write).is_err());
+        drop(allowed);
+        assert!(revoke.await.unwrap());
+
+        let (token, _) = make("try").await.unwrap();
+        let agent = caller(&engine, &access, &token);
+        let allowed = agent.branch("try", Access::Write).unwrap();
+        let mut delete = Box::pin(admin.delete_branch("try"));
+        assert!(tokio::time::timeout(wait, &mut delete).await.is_err());
+        allowed.put("a".into(), "old".into()).await.unwrap();
+        drop(allowed);
+        delete.await.unwrap().unwrap();
+        assert!(engine.branches().iter().all(|branch| branch.name != "try"));
+
+        // A token for every branch can be revoked while it is deleting one.
+        for _ in 0..20 {
+            engine.main().create_branch("try").await.unwrap();
+            make("try").await.unwrap();
+            let (token, info) = make(EVERY_BRANCH).await.unwrap();
+            let agent = caller(&engine, &access, &token);
+            let both = async {
+                let revoke = admin.tokens().unwrap().revoke(info.id);
+                tokio::join!(agent.delete_branch("try"), revoke)
+            };
+            let (deleted, revoked) = tokio::time::timeout(Duration::from_secs(10), both)
+                .await
+                .expect("revoking and deleting wait for each other");
+            deleted.unwrap().unwrap();
+            assert!(revoked.unwrap());
+        }
+    }
 }

@@ -35,7 +35,7 @@ curl -X DELETE http://127.0.0.1:8088/kv/user:1
 | `DELETE /kv/{key}` | Returns 204 once the delete is saved to disk, or 404 if the key doesn't exist. |
 | `GET /kv` | Lists keys and values in key order. |
 
-Keys and values are UTF-8 text, and anything else gets a 400. Percent-encode special characters in keys. A value can be up to 256 KiB (262,144 bytes), and a larger one gets a 413.
+Keys and values are UTF-8 text, and anything else gets a 400. Percent-encode special characters in keys. A value can be up to 256 KiB (262,144 bytes), and a larger one gets a 413. One that takes longer than 30 seconds to arrive gets a 408.
 
 `GET /kv` accepts these query parameters, all optional:
 
@@ -123,7 +123,7 @@ The agent sends its token in the same header. The server only stores a hash, so 
 | `GET /tokens` | Lists the tokens that work now, without their secrets. |
 | `DELETE /tokens/{id}` | Revokes a token. Returns 204. |
 
-These three need the admin token. Deleting a branch also revokes the tokens limited to it. A request without a valid token gets a 401, and one that its token doesn't allow gets a 403.
+These three need the admin token. Once a token is revoked or has expired, a request that is still being sent with it fails too. Deleting a branch also revokes the tokens limited to it. A request without a valid token gets a 401, and one that its token doesn't allow gets a 403.
 
 To replace the admin token, restart the server with a new one. The other tokens keep working, and are kept in `tokens.json` in the data folder.
 
