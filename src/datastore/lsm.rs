@@ -640,22 +640,20 @@ impl Batch {
         }
     }
 
-    /// Adds the change, if there is one, and answers once it is saved.
+    /// Adds the change, if there is one, and answers once the batch is saved. That goes for errors
+    /// too, because an earlier change in the batch can be the reason.
     fn answer<T: 'static>(&mut self, answer: Answer<T>, outcome: Result<(T, Option<Entry>)>) {
         let added = outcome.and_then(|(value, entry)| {
             entry.map_or(Ok(()), |entry| self.add(entry))?;
             Ok(value)
         });
-        // The caller may have gone away, which is fine: the change is saved.
-        match added {
-            Ok(value) => self.confirms.push(Box::new(move |failure| {
-                let _ = answer.send(match failure {
-                    None => Ok(value),
-                    Some(reason) => Err(DatastoreError::WriteFailed(reason.to_string())),
-                });
-            })),
-            Err(e) => drop(answer.send(Err(e))),
-        }
+        self.confirms.push(Box::new(move |failure| {
+            // The caller may have gone away, which is fine: the change is saved.
+            let _ = answer.send(match failure {
+                None => added,
+                Some(reason) => Err(DatastoreError::WriteFailed(reason.to_string())),
+            });
+        }));
     }
 }
 
@@ -738,6 +736,8 @@ struct Rewriting {
 impl Writer {
     fn run(mut self, mut queue: mpsc::UnboundedReceiver<Command>) {
         self.start_merge();
+        // Else the log of a server that is stopped before its first write would only ever grow.
+        self.start_rewrite();
         while !self.stop.load(SeqCst) {
             let Some(first) = queue.blocking_recv() else {
                 break;
@@ -1822,6 +1822,41 @@ mod tests {
         let engine = LsmEngine::with_unwritable_log(dir.path());
         assert!(engine.put("k".into(), "v".into()).await.is_err());
         assert_eq!(read(&engine, "k").await, None);
+    }
+
+    /// Whoever gets one relies on the branch, but it is gone after a crash.
+    #[tokio::test]
+    async fn no_error_comes_from_a_change_that_was_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::with_unwritable_log(dir.path());
+        let main = engine.main();
+        let created = (0..200).map(|_| main.create_branch(named("b")));
+        for created in futures_util::future::join_all(created).await {
+            let e = created.err().unwrap();
+            assert!(matches!(e, DatastoreError::WriteFailed(_)), "{}", e);
+        }
+    }
+
+    #[tokio::test]
+    async fn shortens_a_long_log_without_waiting_for_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        for i in 0..2000 {
+            engine.put("k".into(), i.to_string().into()).await.unwrap();
+        }
+        drop(engine);
+        let len = || fs::metadata(dir.path().join("wal.log")).unwrap().len();
+        assert!(len() > 100_000);
+        let options = Options {
+            max_log_growth: 10_000,
+            ..Options::default()
+        };
+        let _engine = LsmEngine::open_with(dir.path(), options).unwrap();
+        let start = Instant::now();
+        while len() > 10_000 {
+            assert!(start.elapsed().as_secs() < 20, "still {} bytes", len());
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
