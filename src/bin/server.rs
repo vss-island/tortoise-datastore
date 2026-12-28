@@ -215,7 +215,11 @@ async fn hello() -> impl Responder {
 async fn main() -> Result<()> {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        // They go to stderr, and if nobody reads that any more either, the thread would panic.
+        .log_internal_errors(false)
+        .init();
 
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     match &arguments[..] {
