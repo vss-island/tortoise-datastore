@@ -1,4 +1,3 @@
-mod probe;
+mod kv;
 
-pub use probe::get_probe;
-pub use probe::update_probe;
+pub use kv::{delete_key, get_key, put_key, scan_keys};
