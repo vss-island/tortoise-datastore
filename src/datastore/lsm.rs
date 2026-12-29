@@ -3194,6 +3194,19 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         assert_eq!(make("d", "b"), (all, bytes.len() as u64 + 1));
         assert!(crate::check_store(&at("b")).is_err());
+
+        // Nor is a file that is really somewhere else.
+        #[cfg(unix)]
+        {
+            let elsewhere = at("elsewhere.sst");
+            let name = data_files(&at("d")).into_keys().next().unwrap();
+            let path = at("d").join("sst").join(name);
+            fs::rename(&path, &elsewhere).unwrap();
+            std::os::unix::fs::symlink("../../elsewhere.sst", &path).unwrap();
+            let (all, new) = make("e", "d");
+            assert_eq!(new, fs::metadata(&elsewhere).unwrap().len());
+            assert!(new < all);
+        }
     }
 
     #[tokio::test]

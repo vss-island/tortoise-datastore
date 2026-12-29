@@ -102,6 +102,12 @@ fn fill(state: &Branches, to: &Path, before: Option<&Path>, cancelled: &AtomicBo
         if same.is_some_and(|same| share(table.path(), &same, &copy).unwrap_or(false)) {
             shared += table.size();
         } else {
+            // Some network file systems report an error though they made the link. Writing the
+            // copy would then change the older backup.
+            match fs::remove_file(&copy) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
             fs::copy(table.path(), &copy)?;
         }
         File::open(&copy)?.sync_all()?;
@@ -119,6 +125,10 @@ fn fill(state: &Branches, to: &Path, before: Option<&Path>, cancelled: &AtomicBo
 /// store that began as a copy of this one.
 fn share(file: &Path, same: &Path, copy: &Path) -> std::io::Result<bool> {
     const BUFFER: usize = 1 << 18;
+    // A link to a symbolic link would lead nowhere from another folder.
+    if !same.symlink_metadata()?.is_file() {
+        return Ok(false);
+    }
     if fs::metadata(file)?.len() != fs::metadata(same)?.len() {
         return Ok(false);
     }
