@@ -128,6 +128,12 @@ pub enum Ask {
         start: Text,
         count: usize,
     },
+    /// Makes or drops an index on `t`. No answer to anything else may depend on it.
+    Index {
+        branch: String,
+        prefix: String,
+        create: bool,
+    },
     /// The names of sets, from one on.
     Sets {
         branch: String,

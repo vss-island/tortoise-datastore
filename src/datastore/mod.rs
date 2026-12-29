@@ -50,6 +50,7 @@ mod metrics;
 mod name;
 mod page;
 mod scan;
+mod stored_index;
 mod table;
 mod tables;
 mod update;
@@ -67,6 +68,7 @@ pub(crate) use self::key::MAX_KEY_LEN;
 pub use self::lsm::{Branch, Conflict, LsmEngine, Merged, OnConflict, Options, Snapshot};
 pub use self::name::BranchName;
 pub use self::page::{first_page, key_range, Page, PageLimit};
+pub use self::stored_index::{Indexed, Stage, StoredIndex};
 pub use self::update::{Edit, Expected, KeyVersion, Update, Updated, Version};
 pub use self::value::Value;
 pub use self::vectors::{

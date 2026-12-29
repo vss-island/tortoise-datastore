@@ -25,7 +25,7 @@ A key is UTF-8 text. New ones have 1 to 16 KiB and don't start with a NUL charac
 
 Keys that start with a NUL character belong to Tortoise, and clients can't use them. The [sets of vectors](../src/datastore/vectors/mod.rs) are such records, and each [vector](../src/datastore/vectors/vector.rs) has the version of its layout in its first bytes.
 
-Indexes for `KV.SCAN` with `WHERE` are only in memory, see [index.rs](../src/datastore/index.rs), and so are the codes of vectors. Nothing in the data folder depends on them.
+The records of [stored indexes](../src/datastore/stored_index.rs) have such keys too. Which indexes a branch has is in the log. The other indexes for `KV.SCAN` with `WHERE` are only in memory, see [index.rs](../src/datastore/index.rs), and so are the codes of vectors. Nothing in the data folder depends on those.
 
 ## Versions
 
@@ -36,9 +36,11 @@ The first entry of the log has its version, and each data file has one too. A ve
 | none | `sst/N.log`, JSON | The first versions. Converted to the current format at the first start. |
 | 1 | 1 | Branches. Data files are sorted, have checksums and are read from disk. |
 | 2 | 1 | The log is written in batches with checksums. Later, `flush_older` and `refresh` entries were added, and the state at its start was split into parts. |
-| 3 | 1 | Values can be any bytes. Later, `flush_base` entries were added, then `expire` entries, and in copies of other stores `joined` ones. |
+| 3 | 1 | Values can be any bytes. Later, `flush_base` entries were added, then `expire` entries, and in copies of other stores `joined` ones, and `indexes` entries for branches with stored indexes. |
 
 Vectors came after log version 3 and didn't change it, because they are ordinary records for the versions before. Sets that compare vectors by dot product or Euclidean distance came later. They have another `distance` in their definition, which earlier versions don't know, so for them the commands on such a set are errors.
+
+An earlier version would write to a branch without keeping its indexes up to date. It refuses a log with an `indexes` entry, so it can open the store again once all indexes are dropped and the log has been written anew.
 
 A log keeps its version until Tortoise writes it anew, which it does whenever the log has grown enough.
 

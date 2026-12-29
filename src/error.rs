@@ -61,6 +61,15 @@ pub enum DatastoreError {
     #[error("The vector set was made by a later version of Tortoise")]
     UnknownSet,
 
+    #[error("The field and the prefix of an index can have up to 1024 bytes each")]
+    IndexName,
+
+    #[error("A branch can have up to 16 indexes. Drop one first")]
+    TooManyIndexes,
+
+    #[error("The index or its branch was changed by somebody else meanwhile. Look at INDEX.LIST and try again")]
+    IndexChanged,
+
     #[error("The work was stopped, because nobody waits for it any more")]
     Stopped,
 

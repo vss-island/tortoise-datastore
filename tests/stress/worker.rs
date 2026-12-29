@@ -214,6 +214,7 @@ impl Worker {
                 self.create_set(branch, set)
             }
             113..=119 => self.search(),
+            124 => self.change_index(),
             125 => self.expire(),
             126..=127 => self.use_expiring(),
             _ => self.list_vectors(),
@@ -571,6 +572,27 @@ impl Worker {
             return self.expect(ask, expected);
         }
         self.change(ask, after, expected)
+    }
+
+    /// Whatever becomes of it, all other answers stay the same.
+    fn change_index(&mut self) -> Checked {
+        if self.number >= 16 {
+            // A branch can't have that many indexes.
+            return self.list_vectors();
+        }
+        let branch = self.branch();
+        let ask = Ask::Index {
+            branch: branch.clone(),
+            prefix: prefix_of(self.number),
+            create: self.rng.gen_bool(0.7),
+        };
+        self.read(ask, |model, answer| {
+            match model.branches.contains_key(&branch) {
+                true if matches!(answer, Answer::Flags(_)) => Ok(()),
+                true => wrong(answer),
+                false => same(answer, &Answer::NoBranch),
+            }
+        })
     }
 
     /// The server first makes the set disappear, and then deletes its vectors.

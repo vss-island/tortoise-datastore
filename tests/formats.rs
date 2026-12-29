@@ -1,12 +1,13 @@
 //! Stores as earlier versions left them, which every later version has to read.
 //!
 //! Add one for each version that changes what is stored, and never change the ones that are
-//! there. This writes five for the current version, to `tests/formats/NAME`, and to that with:
+//! there. This writes six for the current version, to `tests/formats/NAME`, and to that with:
 //!
 //! - `-long-log`: The log has never been shortened, so it has all kinds of changes in it.
 //! - `-emptied`: Everything was deleted, which leaves a data file without records.
 //! - `-copy`: The store was a copy of another one.
 //! - `-distances`: Sets of vectors that are not compared by cosine.
+//! - `-indexes`: Stored indexes, one of them only in a branch.
 //!
 //! ```sh
 //! TORTOISE_FORMAT=NAME cargo test --test formats -- --ignored
@@ -21,8 +22,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tortoise_datastore::{
-    Attributes, Definition, Distance, Edit, Element, Follower, LsmEngine, Nearest, OnConflict,
-    Options, Part, SetName, Shape, Update, Vector, VectorSet,
+    key_range, Attributes, Condition, Definition, Distance, Edit, Element, Follower, Indexed,
+    LsmEngine, Nearest, OnConflict, Options, PageLimit, Part, SetName, Shape, Stage, Update,
+    Vector, VectorSet,
 };
 
 fn folder() -> PathBuf {
@@ -77,6 +79,7 @@ fn copy(from: &Path, to: &Path) {
 #[tokio::test]
 async fn reads_the_stores_of_earlier_versions() {
     let (mut stores, mut with_vectors, mut with_distances) = (0, 0, 0);
+    let mut with_indexes = 0;
     for store in fs::read_dir(folder()).unwrap() {
         let store = store.unwrap().path();
         let expected = fs::read_to_string(store.join("expected.json")).unwrap();
@@ -88,6 +91,7 @@ async fn reads_the_stores_of_earlier_versions() {
         assert_eq!(contents(&engine).await, expected, "{}", store.display());
         with_vectors += usize::from(check_vectors(&engine));
         with_distances += usize::from(check_distances(&engine));
+        with_indexes += usize::from(check_indexes(&engine));
         // Changes enough to write new files and a new log.
         for i in 0..400 {
             let key = format!("new{:03}", i);
@@ -103,9 +107,11 @@ async fn reads_the_stores_of_earlier_versions() {
         assert_eq!(contents(&engine).await, expected, "{}", store.display());
         check_vectors(&engine);
         check_distances(&engine);
+        check_indexes(&engine);
         stores += 1;
     }
-    assert!(stores >= 22 && with_vectors >= 2 && with_distances >= 1);
+    assert!(stores >= 23 && with_vectors >= 2 && with_distances >= 1);
+    assert!(with_indexes >= 1);
 }
 
 #[tokio::test]
@@ -286,6 +292,78 @@ fn check_distances(engine: &LsmEngine) -> bool {
         assert_eq!(hits.len(), 90);
         let hit = hits.iter().find(|hit| hit.element == "element040").unwrap();
         assert!((hit.score - score).abs() < 1e-3, "{hit:?}");
+    }
+    true
+}
+
+#[tokio::test]
+#[ignore = "writes a store for the current version"]
+async fn write_indexes() {
+    let name = std::env::var("TORTOISE_FORMAT").expect("TORTOISE_FORMAT is the name");
+    let store = folder().join(format!("{}-indexes", name));
+    assert!(!store.exists(), "never change a store that is there");
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LsmEngine::open_with(dir.path(), options()).unwrap();
+    let main = engine.main();
+    let indexed = |field: &str, prefix: &str| Indexed::new(field.into(), prefix.into()).unwrap();
+    let mut branch = None;
+    for i in 0..120 {
+        if i == 40 {
+            main.create_index(indexed("tags", "")).await.unwrap();
+        }
+        if i == 60 {
+            let created = main.create_branch("indexes".parse().unwrap()).await;
+            let created = created.unwrap();
+            created.create_index(indexed("size", "k1")).await.unwrap();
+            branch = Some(created);
+        }
+        let tags: Vec<String> = match i {
+            // More than an index keeps apart.
+            90 => (0..200).map(|tag| tag.to_string()).collect(),
+            _ => vec!["all".to_string(), (i % 7).to_string()],
+        };
+        let value = json!({ "tags": tags, "size": i % 5 }).to_string();
+        let to = branch.as_ref().filter(|_| i % 2 == 0).unwrap_or(&main);
+        let key = format!("k{:03}", i * 37 % 200);
+        to.put(key.parse().unwrap(), value.into()).await.unwrap();
+    }
+    assert!(check_indexes(&engine));
+    let expected = contents(&engine).await;
+    drop((engine, main, branch));
+    copy(dir.path(), &store);
+    let expected = serde_json::to_string(&expected).unwrap();
+    fs::write(store.join("expected.json"), expected + "\n").unwrap();
+}
+
+/// Returns false if the store is from before there were stored indexes.
+fn check_indexes(engine: &LsmEngine) -> bool {
+    let Ok(snapshot) = engine.branch("indexes".parse().unwrap()).snapshot() else {
+        return false;
+    };
+    let stop = AtomicBool::new(false);
+    for (snapshot, count) in [(engine.main().snapshot().unwrap(), 1), (snapshot, 2)] {
+        assert_eq!(snapshot.indexes().len(), count);
+        for index in snapshot.indexes() {
+            assert_eq!(index.stage, Stage::Ready);
+            let (field, prefix) = (index.of.field(), index.of.prefix());
+            let range = match prefix {
+                "" => (Bound::Included("\u{1}".to_string()), Bound::Unbounded),
+                _ => key_range(Some(prefix.to_string()), None, None),
+            };
+            let (start, end) = range;
+            let all = snapshot.scan_page(start.clone(), end.clone(), PageLimit::MAX);
+            let all = all.unwrap().items;
+            for text in ["all", "0", "3", "199", "none"] {
+                let condition = Condition {
+                    field: field.into(),
+                    text: text.into(),
+                };
+                let (start, end) = (start.clone(), end.clone());
+                let found = snapshot.scan_matches(start, end, &condition, PageLimit::MAX, &stop);
+                let expected = all.iter().filter(|record| condition.holds(record)).cloned();
+                assert_eq!(found.unwrap().items, expected.collect::<Vec<_>>(), "{text}");
+            }
+        }
     }
     true
 }

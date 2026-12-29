@@ -86,6 +86,9 @@ impl From<DatastoreError> for Failure {
             | DatastoreError::Dimensions { .. }
             | DatastoreError::SetName
             | DatastoreError::UnknownSet
+            | DatastoreError::IndexName
+            | DatastoreError::TooManyIndexes
+            | DatastoreError::IndexChanged
             | DatastoreError::RepeatedKey(_)
             | DatastoreError::NoAdminToken
             | DatastoreError::NoBackupFolder

@@ -21,6 +21,7 @@ use super::disk::{Disk, Failures};
 use super::follow::tests::{connect, take, take_state, MANY};
 use super::follow::{Feed, Follower};
 use super::index::tests::check_matches;
+use super::stored_index::{is_entry, tests::of};
 use super::table;
 use super::update::Edit;
 use super::{BranchName, Expected, LsmEngine, Merged, OnConflict, Options, Update, Updated, Value};
@@ -59,6 +60,8 @@ enum Step {
     Merge(String),
     Refresh(String),
     Drop(String),
+    /// Makes the index, or drops it if there is one.
+    Index(String),
     Reopen,
 }
 
@@ -108,6 +111,10 @@ impl Step {
             15..=24 if !branches.is_empty() => Step::Merge(any(rng)),
             25..=31 if !branches.is_empty() => Step::Refresh(any(rng)),
             32..=37 if !branches.is_empty() => Step::Drop(any(rng)),
+            41..=45 => {
+                let name = model.keys().nth(rng.gen_range(0..model.len())).unwrap();
+                Step::Index(name.clone())
+            }
             38..=40 if !branches.is_empty() => {
                 Step::Expire(any(rng), rng.gen_bool(0.7).then(|| rng.gen_range(0..100)))
             }
@@ -168,7 +175,7 @@ impl Step {
                 branch.base = base;
             }
             Step::Drop(name) => drop(model.remove(name)),
-            Step::Reopen => {}
+            Step::Index(_) | Step::Reopen => {}
         }
     }
 
@@ -194,6 +201,14 @@ impl Step {
                 assert!(matches!(merged, Merged::Done(_)));
             }
             Step::Drop(name) => branch(name).drop_branch().await?,
+            Step::Index(name) => {
+                let branch = branch(name);
+                let has_one = !branch.indexes()?.is_empty();
+                match has_one {
+                    true => branch.drop_index(of("t", "")).await?,
+                    false => branch.create_index(of("t", "")).await?,
+                };
+            }
             Step::Reopen => unreachable!("done by whoever holds the engine"),
         }
         Ok(())
@@ -222,6 +237,7 @@ async fn read_branch(engine: &LsmEngine, name: &str) -> Result<ModelBranch> {
         .await?;
     let values: Values = records
         .into_iter()
+        .filter(|record| !is_entry(&record.key))
         .map(|record| (record.key, record.value.unwrap()))
         .collect();
     check_matches(&branch, &values)?;
@@ -444,7 +460,8 @@ fn can_run(step: &Step, model: &Model) -> bool {
         | Step::Update(name, _)
         | Step::Merge(name)
         | Step::Refresh(name)
-        | Step::Drop(name) => model.contains_key(name),
+        | Step::Drop(name)
+        | Step::Index(name) => model.contains_key(name),
         Step::Reopen => true,
     }
 }
