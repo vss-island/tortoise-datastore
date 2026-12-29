@@ -26,7 +26,8 @@
 //! - They also move amounts between shared accounts, which shows lost and half-made updates.
 //! - After each kill or stop, every branch has to hold everything that was confirmed, and all
 //!   or nothing of the one request that each worker was waiting for.
-//! - Each backup is started as a server of its own. It has to show one single moment.
+//! - Each backup is started as a server of its own. It has to show one single moment. Some are
+//!   kept for a while, and later ones that share files with them must not change them.
 //!
 //! It kills the server, not the machine, so it doesn't show what a power loss does. When it
 //! finds something it says so, and keeps the data folder as it was at that moment.
@@ -41,7 +42,10 @@ mod server;
 mod vectors;
 mod worker;
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -216,11 +220,7 @@ impl Totals {
     /// Call after it has ended, when it can't log any more.
     fn add_log(&mut self, server: &Server) -> Result<(), String> {
         let problems = std::mem::take(&mut *server.problems.lock().unwrap());
-        // Right if it was stopped during a backup.
-        let is_error = |line: &&String| {
-            line.contains(" ERROR ") && !line.ends_with("the backup was cancelled")
-        };
-        match problems.iter().find(is_error) {
+        match problems.iter().find(|line| line.contains(" ERROR ")) {
             Some(error) => Err(format!("the server logged: {error}")),
             None => {
                 self.warnings.extend(problems);
@@ -334,8 +334,69 @@ fn report(shared: &Shared, totals: &Totals, data: &Path, seconds: u64) {
     );
 }
 
-/// Makes backups all the time, and checks each of them.
+/// How many older backups there are, for new ones to share files with.
+const KEPT_BACKUPS: usize = 3;
+
+/// The files in a folder and in those in it, with a hash of each.
+fn contents(folder: &Path) -> io::Result<BTreeMap<PathBuf, u64>> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(folder)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            found.extend(contents(&path)?);
+        } else {
+            let mut hasher = DefaultHasher::new();
+            fs::read(&path)?.hash(&mut hasher);
+            found.insert(path, hasher.finish());
+        }
+    }
+    Ok(found)
+}
+
+/// Copies a folder, without sharing anything with it.
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy(&entry.path(), &to)?;
+        } else {
+            fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes backups all the time, and checks each of them. Some stay for a while, and nothing that
+/// happens to later ones may change them.
 fn back_up(shared: &Shared, folder: &Path, histories: &[History]) -> Result<(), String> {
+    let mut rng = StdRng::seed_from_u64(shared.config.seed.wrapping_add(2_000_000));
+    let mut kept = Vec::new();
+    let restored = folder.with_extension("restored");
+    let result = back_up_and_keep(shared, folder, &restored, histories, &mut rng, &mut kept);
+    result?;
+    kept.iter().try_for_each(remove_unchanged)
+}
+
+fn remove_unchanged((backup, before): &(PathBuf, BTreeMap<PathBuf, u64>)) -> Result<(), String> {
+    let now = contents(backup).map_err(|e| e.to_string())?;
+    if now != *before {
+        let mut paths = before.keys().chain(now.keys());
+        let changed = paths.find(|path| now.get(*path) != before.get(*path));
+        return Err(format!("{changed:?} of an older backup has changed"));
+    }
+    fs::remove_dir_all(backup).map_err(|e| e.to_string())
+}
+
+fn back_up_and_keep(
+    shared: &Shared,
+    folder: &Path,
+    restored: &Path,
+    histories: &[History],
+    rng: &mut StdRng,
+    kept: &mut Vec<(PathBuf, BTreeMap<PathBuf, u64>)>,
+) -> Result<(), String> {
     let mut generation: u64 = 0;
     while !shared.finished.load(SeqCst) {
         thread::sleep(Duration::from_millis(500));
@@ -364,11 +425,24 @@ fn back_up(shared: &Shared, folder: &Path, histories: &[History]) -> Result<(), 
             Ok(Answer::Backup(name)) => {
                 let backup = folder.join(name);
                 server::check(&backup)?;
+                // A server can start on the backup itself. Then it changes that one, but not the
+                // older ones that have some of the same files.
+                let keeps = rng.gen_bool(0.7);
+                let mut start_on = &*backup;
+                if keeps {
+                    let before = contents(&backup).map_err(|e| e.to_string())?;
+                    kept.push((backup.clone(), before));
+                    copy(&backup, restored).map_err(|e| e.to_string())?;
+                    start_on = restored;
+                }
                 // Else a worker may have started a new history.
                 if same_server {
-                    let checked = check_backup(&backup, states, started, ended);
-                    checked.map_err(|e| format!("backup {}: {e}", backup.display()))?;
+                    let checked = check_backup(start_on, states, started, ended);
+                    checked.map_err(|e| format!("backup {}: {e}", start_on.display()))?;
                     shared.backups.fetch_add(1, SeqCst);
+                }
+                if keeps {
+                    fs::remove_dir_all(restored).map_err(|e| e.to_string())?;
                 }
             }
             Ok(other) => return Err(format!("making a backup got {other:?}")),
@@ -383,7 +457,12 @@ fn back_up(shared: &Shared, folder: &Path, histories: &[History]) -> Result<(), 
             }
         }
         for entry in fs::read_dir(folder).map_err(|e| e.to_string())?.flatten() {
-            fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
+            if kept.iter().all(|(backup, _)| *backup != entry.path()) {
+                fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
+            }
+        }
+        if kept.len() > KEPT_BACKUPS {
+            remove_unchanged(&kept.swap_remove(rng.gen_range(0..kept.len())))?;
         }
     }
     Ok(())
