@@ -192,6 +192,24 @@ impl<'a> Cursor<'a> {
         self.string(len)
     }
 
+    /// Skips to the record with this key, without decoding the others. Leaves nothing if there is
+    /// none. `None` if a record ends too late.
+    fn find(&mut self, key: &str) -> Option<()> {
+        while !self.0.is_empty() {
+            let mut next = Cursor(self.0);
+            let key_len = next.u32()? as usize;
+            let value_len = next.u32()? as usize;
+            next.take(size_of::<u128>() + 1)?;
+            let found = next.take(key_len)?;
+            next.take(value_len)?;
+            if found == key.as_bytes() {
+                break;
+            }
+            self.0 = next.0;
+        }
+        Some(())
+    }
+
     fn record(&mut self) -> Option<Record> {
         let key_len = self.u32()? as usize;
         let value_len = self.u32()? as usize;
@@ -512,22 +530,24 @@ impl Table {
             .checked_sub(1)
     }
 
-    fn read_block(&self, index: usize) -> Result<Vec<Record>> {
+    /// Reads a block and hands over its records as they are in the file.
+    fn with_block<T>(&self, index: usize, decode: impl Fn(Cursor) -> Option<T>) -> Result<T> {
         let block = &self.blocks[index];
         let mut bytes = vec![0; block.len as usize];
         let file = self.open_files.get(self.id, &self.path)?;
         read_exact_at(&file, &mut bytes, block.offset)?;
         let body = checked(&bytes).ok_or_else(|| corrupt(&self.path, "block checksum mismatch"))?;
-        let mut cursor = Cursor(body);
-        let mut records = Vec::new();
-        while !cursor.0.is_empty() {
-            records.push(
-                cursor
-                    .record()
-                    .ok_or_else(|| corrupt(&self.path, "block holds an unreadable record"))?,
-            );
-        }
-        Ok(records)
+        decode(Cursor(body)).ok_or_else(|| corrupt(&self.path, "block holds an unreadable record"))
+    }
+
+    fn read_block(&self, index: usize) -> Result<Vec<Record>> {
+        self.with_block(index, |mut cursor| {
+            let mut records = Vec::new();
+            while !cursor.0.is_empty() {
+                records.push(cursor.record()?);
+            }
+            Some(records)
+        })
     }
 
     /// Reads the whole file, to find any damage.
@@ -549,10 +569,13 @@ impl Table {
         let Some(block) = self.block_for(key) else {
             return Ok(None);
         };
-        Ok(self
-            .read_block(block)?
-            .into_iter()
-            .find(|record| record.key == key))
+        self.with_block(block, |mut cursor| {
+            cursor.find(key)?;
+            match cursor.0.is_empty() {
+                true => Some(None),
+                false => cursor.record().map(Some),
+            }
+        })
     }
 
     pub fn part_cache(&self) -> &PartCache {
