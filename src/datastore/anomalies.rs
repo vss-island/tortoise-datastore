@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::ops::Bound;
+use std::ops::{Bound, RangeBounds};
 use std::path::Path;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
@@ -567,8 +567,8 @@ async fn soak_anomalies() {
 }
 
 /// A store with a few branches and data files, and what it holds.
-async fn finished_store(dir: &Path) -> (LsmEngine, Model) {
-    let (steps, models) = script(7, 60, first_model());
+async fn finished_store(dir: &Path, seed: u64) -> (LsmEngine, Model) {
+    let (steps, models) = script(seed, 60, first_model());
     let mut engine = LsmEngine::open_with(dir, TINY).unwrap();
     for step in &steps {
         if let Step::Reopen = step {
@@ -586,7 +586,7 @@ async fn finished_store(dir: &Path) -> (LsmEngine, Model) {
 #[tokio::test]
 async fn a_backup_is_whole_or_not_there_whatever_fails() {
     let store = tempdir().unwrap();
-    let (engine, model) = finished_store(store.path()).await;
+    let (engine, model) = finished_store(store.path(), 7).await;
     let mut failed = 0;
     for failures in [Failures::Once, Failures::FromThenOn, Failures::Full] {
         for operation in 0.. {
@@ -625,7 +625,7 @@ async fn a_backup_is_whole_or_not_there_whatever_fails() {
 #[tokio::test]
 async fn a_backup_is_whole_or_not_there_after_a_power_loss() {
     let store = tempdir().unwrap();
-    let (engine, model) = finished_store(store.path()).await;
+    let (engine, model) = finished_store(store.path(), 7).await;
     let backups = tempdir().unwrap();
     let disk = Disk::watch(backups.path());
     engine.backup(backups.path().join("b")).await.unwrap();
@@ -645,6 +645,44 @@ async fn a_backup_is_whole_or_not_there_after_a_power_loss() {
         }
     }
     assert!(whole >= 5);
+}
+
+#[tokio::test]
+async fn reads_can_start_and_end_at_any_key() {
+    let mut compared = 0;
+    for seed in 0..10 {
+        let dir = tempdir().unwrap();
+        let _disk = Disk::watch(dir.path());
+        let (engine, model) = finished_store(dir.path(), seed).await;
+        // Also before the first key, and after the last one.
+        let keys: Vec<String> = (0..=KEYS).map(|i| format!("k{i:02}")).collect();
+        let keys = [&["a".to_string()], &keys[..]].concat();
+        for name in model.keys() {
+            let branch = engine.branch(name.parse().unwrap());
+            let everything = (Bound::Unbounded, Bound::Unbounded);
+            let records = branch.scan(everything.0, everything.1, 100).await.unwrap();
+            let changes = branch.changes(Bound::Unbounded, 100).await.unwrap();
+            compared += changes.len();
+            for from in &keys {
+                for start in [Bound::Included(from.clone()), Bound::Excluded(from.clone())] {
+                    let mut expected = changes.clone();
+                    expected.retain(|c| (start.clone(), Bound::Unbounded).contains(&c.key));
+                    let found = branch.changes(start.clone(), 100).await.unwrap();
+                    assert_eq!(found, expected, "{name} from {start:?}, seed {seed}");
+                    for to in keys.iter().filter(|to| *to > from) {
+                        for end in [Bound::Included(to.clone()), Bound::Excluded(to.clone())] {
+                            let range = (start.clone(), end);
+                            let mut expected = records.clone();
+                            expected.retain(|record| range.contains(&record.key));
+                            let found = branch.scan(range.0, range.1, 100).await.unwrap();
+                            assert_eq!(found, expected, "{name}, {from} to {to}, seed {seed}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 20, "only {compared} changes");
 }
 
 /// The same script has to end the same, whichever ways there are to save time, and without any.

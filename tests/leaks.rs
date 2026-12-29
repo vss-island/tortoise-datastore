@@ -86,7 +86,10 @@ async fn use_store(dir: &std::path::Path, round: usize) {
             .unwrap();
         for i in 0..60 {
             let value = vec![b'v'; 200];
-            branch.put(format!("{b}/{i}"), value.into()).await.unwrap();
+            branch
+                .put(format!("{b}/{i}").parse().unwrap(), value.into())
+                .await
+                .unwrap();
         }
         branch.merge(OnConflict::Fail).await.unwrap();
         main.delete(format!("{b}/0")).await.unwrap();
@@ -139,7 +142,7 @@ async fn nothing_stays_behind() {
             let name = format!("r{round}-{b}").parse().unwrap();
             let branch = main.create_branch(name).await.unwrap();
             branch
-                .put("own".into(), vec![b'v'; 5000].into())
+                .put("own".parse().unwrap(), vec![b'v'; 5000].into())
                 .await
                 .unwrap();
             branch.drop_branch().await.unwrap();

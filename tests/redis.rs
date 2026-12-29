@@ -214,7 +214,7 @@ async fn answers_are_those_of_redis() {
                 // Redis gives up the transaction, and Tortoise lets the client correct it.
                 "EXEC" | "DISCARD" if command.len() > 1 => continue,
                 // The same as for an unknown option.
-                "MSET" if in_transaction[i] && command.len() % 2 == 0 => continue,
+                "MSET" if in_transaction[i] && command.len().is_multiple_of(2) => continue,
                 // A watched key that didn't exist, and doesn't again, has changed for Redis and
                 // is as it was for Tortoise.
                 "DEL" if watching.contains(&true) => continue,

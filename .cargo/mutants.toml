@@ -1,0 +1,9 @@
+# For `cargo mutants`, see docs/testing.md.
+examine_globs = ["src/datastore/**/*.rs", "src/resp/**/*.rs"]
+exclude_globs = [
+    # Only used by tests.
+    "src/datastore/disk/simulated.rs",
+    "src/datastore/anomalies.rs",
+    "src/datastore/fuzzing.rs",
+]
+exclude_re = ["impl (fmt::)?(Debug|Display)"]
