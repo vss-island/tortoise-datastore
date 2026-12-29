@@ -76,6 +76,10 @@ impl DataFile {
         Ok(())
     }
 
+    pub fn is_open(&self) -> bool {
+        self.table.get().is_some()
+    }
+
     pub fn table(&self) -> &Arc<Table> {
         self.table.get().expect("startup opens every file in use")
     }
@@ -268,6 +272,11 @@ pub fn remove_temporary_files(dir: &Path) -> Result<()> {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+/// Whether there is any, of any version.
+pub fn has_data_files(dir: &Path) -> Result<bool> {
+    Ok(!numbered_files(dir, "sst")?.is_empty() || !numbered_files(dir, "log")?.is_empty())
 }
 
 /// Clears data files that no branch uses, such as the output of an interrupted merge.

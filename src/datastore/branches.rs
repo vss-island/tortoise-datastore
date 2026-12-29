@@ -946,106 +946,12 @@ impl Branches {
     /// `recover` goes on without what was in damaged parts of the log.
     pub fn load(
         folder: &Folder,
-        entries: impl Iterator<Item = Result<Entry>>,
+        mut entries: impl Iterator<Item = Result<Entry>>,
         recover: bool,
     ) -> Result<Branches> {
-        let mut branches = Branches::new(folder);
-        let mut lists: Vec<FileList> = Vec::new();
-        let mut recents = SavedRecents {
-            recover,
-            ..SavedRecents::default()
-        };
-        let mut needs_main = false;
-        for entry in entries {
-            match entry? {
-                Entry::Start {
-                    next_branch,
-                    next_file,
-                    recents: from,
-                    ..
-                } => {
-                    // Else its data would seem to be gone, though the files are there.
-                    needs_main = true;
-                    recents.from = from;
-                    branches.next_branch = next_branch;
-                    branches.next_file = next_file;
-                }
-                Entry::Files { id, files } => {
-                    in_order(id, lists.len())?;
-                    let files: Vec<_> = files.into_iter().map(|id| branches.file(id)).collect();
-                    // Not counted, but lets later lists find the same file.
-                    for file in &files {
-                        if !branches.uses_file(file.id) {
-                            branches.add_file(file.clone());
-                        }
-                    }
-                    lists.push(Arc::new(files));
-                }
-                Entry::Recent {
-                    id,
-                    from,
-                    records,
-                    removed,
-                } => {
-                    let mut state = match from {
-                        Some(from) => recents.get(from)?,
-                        None => State::default(),
-                    };
-                    for key in removed {
-                        if let Some(removed) = state.recent.remove(key.as_str()) {
-                            state.memory -= footprint(&removed);
-                        }
-                    }
-                    for record in records {
-                        state.replace(record, &branches.memory);
-                    }
-                    recents.add(id, state)?;
-                }
-                Entry::Branch {
-                    id,
-                    name,
-                    parent,
-                    state,
-                    base,
-                } => {
-                    let restore = |from: SavedState| -> Result<State> {
-                        Ok(State {
-                            files: saved(&lists, from.files)?,
-                            inherited: from.inherited,
-                            written: from.written,
-                            last_flush: from.last_flush,
-                            ..recents.get(from.recent)?
-                        })
-                    };
-                    needs_main &= id != BranchId::MAIN;
-                    let (state, base) = (restore(state)?, restore(base)?);
-                    branches.insert(BranchData {
-                        id,
-                        name,
-                        parent,
-                        state,
-                        base,
-                        expires_at: None,
-                    });
-                }
-                entry => match branches.apply(entry) {
-                    Err(e) if recover => error!("Skipped a change: {}", e),
-                    result => result?,
-                },
-            }
-        }
-        if needs_main || branches.find(&BranchName::main()).is_err() {
-            return Err(inconsistent("the main branch is missing".to_string()));
-        }
-        if recover {
-            branches.keep_all();
-        }
-        if !branches.next_file.leaves_room() || !branches.next_branch.leaves_room() {
-            return Err(inconsistent("a number is too large".to_string()));
-        }
-        // These may be long gone already. What is left is cleared by folder listing.
-        branches.unused.clear();
-        Ok(branches)
+        let mut loader = Loader::new(folder, [], recover);
+        entries.try_for_each(|entry| loader.add(entry?))?;
+        loader.finish()
     }
 
     /// Lets no branch expire any more. The damaged parts of the log can have given one more time,
@@ -1103,6 +1009,142 @@ fn saved<T: Clone>(saved: &[T], id: usize) -> Result<T> {
         .get(id)
         .cloned()
         .ok_or_else(|| inconsistent(format!("saved state {} is missing", id)))
+}
+
+/// Rebuilds the state from the entries of a log, one after the other.
+pub struct Loader {
+    branches: Branches,
+    lists: Vec<FileList>,
+    recents: SavedRecents,
+    needs_main: bool,
+}
+
+impl Loader {
+    /// The state can use these files, which are open already.
+    pub fn new(
+        folder: &Folder,
+        files: impl IntoIterator<Item = Arc<DataFile>>,
+        recover: bool,
+    ) -> Loader {
+        let mut branches = Branches::new(folder);
+        for file in files {
+            branches.add_file(file);
+        }
+        Loader {
+            branches,
+            lists: Vec::new(),
+            recents: SavedRecents {
+                recover,
+                ..SavedRecents::default()
+            },
+            needs_main: false,
+        }
+    }
+
+    pub fn add(&mut self, entry: Entry) -> Result<()> {
+        let Loader {
+            branches,
+            lists,
+            recents,
+            needs_main,
+        } = self;
+        match entry {
+            Entry::Start {
+                next_branch,
+                next_file,
+                recents: from,
+                ..
+            } => {
+                // Else its data would seem to be gone, though the files are there.
+                *needs_main = true;
+                recents.from = from;
+                branches.next_branch = next_branch;
+                branches.next_file = next_file;
+            }
+            Entry::Files { id, files } => {
+                in_order(id, lists.len())?;
+                let files: Vec<_> = files.into_iter().map(|id| branches.file(id)).collect();
+                // Not counted, but lets later lists find the same file.
+                for file in &files {
+                    if !branches.uses_file(file.id) {
+                        branches.add_file(file.clone());
+                    }
+                }
+                lists.push(Arc::new(files));
+            }
+            Entry::Recent {
+                id,
+                from,
+                records,
+                removed,
+            } => {
+                let mut state = match from {
+                    Some(from) => recents.get(from)?,
+                    None => State::default(),
+                };
+                for key in removed {
+                    if let Some(removed) = state.recent.remove(key.as_str()) {
+                        state.memory -= footprint(&removed);
+                    }
+                }
+                for record in records {
+                    state.replace(record, &branches.memory);
+                }
+                recents.add(id, state)?;
+            }
+            Entry::Branch {
+                id,
+                name,
+                parent,
+                state,
+                base,
+            } => {
+                let restore = |from: SavedState| -> Result<State> {
+                    Ok(State {
+                        files: saved(lists, from.files)?,
+                        inherited: from.inherited,
+                        written: from.written,
+                        last_flush: from.last_flush,
+                        ..recents.get(from.recent)?
+                    })
+                };
+                *needs_main &= id != BranchId::MAIN;
+                let (state, base) = (restore(state)?, restore(base)?);
+                branches.insert(BranchData {
+                    id,
+                    name,
+                    parent,
+                    state,
+                    base,
+                    expires_at: None,
+                });
+            }
+            entry => match branches.apply(entry) {
+                Err(e) if recents.recover => error!("Skipped a change: {}", e),
+                result => result?,
+            },
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Branches> {
+        let mut branches = self.branches;
+        if self.needs_main || branches.find(&BranchName::main()).is_err() {
+            return Err(inconsistent("the main branch is missing".to_string()));
+        }
+        if self.recents.recover {
+            branches.keep_all();
+        }
+        if !branches.next_file.leaves_room() || !branches.next_branch.leaves_room() {
+            return Err(inconsistent("a number is too large".to_string()));
+        }
+        // These may be long gone already. What is left is cleared by folder listing.
+        branches.unused.clear();
+        // Files that were offered but not used.
+        let used = branches.files.iter().filter(|(_, used)| used.count > 0);
+        branches.files = used.map(|(id, used)| (*id, used.clone())).collect();
+        Ok(branches)
+    }
 }
 
 /// The sets of recent records in a log, by their number.

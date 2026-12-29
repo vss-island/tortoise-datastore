@@ -10,11 +10,14 @@ This is for anyone who changes what is stored, or who needs to read a data folde
 | `sst/N.sst` | A data file: records sorted by key. It never changes, and its number is never used again. | [table.rs](../src/datastore/table.rs) |
 | `sst/00.sst` | Invalid on purpose. It makes versions without branches refuse the folder. | [tables.rs](../src/datastore/tables.rs) |
 | `tokens.json` | The hashes of [API tokens](../README.md#limit-access). Not part of a backup. | [auth.rs](../src/auth.rs) |
+| `history.json` | Only there if another store is, or was, a copy of this one, or the other way round: the random name of their common history, and whether this one is the copy. Not part of a backup. | [history.rs](../src/datastore/history.rs) |
 | `sst/LOCK` | Keeps a second server out. | |
 
 `wal.damaged.N`, `N.sst.unused` and `N.log.damaged` are originals that were kept when something was damaged. Tortoise doesn't read them.
 
 The log is needed to make sense of the data files. On its own, a data file doesn't say which branch it belongs to, or whether its records are still current.
+
+A copy of a running store has the same log entries and the same data files under the same numbers, see [follow.rs](../src/datastore/follow.rs). So whatever a log entry means must follow from the entries before it alone, and never from the time, a setting or chance. Versions before `history.json` ignore that file. If one of them opens a copy and changes it, those changes are lost once the copy follows its source again.
 
 A key is UTF-8 text. New ones have 1 to 16 KiB and don't start with a NUL character, but a store can hold others from before that rule. A value is any bytes: as they are in a data file, and in the log as a JSON string, or as `{"base64": "..."}` if they aren't UTF-8 text.
 

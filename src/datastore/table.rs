@@ -405,6 +405,7 @@ pub struct Table {
     last_key: String,
     bloom: Bloom,
     blocks: Vec<BlockHandle>,
+    index_crc: u32,
 }
 
 impl Table {
@@ -429,6 +430,7 @@ impl Table {
         let mut meta = vec![0; meta_len as usize];
         read_exact_at(&file, &mut meta, meta_offset)?;
         let meta = checked(&meta).ok_or_else(|| corrupt(path, "index checksum mismatch"))?;
+        let index_crc = crc32fast::hash(meta);
         let mut meta = Cursor(meta);
         if meta.u32() != Some(VERSION) {
             return Err(corrupt(path, "unsupported data file version"));
@@ -468,6 +470,7 @@ impl Table {
                 last_key,
                 bloom: Bloom { hashes, bits },
                 blocks,
+                index_crc,
             })
         };
         parse(meta).ok_or_else(|| corrupt(path, "index is damaged"))
@@ -487,6 +490,11 @@ impl Table {
 
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// The checksum of all but the records.
+    pub fn index_crc(&self) -> u32 {
+        self.index_crc
     }
 
     pub fn count(&self) -> u64 {

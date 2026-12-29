@@ -79,6 +79,17 @@ pub enum DatastoreError {
     #[error("The time until something expires must be a number of seconds above 0")]
     Lifetime,
 
+    #[error("This server is a copy of another one, so only that one can make changes")]
+    Follower,
+
+    #[error(
+        "This folder has data of its own. A server that follows another one needs an empty folder"
+    )]
+    OwnData,
+
+    #[error("The two servers have different histories, so one can't become a copy of the other. Start the copy with an empty folder")]
+    OtherHistory,
+
     #[error("Could not get random bytes: {0}")]
     Random(String),
 }

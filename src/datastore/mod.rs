@@ -37,8 +37,10 @@ mod backup;
 mod branches;
 mod disk;
 mod folder;
+mod follow;
 #[cfg(any(test, fuzzing))]
 pub mod fuzzing;
+mod history;
 mod ids;
 mod key;
 mod lsm;
@@ -56,6 +58,8 @@ mod wal;
 
 pub use self::backup::{check_store, Checked};
 pub use self::branches::{BranchInfo, Change};
+pub use self::follow::{Feed, FileStamp, FileToSend, Follower, Held, Part, SavedBatch};
+pub(crate) use self::history::{hex, random_hex};
 pub use self::key::Key;
 pub(crate) use self::key::MAX_KEY_LEN;
 pub use self::lsm::{Branch, Conflict, LsmEngine, Merged, OnConflict, Options, Snapshot};
