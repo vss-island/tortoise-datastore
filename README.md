@@ -385,6 +385,8 @@ If you start an earlier version on the data folder by mistake, it refuses to run
 cargo test
 ```
 
+With a `redis-server` installed, this also compares Tortoise's answers with Redis.
+
 Pull requests must also pass these checks:
 
 ```sh
@@ -393,6 +395,8 @@ cargo clippy --all-targets -- -D warnings
 cargo deny check advisories sources  # Known vulnerabilities. Needs `cargo install cargo-deny`.
 docker build -t tortoise . && scripts/test-container.sh tortoise
 ```
+
+[docs/testing.md](docs/testing.md) describes what the tests cover, how to run them for longer, and what to check before a release.
 
 `tests/formats` has stores that earlier versions wrote, which every version must be able to read. If you change what is stored, follow [the rules for that](docs/format.md#changing-the-format).
 

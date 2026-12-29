@@ -1,0 +1,74 @@
+# The long runs of the checklist in docs/testing.md. Only starts by hand.
+name: Release checks
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long each check runs, up to 300 minutes
+        type: number
+        default: 60
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  MINUTES: ${{ inputs.minutes }}
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+    - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+    - run: sudo apt-get update && sudo apt-get install --yes redis-server
+    - run: TORTOISE_NEED_REDIS=1 cargo test --release --locked
+
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        recent_memory_mb: ["1", "256"]
+    steps:
+    - uses: actions/checkout@v7
+    - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+    - run: TORTOISE_STRESS_SECONDS=$((MINUTES * 60)) cargo test --release --locked --test stress -- --nocapture
+      env:
+        TORTOISE_RECENT_MEMORY_MB: ${{ matrix.recent_memory_mb }}
+
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+    - uses: actions/checkout@v7
+    - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+    - run: TORTOISE_SOAK_SECONDS=$((MINUTES * 60)) cargo test --release --locked --lib soak_anomalies -- --ignored --nocapture
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+    - uses: actions/checkout@v7
+    - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+    - run: cargo install cargo-fuzz --locked
+    - run: scripts/fuzz.sh $((MINUTES * 60))
+    - uses: actions/upload-artifact@v4
+      if: failure()
+      with:
+        name: inputs that fail
+        path: fuzz/artifacts
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+    - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools
+    - run: sudo apt-get update && sudo apt-get install --yes redis-server
+    - run: cargo install cargo-llvm-cov --locked
+    - run: RUSTC_BOOTSTRAP=1 cargo llvm-cov --branch --locked

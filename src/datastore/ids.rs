@@ -5,8 +5,36 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// No store ever gets this far. A stored number above it is damaged, and counting on from it could
+/// start again at 0 and use numbers twice.
+const MAX: u64 = u64::MAX / 2;
+
+fn checked(number: u64) -> Result<u64, &'static str> {
+    match number <= MAX {
+        true => Ok(number),
+        false => Err("the number of a branch or data file is too large"),
+    }
+}
+
+impl TryFrom<u64> for BranchId {
+    type Error = &'static str;
+
+    fn try_from(number: u64) -> Result<BranchId, &'static str> {
+        checked(number).map(BranchId)
+    }
+}
+
+impl TryFrom<u64> for FileId {
+    type Error = &'static str;
+
+    fn try_from(number: u64) -> Result<FileId, &'static str> {
+        checked(number).map(FileId)
+    }
+}
+
 /// Stays the same while the branch exists and is never used again, unlike its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u64")]
 pub struct BranchId(u64);
 
 impl BranchId {
@@ -27,11 +55,13 @@ impl fmt::Display for BranchId {
 /// The number in the name of a data file. It is never used again, not even after the file is
 /// deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u64")]
 pub struct FileId(u64);
 
 impl FileId {
     pub const FIRST: FileId = FileId(1);
 
+    #[cfg(any(test, fuzzing))]
     pub const fn new(number: u64) -> FileId {
         FileId(number)
     }

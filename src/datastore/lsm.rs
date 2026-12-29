@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
-use std::fs::{self, File};
 use std::ops::Bound;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -13,6 +12,7 @@ use tracing::{error, info, warn};
 
 use super::backup::{self, Checked};
 use super::branches::{size, BranchData, BranchInfo, Branches, Change, Flushed, State};
+use super::disk::{self as fs, File};
 use super::folder::{Folder, OpenFiles};
 use super::ids::{BranchId, FileId};
 use super::key::Key;
@@ -442,7 +442,7 @@ impl LsmEngine {
     }
 
     #[cfg(test)]
-    async fn settle(&self) {
+    pub(super) async fn settle(&self) {
         let (answer, settled) = oneshot::channel();
         assert!(self.writer.commands.send(Command::Settle(answer)).is_ok());
         settled.await.unwrap();
@@ -1010,7 +1010,9 @@ impl Writer {
 
     /// Logs the batch, then shows it to reads and confirms it.
     fn commit(&mut self, mut batch: Batch) -> Result<()> {
-        if !batch.lines.is_empty() {
+        // Also if there is nothing to log, once the log has failed. What failed can be there
+        // after a restart, so even "there was nothing to delete" could turn out wrong.
+        if !batch.lines.is_empty() || self.wal.failed() {
             let started = Instant::now();
             let appended = self.wal.append(&batch.lines);
             // Before the answers, so that a client that sees a failure can see it here too.
@@ -1612,6 +1614,7 @@ mod tests {
     use crate::datastore::{Expected, Version};
     use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
     use std::collections::BTreeMap;
+    use std::fs;
 
     const RECOVER: Options = Options {
         max_recent_records: 1000,
@@ -1903,6 +1906,36 @@ mod tests {
             // A part has about 1,600 records, and the child has those of main too.
             assert!((1..4_000).contains(&missing), "{} missing", missing);
         }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_log_in_which_a_saved_state_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        write_keys(&engine, 30).await;
+        for name in ["a", "b", "c"] {
+            engine.put(to_key(name), "main".into()).await.unwrap();
+            let branch = engine.main().create_branch(named(name)).await.unwrap();
+            branch.put(to_key(name), "own".into()).await.unwrap();
+        }
+        engine.settle().await;
+        let backups = tempfile::tempdir().unwrap();
+        let saved = backups.path().join("b");
+        engine.backup(&saved).await.unwrap();
+        let log = saved.join("wal.log");
+        let bytes = fs::read(&log).unwrap();
+        let lines: Vec<&[u8]> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
+        let mut removed = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if line.starts_with(b"{\"files\"") || line.starts_with(b"{\"recent\"") {
+                let rest = [&lines[..i], &lines[i + 1..]].concat().concat();
+                fs::write(&log, crate::datastore::wal::with_new_checksums(&rest)).unwrap();
+                let line = String::from_utf8_lossy(line);
+                assert!(crate::check_store(&saved).is_err(), "without {line}");
+                removed += 1;
+            }
+        }
+        assert!(removed > 4, "only {removed} lines");
     }
 
     #[tokio::test]
@@ -2311,10 +2344,15 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|e| e == ending))
             .filter(|path| !path.ends_with("00.sst"))
-            .map(|path| {
+            .filter_map(|path| {
                 let name = path.with_extension("sst");
                 let name = name.file_name().unwrap().to_str().unwrap().to_string();
-                (name, fs::read(path).unwrap())
+                match fs::read(path) {
+                    Ok(bytes) => Some((name, bytes)),
+                    // Not needed any more, and deleted once the last thread was done with it.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => panic!("{name}: {e}"),
+                }
             })
             .collect()
     }
@@ -2629,6 +2667,58 @@ mod tests {
             parent: Some("main".into()),
         };
         assert_eq!(refreshed.unwrap(), Merged::Conflicts(vec![conflict]));
+    }
+
+    #[tokio::test]
+    async fn a_merge_waits_for_a_refresh_of_the_branch_it_goes_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        let main = engine.main();
+        main.put(to_key("k"), "old".into()).await.unwrap();
+        let child = main.create_branch(named("child")).await.unwrap();
+        let grandchild = child.create_branch(named("grandchild")).await.unwrap();
+        main.put(to_key("k"), "main".into()).await.unwrap();
+        put_many(&child, "y", 3_000).await;
+        grandchild.put(to_key("k"), "new".into()).await.unwrap();
+        // Takes longer to prepare than the refresh.
+        put_many(&grandchild, "x", 40_000).await;
+        let (refreshed, merged) = tokio::join!(
+            child.refresh(OnConflict::Fail),
+            grandchild.merge(OnConflict::Fail),
+        );
+        assert_eq!(refreshed.unwrap(), Merged::Done(3_000));
+        let conflict = Conflict {
+            key: "k".into(),
+            base: Some("old".into()),
+            branch: Some("new".into()),
+            parent: Some("main".into()),
+        };
+        assert_eq!(merged.unwrap(), Merged::Conflicts(vec![conflict]));
+    }
+
+    #[tokio::test]
+    async fn a_write_to_the_parent_during_a_merge_can_be_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        let main = engine.main();
+        main.put(to_key("k"), "old".into()).await.unwrap();
+        let child = main.create_branch(named("child")).await.unwrap();
+        child.put(to_key("k"), "new".into()).await.unwrap();
+        put_many(&child, "x", 40_000).await;
+        let write = async {
+            // Once this is done, the merge is being prepared.
+            main.put(to_key("other"), "v".into()).await.unwrap();
+            main.put(to_key("k"), "main".into()).await.unwrap();
+        };
+        let (merged, _) = tokio::join!(child.merge(OnConflict::Fail), write);
+        let conflict = Conflict {
+            key: "k".into(),
+            base: Some("old".into()),
+            branch: Some("new".into()),
+            parent: Some("main".into()),
+        };
+        assert_eq!(merged.unwrap(), Merged::Conflicts(vec![conflict]));
+        assert_eq!(read(&engine, "k").await, Some("main".to_string()));
     }
 
     /// Three generations are written to, merged and refreshed at once. Each writer has keys of

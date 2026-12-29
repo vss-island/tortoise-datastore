@@ -31,9 +31,14 @@ where
     Option::deserialize(deserializer)
 }
 
+#[cfg(test)]
+mod anomalies;
 mod backup;
 mod branches;
+mod disk;
 mod folder;
+#[cfg(any(test, fuzzing))]
+pub mod fuzzing;
 mod ids;
 mod key;
 mod lsm;
@@ -62,6 +67,12 @@ pub use self::vectors::{
     Attributes, Definition, Distance, Element, Filter, Hit, Nearest, ReservedKey, SetName, Shape,
     Vector, VectorSet,
 };
+
+/// Puts a simulated disk in charge of the folder, which also doesn't wait for the real one.
+#[cfg(test)]
+pub fn watch_disk(dir: &std::path::Path) -> impl Sized {
+    disk::Disk::watch(dir)
+}
 
 #[cfg(test)]
 mod tests {

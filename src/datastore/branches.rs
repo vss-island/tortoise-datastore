@@ -201,7 +201,7 @@ impl State {
             .chain(base.files_not_in(self))
             .map(|file| file.table().size())
             .sum();
-        unshared + self.written > max_changes as u64 * 1024
+        unshared.saturating_add(self.written) > max_changes as u64 * 1024
             || base.recent.diff(&self.recent).nth(max_changes).is_some()
     }
 
@@ -229,7 +229,7 @@ impl State {
             if superseded {
                 continue;
             }
-            self.written += size(&record);
+            self.written = self.written.saturating_add(size(&record));
             self.replace(record, memory);
         }
     }
@@ -995,7 +995,7 @@ impl Branches {
                 },
             }
         }
-        if needs_main {
+        if needs_main || branches.find(&BranchName::main()).is_err() {
             return Err(inconsistent("the main branch is missing".to_string()));
         }
         // These may be long gone already. What is left is cleared by folder listing.

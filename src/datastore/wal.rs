@@ -19,9 +19,8 @@
 //! Versions without batches drop lines that they can't read before they check the version.
 //! So that they refuse this log and leave it alone, a header also passes for a bare record.
 
-use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
@@ -29,6 +28,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
+use super::disk::{self as fs, read_exact_at, File, OpenOptions};
 use super::folder::Temporary;
 use super::ids::{zero_is_none, BranchId, FileId};
 use crate::datastore::{BranchName, Record};
@@ -266,6 +266,9 @@ impl Wal {
                 );
             }
             file.set_len(found.complete_len)?;
+        }
+        if found.has_batches && !damaged {
+            save_again(path, found.last_batch_at..found.complete_len)?;
         }
         file.sync_all()?;
         sync_parent_dir(path)?;
@@ -513,6 +516,19 @@ fn checksum(number: u64, len: u64, lines: &[u8]) -> u32 {
     hasher.finalize()
 }
 
+/// The same batches, however long they are now, with headers that fit.
+#[cfg(any(test, fuzzing))]
+pub fn with_new_checksums(log: &[u8]) -> Vec<u8> {
+    let mut batches = log.split(|byte| *byte == BATCH_START);
+    let mut new = batches.next().unwrap_or_default().to_vec();
+    for (number, batch) in (FIRST_BATCH..).zip(batches) {
+        let header = batch.iter().position(|byte| *byte == b'\n');
+        let lines = header.map_or(batch, |end| &batch[end + 1..]);
+        new.extend(to_batch(number, lines));
+    }
+    new
+}
+
 enum Batch {
     Complete {
         number: u64,
@@ -657,7 +673,8 @@ impl Batches {
                 if let (0, Some(Entry::Start { batches, .. })) = (offset, &first) {
                     state_end = number.saturating_add(*batches);
                 }
-                found.next_batch = number + 1;
+                found.next_batch = number.saturating_add(1);
+                found.last_batch_at = offset;
                 self.offset = self.position;
                 found.complete_len = self.offset;
                 continue;
@@ -738,6 +755,8 @@ struct Found {
     damaged_at: Option<u64>,
     /// Length of the part before an incomplete last batch.
     complete_len: u64,
+    /// Where the last complete batch starts.
+    last_batch_at: u64,
     /// The incomplete last batch is a clear case of an interrupted write.
     is_cut_off: bool,
     next_batch: u64,
@@ -835,6 +854,21 @@ pub fn check(path: &Path) -> Result<Entries> {
         )),
         None => Ok(entries),
     }
+}
+
+/// Writes this part of the log once more, unchanged, and syncs it.
+///
+/// If the sync of the last batch failed, the system may have given up on saving it and still
+/// show it to us. Another sync would then succeed without saving it, but not after this. No
+/// earlier batch can be affected, because nothing is appended after a failed sync.
+fn save_again(path: &Path, part: Range<u64>) -> Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut bytes = vec![0; (part.end - part.start) as usize];
+    read_exact_at(&file, &mut bytes, part.start)?;
+    file.seek(SeekFrom::Start(part.start))?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Copies the log before damaged parts are dropped from it.

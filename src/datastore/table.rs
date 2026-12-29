@@ -14,7 +14,6 @@
 //! Keys and the bloom filter inside `meta` are prefixed with a u32 length.
 //! Only `meta` is held in memory. Records are read from disk on demand.
 
-use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
@@ -23,6 +22,7 @@ use std::sync::Arc;
 
 use tracing::warn;
 
+use super::disk::{self as fs, read_exact_at, File};
 use super::folder::{OpenFiles, Temporary};
 use super::ids::FileId;
 use super::vectors::{Part, PartCache};
@@ -59,24 +59,6 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
-    while !buf.is_empty() {
-        let read = std::os::windows::fs::FileExt::seek_read(file, buf, offset)?;
-        if read == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        buf = &mut buf[read..];
-        offset += read as u64;
-    }
-    Ok(())
-}
-
 /// The filter is stored on disk, so this hash must never change between
 /// versions. That rules out the standard library's hasher.
 fn bloom_hash(key: &[u8]) -> u64 {
@@ -87,6 +69,24 @@ fn bloom_hash(key: &[u8]) -> u64 {
     hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     hash ^ (hash >> 31)
+}
+
+/// Whether reads take the shortcuts that must never change what they find. Always, except in tests
+/// that compare the two.
+#[cfg(not(test))]
+pub const fn takes_shortcuts() -> bool {
+    true
+}
+
+#[cfg(test)]
+pub static NO_SHORTCUTS: AtomicBool = AtomicBool::new(false);
+/// Held by tests that depend on `NO_SHORTCUTS`.
+#[cfg(test)]
+pub static SHORTCUTS_IN_USE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub fn takes_shortcuts() -> bool {
+    !NO_SHORTCUTS.load(SeqCst)
 }
 
 /// Answers "could this file hold the key?" without touching the disk.
@@ -216,6 +216,43 @@ impl<'a> Cursor<'a> {
 fn checked(bytes: &[u8]) -> Option<&[u8]> {
     let (body, crc) = bytes.split_at(bytes.len().checked_sub(CRC_SIZE)?);
     (crc32fast::hash(body).to_le_bytes() == crc).then_some(body)
+}
+
+/// The same file with checksums that fit, as far as its parts can be found.
+#[cfg(any(test, fuzzing))]
+pub fn with_new_checksums(file: &[u8]) -> Vec<u8> {
+    let mut file = file.to_vec();
+    let _ = renew_checksums(&mut file);
+    file
+}
+
+#[cfg(any(test, fuzzing))]
+fn renew_checksums(file: &mut [u8]) -> Option<()> {
+    let footer = file.len().checked_sub(FOOTER_SIZE)?;
+    file[footer + 16..].copy_from_slice(MAGIC);
+    let start = Cursor(&file[footer..]).u64()? as usize;
+    file[footer + 8..footer + 16]
+        .copy_from_slice(&(footer.checked_sub(start)? as u64).to_le_bytes());
+    let renew = |part: &mut [u8]| {
+        let body = part.len().checked_sub(CRC_SIZE)?;
+        let crc = crc32fast::hash(&part[..body]);
+        part[body..].copy_from_slice(&crc.to_le_bytes());
+        Some(())
+    };
+    let meta = file[start..footer].to_vec();
+    renew(&mut file[start..footer])?;
+    let mut meta = Cursor(&meta);
+    meta.take(4 + 8 + 16)?;
+    let last_key = meta.u32()? as usize;
+    meta.take(last_key + 4)?;
+    let bloom = meta.u32()? as usize;
+    meta.take(bloom)?;
+    for _ in 0..meta.u32()? {
+        let (offset, len) = (meta.u64()? as usize, meta.u32()? as usize);
+        meta.prefixed_string()?;
+        renew(file.get_mut(offset..offset.checked_add(len)?)?)?;
+    }
+    Some(())
 }
 
 /// Writes a data file under a temporary name. Nothing is visible under the
@@ -444,7 +481,7 @@ impl Table {
     pub fn delete_when_unused(&self) {
         // Tests put these files back to see what a crash just before this would leave.
         #[cfg(test)]
-        let _ = fs::copy(&self.path, self.path.with_extension("deleted"));
+        let _ = std::fs::copy(&self.path, self.path.with_extension("deleted"));
         self.unused.store(true, SeqCst);
     }
 
@@ -498,7 +535,7 @@ impl Table {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
-        if key > self.last_key.as_str() || !self.bloom.may_contain(key) {
+        if takes_shortcuts() && (key > self.last_key.as_str() || !self.bloom.may_contain(key)) {
             return Ok(None);
         }
         let Some(block) = self.block_for(key) else {
@@ -637,5 +674,99 @@ impl Iterator for TableIter {
             }
             self.next_block += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datastore::disk::Disk;
+    use crate::datastore::folder::Folder;
+    use crate::datastore::tables::write_table;
+
+    fn record(key: String, value: Option<Vec<u8>>) -> Record {
+        Record {
+            key,
+            value: value.map(Value::from),
+            timestamp: u128::MAX,
+        }
+    }
+
+    /// Sizes at which a block, or a part that is synced, is just full or just not.
+    #[test]
+    fn records_of_all_sizes_around_the_limits_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let _disk = Disk::watch(dir.path());
+        let folder = Folder::new(dir.path(), 2, 0);
+        // What a record with a key of one byte takes up besides its value.
+        let overhead = 4 + 4 + 16 + 1 + 1;
+        let block = BLOCK_SIZE - overhead;
+        let sizes = [0, 1, block / 2, block - 1, block, block + 1, 2 * block];
+        let large = [SYNC_EVERY - overhead - 1, SYNC_EVERY - overhead, SYNC_EVERY];
+        let mut id = FileId::FIRST;
+        let mut write = |records: &[Record]| {
+            id = id.next();
+            let table = write_table(&folder, id, records).unwrap();
+            table.check().unwrap();
+            let table = Arc::new(table);
+            let found: Result<Vec<Record>> = table.iter_from(Bound::Unbounded).collect();
+            assert!(found.unwrap() == records);
+            for record in records {
+                assert!(table.get(&record.key).unwrap().as_ref() == Some(record));
+            }
+            table
+        };
+        assert_eq!(write(&[]).get("a").unwrap(), None);
+        write(&[record(String::new(), None)]);
+        write(&[record("\u{10ffff}".repeat(5000), Some(Vec::new()))]);
+        for size in sizes.into_iter().chain(large) {
+            let value = vec![b'v'; size];
+            write(&[record("a".into(), Some(value.clone()))]);
+            write(&["a", "b", "c"].map(|key| record(key.into(), Some(value.clone()))));
+            write(&[
+                record("a".into(), Some(value)),
+                record("b".into(), None),
+                record("c".into(), Some(b"v".to_vec())),
+            ]);
+        }
+    }
+
+    /// Without this, a filter that lets everything through would only make reads slow.
+    #[test]
+    fn looking_for_a_missing_key_hardly_ever_reads_the_disk() {
+        let _in_use = SHORTCUTS_IN_USE.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Disk::watch(dir.path());
+        let folder = Folder::new(dir.path(), 2, 0);
+        let records: Vec<Record> = (0..2000)
+            .map(|i| record(format!("k{i:05}"), Some(vec![b'v'; 20])))
+            .collect();
+        let table = write_table(&folder, FileId::FIRST, &records).unwrap();
+        let before = disk.operations();
+        for i in 0..2000 {
+            assert!(table.get(&format!("k{i:05}x")).unwrap().is_none());
+        }
+        let reads = disk.operations() - before;
+        assert!(reads < 60, "{reads} reads for 2000 missing keys");
+        for i in 0..2000 {
+            assert!(table.get(&format!("k{i:05}")).unwrap().is_some());
+        }
+        let reads = disk.operations() - before - reads;
+        assert_eq!(reads, 2000, "one block for each key");
+    }
+
+    /// The filter is stored, so other bits would hide the keys of existing files.
+    #[test]
+    fn the_filter_of_existing_files_keeps_working() {
+        let mut bloom = Bloom::new(10);
+        for key in ["", "a", "user:1", "\u{e9}"] {
+            bloom.insert(key);
+        }
+        let bits: String = bloom
+            .bits
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(bits, "241009c0300a58804211810621");
     }
 }

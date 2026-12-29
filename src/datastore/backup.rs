@@ -7,11 +7,12 @@
 //! snapshot as a read does, copies the files that it lists, and writes a log that holds only
 //! that state. Writes go on meanwhile, and the files stay until the copy is done.
 
-use std::fs::{self, File, TryLockError};
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use super::branches::Branches;
+use super::disk::{self as fs, File};
 use super::folder::Folder;
 use super::table::sync_dir;
 use super::tables::write_guard;
@@ -50,7 +51,10 @@ pub fn write(state: &Branches, to: &Path, cancelled: &AtomicBool) -> Result<Chec
         .and_then(|_| check(&partial, cancelled))
         .and_then(|checked| {
             fs::rename(&partial, to)?;
-            sync_parent_dir(to)?;
+            // After an error there must be no backup, else it would be listed as a good one.
+            sync_parent_dir(to).inspect_err(|_| {
+                let _ = fs::remove_dir_all(to);
+            })?;
             Ok(checked)
         });
     if written.is_err() {
