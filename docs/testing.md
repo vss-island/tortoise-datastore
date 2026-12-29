@@ -74,6 +74,8 @@ cargo mutants --in-diff /tmp/change.diff
 
 On 2026-12-28, tests reached 96% of the lines and 90% of the branches, and in the storage engine 97% to 99% of the lines of most files.
 
+On the same day, 189 bugs were planted in part of the storage engine, not yet in `wal.rs` and `tables.rs`. The engine tests noticed 139. Two of the others would have let a merge overwrite newer data, and now have tests. Most of the rest change when work is done, or how much memory it takes, but not what the store holds. The ten in `page.rs` weren't tried against the server tests.
+
 ## Before a release
 
 SQLite's developers go through a checklist before each release. This is ours. The [release checks](../.github/workflows/release-checks.yml) do the first five when started by hand, on the tab "Actions" of the repository.

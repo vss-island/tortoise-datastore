@@ -2669,6 +2669,58 @@ mod tests {
         assert_eq!(refreshed.unwrap(), Merged::Conflicts(vec![conflict]));
     }
 
+    #[tokio::test]
+    async fn a_merge_waits_for_a_refresh_of_the_branch_it_goes_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        let main = engine.main();
+        main.put(to_key("k"), "old".into()).await.unwrap();
+        let child = main.create_branch(named("child")).await.unwrap();
+        let grandchild = child.create_branch(named("grandchild")).await.unwrap();
+        main.put(to_key("k"), "main".into()).await.unwrap();
+        put_many(&child, "y", 3_000).await;
+        grandchild.put(to_key("k"), "new".into()).await.unwrap();
+        // Takes longer to prepare than the refresh.
+        put_many(&grandchild, "x", 40_000).await;
+        let (refreshed, merged) = tokio::join!(
+            child.refresh(OnConflict::Fail),
+            grandchild.merge(OnConflict::Fail),
+        );
+        assert_eq!(refreshed.unwrap(), Merged::Done(3_000));
+        let conflict = Conflict {
+            key: "k".into(),
+            base: Some("old".into()),
+            branch: Some("new".into()),
+            parent: Some("main".into()),
+        };
+        assert_eq!(merged.unwrap(), Merged::Conflicts(vec![conflict]));
+    }
+
+    #[tokio::test]
+    async fn a_write_to_the_parent_during_a_merge_can_be_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        let main = engine.main();
+        main.put(to_key("k"), "old".into()).await.unwrap();
+        let child = main.create_branch(named("child")).await.unwrap();
+        child.put(to_key("k"), "new".into()).await.unwrap();
+        put_many(&child, "x", 40_000).await;
+        let write = async {
+            // Once this is done, the merge is being prepared.
+            main.put(to_key("other"), "v".into()).await.unwrap();
+            main.put(to_key("k"), "main".into()).await.unwrap();
+        };
+        let (merged, _) = tokio::join!(child.merge(OnConflict::Fail), write);
+        let conflict = Conflict {
+            key: "k".into(),
+            base: Some("old".into()),
+            branch: Some("new".into()),
+            parent: Some("main".into()),
+        };
+        assert_eq!(merged.unwrap(), Merged::Conflicts(vec![conflict]));
+        assert_eq!(read(&engine, "k").await, Some("main".to_string()));
+    }
+
     /// Three generations are written to, merged and refreshed at once. Each writer has keys of
     /// its own and counts up, so nothing may ever go back or get lost.
     #[tokio::test(flavor = "multi_thread")]
