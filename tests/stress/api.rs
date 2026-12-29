@@ -37,6 +37,8 @@ pub enum Ask {
         prefix: String,
         start: Option<Text>,
         end: Option<Text>,
+        /// Only what has this text in the field `t`.
+        text: Option<&'static str>,
         limit: usize,
     },
     Changes {

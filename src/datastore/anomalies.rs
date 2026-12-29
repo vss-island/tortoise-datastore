@@ -20,6 +20,7 @@ use tempfile::{tempdir, TempDir};
 use super::disk::{Disk, Failures};
 use super::follow::tests::{connect, take, take_state, MANY};
 use super::follow::{Feed, Follower};
+use super::index::tests::check_matches;
 use super::table;
 use super::update::Edit;
 use super::{BranchName, Expected, LsmEngine, Merged, OnConflict, Options, Update, Updated, Value};
@@ -116,7 +117,13 @@ impl Step {
                 let changes: BTreeMap<String, Option<Value>> = (0..count)
                     .map(|_| {
                         let len = [0, 1, 40, 700][rng.gen_range(0..4)];
-                        let value = vec![rng.gen_range(b'a'..=b'e'); len];
+                        let letter = rng.gen_range(b'a'..=b'e');
+                        let mut value = vec![letter; len];
+                        if len == 40 {
+                            let json = format!(r#"{{"t":["{}","c"]}}"#, char::from(letter));
+                            value.fill(b' ');
+                            value[..json.len()].copy_from_slice(json.as_bytes());
+                        }
                         let value = rng.gen_bool(0.75).then(|| value.into());
                         (format!("k{:02}", rng.gen_range(0..KEYS)), value)
                     })
@@ -217,6 +224,7 @@ async fn read_branch(engine: &LsmEngine, name: &str) -> Result<ModelBranch> {
         .into_iter()
         .map(|record| (record.key, record.value.unwrap()))
         .collect();
+    check_matches(&branch, &values)?;
     let mut base = values.clone();
     for change in branch.changes(Bound::Unbounded, usize::MAX).await? {
         assert_eq!(values.get(&change.key), change.after.as_ref());

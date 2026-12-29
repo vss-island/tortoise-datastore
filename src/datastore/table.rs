@@ -25,6 +25,7 @@ use tracing::warn;
 use super::disk::{self as fs, read_exact_at, File};
 use super::folder::{OpenFiles, Temporary};
 use super::ids::FileId;
+use super::index::IndexCache;
 use super::vectors::{Part, PartCache};
 use super::wal::SYNC_EVERY;
 use super::{Record, Value};
@@ -35,7 +36,7 @@ const MAGIC: &[u8; 8] = b"TORTSST\0";
 const VERSION: u32 = 1;
 const BLOCK_SIZE: usize = 4096;
 /// The blocks that start in the same stretch of this many bytes are kept in memory together for
-/// searches. Each is a part, numbered by its stretch.
+/// searches, and have an index together. Each is a part, numbered by its stretch.
 const PART_SIZE: u64 = 256 * 1024;
 const FOOTER_SIZE: usize = 24;
 const CRC_SIZE: usize = 4;
@@ -130,6 +131,12 @@ impl Bloom {
 pub struct PartPlace {
     pub part: u64,
     blocks: Range<usize>,
+}
+
+impl PartPlace {
+    pub fn blocks(&self) -> Range<usize> {
+        self.blocks.clone()
+    }
 }
 
 struct BlockHandle {
@@ -540,7 +547,8 @@ impl Table {
         decode(Cursor(body)).ok_or_else(|| corrupt(&self.path, "block holds an unreadable record"))
     }
 
-    fn read_block(&self, index: usize) -> Result<Vec<Record>> {
+    /// The records of a block, in key order.
+    pub fn read_block(&self, index: usize) -> Result<Vec<Record>> {
         self.with_block(index, |mut cursor| {
             let mut records = Vec::new();
             while !cursor.0.is_empty() {
@@ -580,6 +588,10 @@ impl Table {
 
     pub fn part_cache(&self) -> &PartCache {
         &self.open_files.parts
+    }
+
+    pub fn index_cache(&self) -> &IndexCache {
+        &self.open_files.indexes
     }
 
     fn part_of(&self, block: usize) -> u64 {

@@ -43,6 +43,13 @@ pub struct Page<T> {
     pub next: Option<String>,
 }
 
+impl<T> Page<T> {
+    pub const EMPTY: Page<T> = Page {
+        items: Vec::new(),
+        next: None,
+    };
+}
+
 pub trait Item {
     fn into_key(self) -> String;
     fn bytes(&self) -> usize;

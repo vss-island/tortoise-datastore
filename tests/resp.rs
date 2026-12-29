@@ -227,6 +227,63 @@ async fn keys_are_listed_in_order_and_in_pages() {
 }
 
 #[tokio::test]
+async fn keys_are_listed_by_what_is_in_their_values() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    for (key, value) in [
+        ("b:1", r#"{"tags":["x","y"]}"#),
+        ("b:2", r#"{"tags":["y"]}"#),
+        ("b:3", r#"{"tags":"x"}"#),
+        ("c", r#"{"tags":["x"],"size":12}"#),
+        ("d", "x"),
+    ] {
+        client.call(&["KV.SET", key, value]).await;
+    }
+    let scan = ["KV.SCAN", "WHERE", "tags", "x"];
+    let page = client.call(&[&scan[..], &["LIMIT", "2"]].concat()).await;
+    assert!(
+        page.starts_with(r#"[c [[b:1 {"tags":["x","y"]} "#),
+        "{page}"
+    );
+    assert!(page.contains("[b:3 ") && !page.contains("b:2"), "{page}");
+    let page = client.call(&[&scan[..], &["START", "c"]].concat()).await;
+    assert!(page.starts_with("[nil [[c "), "{page}");
+    let page = client.call(&["KV.SCAN", "WHERE", "size", "12"]).await;
+    assert!(page.starts_with("[nil [[c "), "{page}");
+    let none = [&scan[..], &["PREFIX", "d"]].concat();
+    client.expect(&none, "[nil []]").await;
+
+    // In a branch, and after a merge that overrides what the parent has.
+    client.expect(&["BRANCH.CREATE", "b"], "OK").await;
+    client
+        .expect(&["SET", "c", r#"{"tags":["z"]}"#], "OK")
+        .await;
+    client.expect(&["BRANCH.USE", "b"], "OK").await;
+    client
+        .expect(&["SET", "c", r#"{"tags":["y"]}"#], "OK")
+        .await;
+    let of_c = |text| ["KV.SCAN", "PREFIX", "c", "WHERE", "tags", text];
+    client.expect(&of_c("x"), "[nil []]").await;
+    client.expect(&["BRANCH.USE", "main"], "OK").await;
+    let merge = ["BRANCH.MERGE", "b", "ONCONFLICT", "BRANCH"];
+    client.expect(&merge, "[MERGED 1]").await;
+    client.expect(&of_c("z"), "[nil []]").await;
+    let page = client.call(&of_c("y")).await;
+    assert!(page.starts_with("[nil [[c "), "{page}");
+
+    client.expect(&["MULTI"], "OK").await;
+    client.expect(&none, "QUEUED").await;
+    client.expect(&["EXEC"], "[[nil []]]").await;
+    for wrong in [
+        &["KV.SCAN", "WHERE"][..],
+        &["KV.SCAN", "WHERE", "tags"],
+        &["KV.SCAN", "WHERE", "a", "b", "WHERE", "a", "c"],
+    ] {
+        client.expect_error(wrong, "ERR").await;
+    }
+}
+
+#[tokio::test]
 async fn a_transaction_takes_effect_as_a_whole() {
     let server = Server::start(None).await;
     let mut client = server.connect().await;

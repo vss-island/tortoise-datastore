@@ -93,6 +93,7 @@ fn read_keys(client: &mut Client, branch: &str, prefix: &str) -> Result<Vec<Item
         prefix: prefix.to_string(),
         start,
         end: None,
+        text: None,
         limit: 1000,
     };
     read_all(client, ask, |answer| match answer {

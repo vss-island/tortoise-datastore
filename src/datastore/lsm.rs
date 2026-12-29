@@ -17,6 +17,7 @@ use super::folder::Folder;
 use super::follow::{self, Feed, FeedSender, FeedStart, Held, SavedBatch, Saving};
 use super::history::History;
 use super::ids::{BranchId, FileId};
+use super::index::{Condition, Matches};
 use super::key::Key;
 use super::merge::MergePlan;
 use super::metrics::EngineMetrics;
@@ -130,16 +131,27 @@ impl Snapshot {
         end: Bound<String>,
         limit: PageLimit,
     ) -> Result<Page<Record>> {
-        if let (Bound::Included(start), Bound::Excluded(end)) = (&start, &end) {
-            // Looking for such a range would panic.
-            if end <= start {
-                return Ok(Page {
-                    items: Vec::new(),
-                    next: None,
-                });
-            }
+        if is_empty(&start, &end) {
+            return Ok(Page::EMPTY);
         }
         first_page(live_records(&self.data.state, start, end), limit)
+    }
+
+    /// Like `scan_page`, but only with the records that the condition holds for. The first time this
+    /// can take as long as reading the whole range. Setting `stop` ends it.
+    pub fn scan_matches(
+        &self,
+        start: Bound<String>,
+        end: Bound<String>,
+        condition: &Condition,
+        limit: PageLimit,
+        stop: &AtomicBool,
+    ) -> Result<Page<Record>> {
+        if is_empty(&start, &end) {
+            return Ok(Page::EMPTY);
+        }
+        let matches = Matches::new(&self.data.state, (start, end), condition, stop);
+        first_page(matches, limit)
     }
 
     /// `None` if there is no such set.
@@ -798,6 +810,11 @@ impl Branch {
             .send(|answer| Command::Drop { name, answer })
             .await
     }
+}
+
+/// Looking for such a range in memory would panic.
+fn is_empty(start: &Bound<String>, end: &Bound<String>) -> bool {
+    matches!((start, end), (Bound::Included(start), Bound::Excluded(end)) if end <= start)
 }
 
 fn live_records(
@@ -1952,6 +1969,7 @@ fn next_timestamp(current: Option<&Record>) -> u128 {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::datastore::index::tests::check_matches;
     use crate::datastore::{Expected, Version};
     use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
     use std::collections::BTreeMap;
@@ -2581,6 +2599,7 @@ pub(super) mod tests {
                 .map(|record| (record.key, record.value.unwrap()))
                 .collect();
             assert_eq!(found, expected.values, "{}", name);
+            check_matches(&branch, &found).unwrap();
             for i in 0..60 {
                 let key = format!("k{:02}", i);
                 let found = branch.get(key.clone()).await.unwrap();
@@ -2598,7 +2617,15 @@ pub(super) mod tests {
     /// Does the same random thing to the store and to the model.
     /// Few different values, so that branches sometimes agree.
     fn random_value(rng: &mut StdRng) -> Value {
-        [&b""[..], b"v", b"vv", b"\xff\0\t\n"][rng.gen_range(0..4)].into()
+        let values = [
+            &b""[..],
+            b"v",
+            b"\xff\0\t\n",
+            br#"{"t":"a"}"#,
+            br#"{"t":["b"]}"#,
+            br#"{"t":["c","a"]}"#,
+        ];
+        values[rng.gen_range(0..values.len())].into()
     }
 
     pub async fn random_step(engine: &LsmEngine, model: &mut Model, rng: &mut StdRng, step: u64) {

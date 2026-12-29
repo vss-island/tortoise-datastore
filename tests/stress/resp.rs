@@ -191,6 +191,7 @@ fn to_command(ask: &Ask) -> Vec<Bytes> {
             prefix,
             start,
             end,
+            text,
             limit,
             ..
         } => {
@@ -199,6 +200,9 @@ fn to_command(ask: &Ask) -> Vec<Bytes> {
                 if let Some(bound) = bound {
                     add(&[name, bound]);
                 }
+            }
+            if let Some(text) = text {
+                add(&["WHERE", "t", text]);
             }
         }
         Ask::Changes {

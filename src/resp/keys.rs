@@ -13,7 +13,8 @@ use super::vectors::VectorCommand;
 use crate::datastore::key_range;
 use crate::limits::MAX_KEYS;
 use crate::{
-    Branch, Edit, Expected, Key, PageLimit, Result, Snapshot, Update, Updated, Value, Version,
+    Branch, Condition, Edit, Expected, Key, PageLimit, Result, Snapshot, Update, Updated, Value,
+    Version,
 };
 
 /// How often a transaction starts again because others changed the keys that it uses.
@@ -33,6 +34,9 @@ const MAX_ANSWER_BYTES: usize = 2 * PageLimit::MAX.bytes;
 /// What a key takes up in memory on top of its text, roughly.
 pub const BYTES_PER_KEY: usize = 100;
 
+/// What the protocol adds to a value in an answer, with its version, roughly.
+const BYTES_AROUND_VALUE: usize = 64;
+
 /// Reads with more than this always go to another thread.
 const MAX_QUICK_KEYS: usize = 16;
 const MAX_QUICK_BYTES: usize = 16 * 1024;
@@ -48,6 +52,8 @@ pub enum KeyCommand {
     Scan {
         start: Bound<String>,
         end: Bound<String>,
+        /// Only lists what this holds for.
+        condition: Option<Condition>,
         limit: PageLimit,
     },
     Write(SimpleWrite),
@@ -83,12 +89,22 @@ impl KeyCommand {
             "KV.GET" => KeyCommand::GetVersion(arguments.key()?),
             "KV.SCAN" => {
                 let (mut prefix, mut start, mut end, mut items) = (None, None, None, None);
+                let mut condition = None;
                 while let Some(option) = arguments.option()? {
                     match option.as_str() {
                         "PREFIX" => prefix = Some(arguments.text()?),
                         "START" => start = Some(arguments.text()?),
                         "END" => end = Some(arguments.text()?),
                         "LIMIT" => items = Some(arguments.number()?),
+                        "WHERE" if condition.is_some() => {
+                            return Err(Failure::new("KV.SCAN can have one WHERE"));
+                        }
+                        "WHERE" => {
+                            condition = Some(Condition {
+                                field: arguments.text()?.into(),
+                                text: arguments.text()?,
+                            })
+                        }
                         _ => return Err(arguments.unknown_option(&option)),
                     }
                 }
@@ -99,7 +115,12 @@ impl KeyCommand {
                 }
                 let (start, end) = key_range(prefix, start, end);
                 let limit = PageLimit::for_client(items).map_err(Failure::new)?;
-                KeyCommand::Scan { start, end, limit }
+                KeyCommand::Scan {
+                    start,
+                    end,
+                    condition,
+                    limit,
+                }
             }
             "SET" => {
                 let (key, value) = (arguments.key()?, arguments.value()?);
@@ -157,7 +178,11 @@ impl KeyCommand {
 
     /// Whether this keeps a processor core busy.
     pub fn is_search(&self) -> bool {
-        matches!(self, KeyCommand::Vector(command) if command.is_search())
+        match self {
+            KeyCommand::Vector(command) => command.is_search(),
+            KeyCommand::Scan { condition, .. } => condition.is_some(),
+            _ => false,
+        }
     }
 
     /// Whether the answer can be put together from memory in less time than it takes to hand the
@@ -184,13 +209,19 @@ impl KeyCommand {
             KeyCommand::GetMany(keys) | KeyCommand::CountExisting(keys) => {
                 keys.iter().map(|key| key.as_str().len()).sum()
             }
-            KeyCommand::Scan { start, end, .. } => [start, end]
-                .into_iter()
-                .map(|bound| match bound {
+            KeyCommand::Scan {
+                start,
+                end,
+                condition,
+                ..
+            } => {
+                let bounds = [start, end].into_iter().map(|bound| match bound {
                     Bound::Included(key) | Bound::Excluded(key) => key.len(),
                     Bound::Unbounded => 0,
-                })
-                .sum(),
+                });
+                let condition = condition.as_ref();
+                bounds.sum::<usize>() + condition.map_or(0, |c| c.field.len() + c.text.len())
+            }
             KeyCommand::Write(SimpleWrite::Set { key, value, .. }) => {
                 key.as_str().len() + value.len()
             }
@@ -543,7 +574,7 @@ fn answer_first(
     for command in &commands {
         let mut view = View::new(snapshot, stop);
         answers.push(view.run(command));
-        bytes += view.answer_bytes;
+        bytes += view.answer_bytes + (view.answered + 1) * BYTES_AROUND_VALUE;
         if bytes >= enough || stop.load(Relaxed) {
             break;
         }
@@ -577,6 +608,8 @@ pub struct View<'a> {
     /// The version of each key that the answers depend on.
     read: BTreeMap<Key, Option<Version>>,
     answer_bytes: usize,
+    /// How many values are in the answers.
+    answered: usize,
 }
 
 impl View<'_> {
@@ -587,6 +620,7 @@ impl View<'_> {
             changes: BTreeMap::new(),
             read: BTreeMap::new(),
             answer_bytes: 0,
+            answered: 0,
         }
     }
 
@@ -614,6 +648,7 @@ impl View<'_> {
 
     pub fn count_bytes(&mut self, bytes: usize) -> std::result::Result<(), Failure> {
         self.answer_bytes += bytes;
+        self.answered += 1;
         if self.answer_bytes > MAX_ANSWER_BYTES {
             return Err(Failure::new(format!(
                 "The values are larger than {MAX_ANSWER_BYTES} bytes together. Read fewer keys at \
@@ -640,12 +675,23 @@ impl View<'_> {
                 self.count_bytes(record.value.as_ref().map_or(0, |value| value.len()))?;
                 Reply::List(vec![record.value.into(), version.into()])
             }
-            KeyCommand::Scan { start, end, limit } => {
+            KeyCommand::Scan {
+                start,
+                end,
+                condition,
+                limit,
+            } => {
                 let limit = PageLimit {
                     bytes: limit.bytes.min(MAX_ANSWER_BYTES - self.answer_bytes),
                     ..*limit
                 };
-                let page = self.snapshot.scan_page(start.clone(), end.clone(), limit)?;
+                let (snapshot, start, end) = (self.snapshot, start.clone(), end.clone());
+                let page = match condition {
+                    None => snapshot.scan_page(start, end, limit)?,
+                    Some(condition) => {
+                        snapshot.scan_matches(start, end, condition, limit, self.stop)?
+                    }
+                };
                 let mut items = Vec::with_capacity(page.items.len());
                 for record in page.items {
                     let version = record.version();

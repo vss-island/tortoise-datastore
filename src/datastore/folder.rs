@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use super::disk::{self as fs, File};
 use super::ids::FileId;
+use super::index::IndexCache;
 use super::vectors::PartCache;
 
 /// The folder of the data files, and the few of them that are open right now.
@@ -25,6 +26,7 @@ impl Folder {
                 max: max_open_files.min(allowed_open_files() / 4).max(1),
                 state: Mutex::default(),
                 parts: PartCache::new(max_vector_bytes),
+                indexes: IndexCache::default(),
             }),
         }
     }
@@ -84,6 +86,8 @@ pub struct OpenFiles {
     state: Mutex<State>,
     /// What searches for vectors keep of the files, open or not.
     pub parts: PartCache,
+    /// What scans with a condition keep of them.
+    pub indexes: IndexCache,
 }
 
 #[derive(Default)]
@@ -130,6 +134,7 @@ impl OpenFiles {
     pub fn close(&self, id: FileId) {
         self.state.lock().unwrap().files.remove(&id);
         self.parts.forget(id);
+        self.indexes.forget(id);
     }
 
     #[cfg(test)]

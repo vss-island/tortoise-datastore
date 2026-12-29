@@ -147,17 +147,55 @@ impl State {
         start: Bound<String>,
         end: Bound<String>,
     ) -> impl Iterator<Item = Result<Record>> + '_ {
-        let after_end = end.clone();
-        let recent = self
-            .recent
+        let recent = self.scan_recent(start.clone(), end.clone());
+        let recent = recent.map(|record| Ok(record.clone()));
+        merge(recent, Scan::new(&self.files, start, end))
+    }
+
+    /// The part of `scan` that is in no file.
+    pub fn scan_recent(
+        &self,
+        start: Bound<String>,
+        end: Bound<String>,
+    ) -> impl Iterator<Item = &Record> + '_ {
+        self.recent
             .range::<_, str>((start.as_ref().map(String::as_str), Bound::Unbounded))
-            .take_while(move |(key, _)| match &after_end {
+            .take_while(move |(key, _)| match &end {
                 Bound::Included(end) => ***key <= **end,
                 Bound::Excluded(end) => ***key < **end,
                 Bound::Unbounded => true,
             })
-            .map(|(_, record)| Ok((**record).clone()));
-        merge(recent, Scan::new(&self.files, start, end))
+            .map(|(_, record)| &***record)
+    }
+
+    pub fn files(&self) -> &[Arc<DataFile>] {
+        &self.files
+    }
+
+    /// What `get` returns for the key of this record, which comes from the file with the number
+    /// `source` in the list, or from memory if there is no such file.
+    pub fn newest(&self, record: Record, source: usize) -> Result<Record> {
+        let (mut best, mut best_source) = (record, source);
+        if source < self.files.len() {
+            if let Some(recent) = self.recent.get(best.key.as_str()) {
+                if recent.timestamp >= best.timestamp {
+                    (best, best_source) = (recent.record.clone(), self.files.len());
+                }
+            }
+        }
+        for (index, file) in self.files.iter().enumerate() {
+            let table = file.table();
+            let is_older = (table.max_timestamp(), index) < (best.timestamp, best_source);
+            if index == source || (takes_shortcuts() && is_older) {
+                continue;
+            }
+            if let Some(record) = table.get(&best.key)? {
+                if (record.timestamp, index) > (best.timestamp, best_source) {
+                    (best, best_source) = (record, index);
+                }
+            }
+        }
+        Ok(best)
     }
 
     /// The keys from `start` on whose value differs from the one in `base`, in key order.
