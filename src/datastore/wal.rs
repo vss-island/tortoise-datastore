@@ -173,7 +173,16 @@ pub enum Entry {
         files: Vec<FileId>,
         with: FileId,
     },
+    /// Only in a copy of another store, and only at the start of a batch. That batch holds this
+    /// many batches of the other store, and has the number of the last. Earlier versions refuse a
+    /// log with this entry.
+    Joined {
+        batches: u64,
+    },
 }
+
+/// How a line with `Joined` starts.
+const JOINED: &[u8] = b"{\"joined\":";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SavedState {
@@ -348,11 +357,25 @@ impl Wal {
         self.synced_len.load(SeqCst)
     }
 
-    /// Appends newline-terminated entries as one batch and syncs it to disk. After a crash
-    /// either all of them are there or none.
+    #[cfg(test)]
     pub fn append(&mut self, lines: &[u8]) -> Result<()> {
+        self.append_joined(1, lines)
+    }
+
+    /// Appends newline-terminated entries as one batch and syncs it to disk. After a crash
+    /// either all of them are there or none. In a copy of another store, they can come from more
+    /// than one of its batches.
+    pub fn append_joined(&mut self, batches: u64, lines: &[u8]) -> Result<()> {
         self.check_usable()?;
-        let batch = to_batch(self.next_batch, lines);
+        let next_batch = self.next_batch + batches;
+        let batch = if batches == 1 {
+            to_batch(self.next_batch, lines)
+        } else {
+            let mut joined = Vec::with_capacity(lines.len() + 64);
+            add_line(&mut joined, &Entry::Joined { batches })?;
+            joined.extend_from_slice(lines);
+            to_batch(next_batch - 1, &joined)
+        };
         if let Err(e) = self.file.write_all(&batch) {
             // Cut off whatever was written, so later entries start on a clean line.
             let undo = self
@@ -370,7 +393,7 @@ impl Wal {
             return Err(e.into());
         }
         self.synced_len.fetch_add(batch.len() as u64, SeqCst);
-        self.next_batch += 1;
+        self.next_batch = next_batch;
         Ok(())
     }
 
@@ -391,7 +414,8 @@ impl Wal {
         Ok(())
     }
 
-    /// The number of the next batch. Goes up by one with each, also across restarts.
+    /// The number of the next batch. Goes up by one with each, also across restarts, and by more
+    /// with those that are `Joined`.
     pub fn next_batch(&self) -> u64 {
         self.next_batch
     }
@@ -593,6 +617,18 @@ pub fn with_new_checksums(log: &[u8]) -> Vec<u8> {
     new
 }
 
+/// The number of the first of the batches that this one holds.
+fn first_number(number: u64, lines: &[u8]) -> Option<u64> {
+    if !lines.starts_with(JOINED) {
+        return Some(number);
+    }
+    let line = lines.split_inclusive(|b| *b == b'\n').next()?;
+    match serde_json::from_slice(line) {
+        Ok(Entry::Joined { batches }) => number.checked_sub(batches.checked_sub(1)?),
+        _ => None,
+    }
+}
+
 enum Batch {
     Complete {
         number: u64,
@@ -730,7 +766,7 @@ impl Batches {
             let batch = self.read_batch()?;
             if let Batch::Complete { number, lines } = batch {
                 // The first number can be any, because the log gets replaced.
-                if offset > 0 && number != found.next_batch {
+                if offset > 0 && first_number(number, &lines) != Some(found.next_batch) {
                     found.damaged_at.get_or_insert(offset);
                 }
                 if first.is_none() {
@@ -1360,6 +1396,40 @@ mod tests {
         let (_, found) = open(&test.path, true).unwrap();
         assert!(found.damaged && found.must_replace);
         assert_eq!(found.entries.len(), 2);
+    }
+
+    #[test]
+    fn batches_of_another_store_can_share_one() {
+        let test = TestLog::new(b"");
+        let (mut wal, _) = open(&test.path, false).unwrap();
+        wal.append(&lines(&[START])).unwrap();
+        let start = fs::read(&test.path).unwrap();
+        let first = wal.next_batch();
+        wal.append_joined(3, &lines(&[write("a"), write("b")]))
+            .unwrap();
+        assert_eq!(wal.next_batch(), first + 3);
+        wal.append_joined(1, &lines(&[write("c")])).unwrap();
+        drop(wal);
+
+        let whole = fs::read(&test.path).unwrap();
+        let (wal, found) = open(&test.path, false).unwrap();
+        assert_eq!(wal.next_batch(), first + 4);
+        let joined = Entry::Joined { batches: 3 };
+        let all = [START, joined, write("a"), write("b"), write("c")];
+        assert_eq!(found.entries, all);
+
+        // It counts from before all of them if it is cut off.
+        let test = TestLog::new(&whole[..start.len() + HEADER_LEN + 5]);
+        let (wal, found) = open(&test.path, false).unwrap();
+        assert_eq!((wal.next_batch(), found.entries), (first, vec![START]));
+
+        // Missing ones are still noticed, whichever number is wrong.
+        for (number, batches) in [(3, 3), (1, 3), (2, 2), (2, 0), (2, u64::MAX)] {
+            let joined = lines(&[Entry::Joined { batches }, write("a")]);
+            let log = [&start[..], &to_batch(first + number, &joined)].concat();
+            let test = TestLog::new(&log);
+            assert!(open(&test.path, false).is_err(), "{number} {batches}");
+        }
     }
 
     #[test]

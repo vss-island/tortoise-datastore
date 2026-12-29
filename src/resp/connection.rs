@@ -183,10 +183,11 @@ impl<'a, S: ClientStream> Connection<'a, S> {
     async fn send_copy(self, tokens: TokenFeed) -> io::Result<()> {
         let metrics = &self.shared.metrics;
         let _copying = InProgress::new(&metrics.copies);
+        let progress = metrics.new_copy();
         info!("Another server is becoming a copy of this one");
         let is_last = || metrics.connections.get() <= metrics.copies.get();
         let engine = &self.shared.engine;
-        let ended = copying::send(self.stream, engine, tokens, self.stop, is_last).await;
+        let ended = copying::send(self.stream, engine, tokens, self.stop, &progress, is_last).await;
         match &ended {
             Ok(()) => info!("A copy of this server has everything"),
             Err(e) => warn!("Lost the connection to a copy of this server: {}", e),

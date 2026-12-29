@@ -231,13 +231,23 @@ impl RespServer {
         }
         // New clients get refused from here on.
         drop(self);
+        let metrics = &shared.metrics;
+        if metrics.copies.get() == 0 && (shared.engine.had_copies() || metrics.had_copies()) {
+            warn!(
+                "No copy of this server is connected. If there is one, it may lack the last \
+                 changes until this server runs again"
+            );
+        }
         let all_done = async {
             while let Some(ended) = clients.join_next().await {
                 report_panic(ended);
             }
         };
         if timeout(grace, all_done).await.is_err() {
-            warn!("Closing connections whose commands take too long");
+            match metrics.copies.get() {
+                0 => warn!("Closing connections whose commands take too long"),
+                _ => warn!("Stopping, though a copy of this server lacks some changes"),
+            }
             clients.shutdown().await;
         }
     }

@@ -486,7 +486,8 @@ fn a_copy_follows_and_takes_over() {
         "{refused}"
     );
     assert_eq!(refused.matches("-READONLY").count(), 5, "{refused}");
-    assert!(refused.contains("role:slave"));
+    assert!(refused.contains("role:slave\r\nmaster_link_status:up"));
+    assert!(ask(&[&["INFO"]]).contains("role:master\r\nconnected_slaves:1"));
     let log_in: &[&[&str]] = &[&["AUTH", token]];
     assert!(copy.commands(log_in).starts_with("+OK"));
     ask(&[&["TOKEN.REVOKE", id]]);
@@ -502,6 +503,9 @@ fn a_copy_follows_and_takes_over() {
 
     // It takes over.
     drop(leader);
+    wait_for(&copy, &[&["AUTH", ADMIN], &["INFO"]], |answer| {
+        answer.contains("master_link_status:down")
+    });
     copy.signal("-TERM");
     assert!(copy.wait());
     let dir = std::mem::replace(&mut copy.dir, tempfile::tempdir().unwrap());

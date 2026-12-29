@@ -361,6 +361,7 @@ async fn main() -> Result<()> {
         metrics: metrics.clone().into_inner(),
         backups: backups.clone(),
     };
+    let copy_metrics = metrics.clone().into_inner();
     if leader.is_none() {
         tokio::spawn(access.clone().drop_expired_branches(engine.clone()));
     }
@@ -413,7 +414,13 @@ async fn main() -> Result<()> {
     info!("Storing data in {}", data_dir.display());
     let following = leader.zip(follower).map(|(leader, follower)| {
         info!("Following {}. This server only answers reads", leader);
-        tokio::spawn(follow(follower, access, leader, stopped.clone()))
+        tokio::spawn(follow(
+            follower,
+            access,
+            leader,
+            copy_metrics,
+            stopped.clone(),
+        ))
     });
 
     server.await?;

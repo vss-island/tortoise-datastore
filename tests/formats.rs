@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tortoise_datastore::{
-    Attributes, Definition, Distance, Edit, Element, LsmEngine, Nearest, OnConflict, Options,
-    SetName, Shape, Update, Vector, VectorSet,
+    Attributes, Definition, Distance, Edit, Element, Follower, LsmEngine, Nearest, OnConflict,
+    Options, Part, SetName, Shape, Update, Vector, VectorSet,
 };
 
 fn folder() -> PathBuf {
@@ -100,7 +100,7 @@ async fn reads_the_stores_of_earlier_versions() {
         check_vectors(&engine);
         stores += 1;
     }
-    assert!(stores >= 20 && with_vectors >= 2);
+    assert!(stores >= 21 && with_vectors >= 2);
 }
 
 #[tokio::test]
@@ -114,6 +114,50 @@ async fn write_stores() {
     };
     write(&folder().join(format!("{}-long-log", name)), long_log).await;
     write_emptied(&folder().join(format!("{}-emptied", name))).await;
+}
+
+/// In a copy, several batches of the first store can be saved as one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "writes a store for the current version"]
+async fn write_a_copy() {
+    let name = std::env::var("TORTOISE_FORMAT").expect("TORTOISE_FORMAT is the name");
+    let store = folder().join(format!("{}-copy", name));
+    assert!(!store.exists(), "never change a store that is there");
+    let long_log = Options {
+        max_log_growth: 1 << 30,
+        ..options()
+    };
+    let (from, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let engine = LsmEngine::open_with(from.path(), options()).unwrap();
+    let mut follower = Follower::open(dir.path(), long_log).unwrap();
+    let mut feed = engine.feed(follower.reconnect(), 1 << 30).await.unwrap();
+    follower.begin(feed.history()).unwrap();
+    let branch = engine.main().create_branch("b".parse().unwrap()).await;
+    let branch = branch.unwrap();
+    for i in 0..230 {
+        let branch = [engine.main(), branch.clone()][i % 2].clone();
+        let key = format!("key{:03}", i % 150);
+        let value = format!("value {i}").into();
+        branch.put(key.try_into().unwrap(), value).await.unwrap();
+    }
+    while let Ok(part) = tokio::time::timeout(Duration::from_secs(1), feed.next()).await {
+        tokio::task::block_in_place(|| match part.unwrap().unwrap() {
+            Part::File(file) => follower.receive_file(file.stamp(), file.open().unwrap()),
+            Part::State(lines) => follower.receive_state(&lines),
+            Part::Complete(next_batch) => follower.complete(next_batch),
+            Part::Batch(batch) => follower.apply(batch.number, batch.lines.clone(), || {}),
+        })
+        .unwrap();
+    }
+    follower.finish().unwrap();
+    let expected = contents(&engine).await;
+    assert_eq!(contents(follower.engine()).await, expected);
+    drop(follower);
+    let log = fs::read(dir.path().join("wal.log")).unwrap();
+    assert!(String::from_utf8_lossy(&log).contains("{\"joined\":"));
+    copy(dir.path(), &store);
+    let expected = serde_json::to_string(&expected).unwrap();
+    fs::write(store.join("expected.json"), expected + "\n").unwrap();
 }
 
 fn vector(i: usize) -> Vector {

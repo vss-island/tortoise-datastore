@@ -17,7 +17,7 @@ This is for anyone who changes what is stored, or who needs to read a data folde
 
 The log is needed to make sense of the data files. On its own, a data file doesn't say which branch it belongs to, or whether its records are still current.
 
-A copy of a running store has the same log entries and the same data files under the same numbers, see [follow.rs](../src/datastore/follow.rs). So whatever a log entry means must follow from the entries before it alone, and never from the time, a setting or chance. The batches of its log also have the same numbers, except those of the saved state at the start. So the number that comes next tells how far a copy is, and that it has changes that the other store has lost. If the last batch of a log can't be read and is dropped, the store gets a new name for its history, and keeps the old one with the number of that batch.
+A copy of a running store has the same log entries and the same data files under the same numbers, see [follow.rs](../src/datastore/follow.rs). So whatever a log entry means must follow from the entries before it alone, and never from the time, a setting or chance. The batches of its log also have the same numbers, except those of the saved state at the start. If they come faster than they can be saved, a copy saves several as one, which has the number of the last and starts with a `joined` entry that says how many there are. So the number that comes next tells how far a copy is, and that it has changes that the other store has lost. If the last batch of a log can't be read and is dropped, the store gets a new name for its history, and keeps the old one with the number of that batch.
 
 Versions before `history.json` ignore that file. If one of them opens a copy and changes it, those changes are lost once the copy follows its source again.
 
@@ -34,7 +34,7 @@ The first entry of the log has its version, and each data file has one too. A ve
 | none | `sst/N.log`, JSON | The first versions. Converted to the current format at the first start. |
 | 1 | 1 | Branches. Data files are sorted, have checksums and are read from disk. |
 | 2 | 1 | The log is written in batches with checksums. Later, `flush_older` and `refresh` entries were added, and the state at its start was split into parts. |
-| 3 | 1 | Values can be any bytes. Later, `flush_base` entries were added, and then `expire` entries. |
+| 3 | 1 | Values can be any bytes. Later, `flush_base` entries were added, then `expire` entries, and in copies of other stores `joined` ones. |
 
 Vectors came after log version 3 and didn't change it, because they are ordinary records for the versions before.
 

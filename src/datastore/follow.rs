@@ -16,7 +16,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -69,6 +70,8 @@ pub struct SavedBatch {
     pub lines: Vec<u8>,
     /// The data files that it names for the first time.
     pub files: Vec<Arc<DataFile>>,
+    /// When it was saved.
+    pub at: Instant,
 }
 
 /// Where the writer thread puts the batches for one follower.
@@ -191,6 +194,11 @@ impl Feed {
         &self.history
     }
 
+    /// When the batch was saved that the last file belongs to, if it isn't one for the state.
+    pub fn current(&self) -> Option<Instant> {
+        self.current.as_ref().map(|(batch, _)| batch.at)
+    }
+
     /// Waits for the next part. `None` means that the leader has stopped, or that the follower was
     /// too slow and has to start over. A call that is cancelled loses nothing.
     pub async fn next(&mut self) -> Result<Option<Part>> {
@@ -230,6 +238,73 @@ impl Feed {
     }
 }
 
+/// How much a copy reads ahead while it saves what came before.
+const MAX_UNSAVED: usize = 16 * 1024 * 1024;
+
+/// The batches that a copy is saving.
+#[derive(Default)]
+struct Unsaved {
+    state: Mutex<UnsavedState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct UnsavedState {
+    bytes: usize,
+    batches: usize,
+    /// Why one could not be saved. Those after it can't be either.
+    error: Option<DatastoreError>,
+}
+
+impl Unsaved {
+    /// Waits until there are fewer than `batches` and at most this many bytes, or an error.
+    fn wait(&self, batches: usize, bytes: usize) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        let too_many = |state: &mut UnsavedState| {
+            state.error.is_none() && (state.batches >= batches || state.bytes > bytes)
+        };
+        let mut state = self.changed.wait_while(state, too_many).unwrap();
+        state.error.take().map_or(Ok(()), Err)
+    }
+
+    /// Waits until none is left, and forgets errors.
+    fn wait_for_all(&self) {
+        let state = self.state.lock().unwrap();
+        let left = |state: &mut UnsavedState| state.batches > 0;
+        self.changed.wait_while(state, left).unwrap().error = None;
+    }
+}
+
+/// Takes note of how saving one batch ends, also if nobody tells.
+pub(super) struct Saving {
+    unsaved: Arc<Unsaved>,
+    bytes: usize,
+    on_saved: Option<Box<dyn FnOnce() + Send>>,
+    outcome: Result<()>,
+}
+
+impl Saving {
+    pub fn ended(mut self, outcome: Result<()>) {
+        self.outcome = outcome;
+    }
+}
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        let outcome = std::mem::replace(&mut self.outcome, Ok(()));
+        if let (Ok(()), Some(on_saved)) = (&outcome, self.on_saved.take()) {
+            on_saved();
+        }
+        let mut state = self.unsaved.state.lock().unwrap();
+        state.bytes -= self.bytes;
+        state.batches -= 1;
+        if let Err(e) = outcome {
+            state.error.get_or_insert(e);
+        }
+        self.unsaved.changed.notify_all();
+    }
+}
+
 /// A store that is a copy of another one. Its methods read and write files and wait for that, so
 /// async code should call them on a thread for blocking work.
 ///
@@ -244,6 +319,7 @@ pub struct Follower {
     received: HashMap<FileId, Arc<DataFile>>,
     /// The state that is being received.
     loading: Option<Loader>,
+    unsaved: Arc<Unsaved>,
 }
 
 impl Follower {
@@ -260,6 +336,7 @@ impl Follower {
             history,
             received: HashMap::new(),
             loading: None,
+            unsaved: Arc::default(),
         })
     }
 
@@ -270,6 +347,7 @@ impl Follower {
 
     /// Prepares for a new `Feed`, and returns what the leader needs to know for that.
     pub fn reconnect(&mut self) -> Held {
+        self.unsaved.wait_for_all();
         self.loading = None;
         let state = self.engine.state();
         let files = state.files().chain(self.received.values());
@@ -310,12 +388,15 @@ impl Follower {
         // Removes it if anything fails.
         let renamed = Temporary::new(temporary.clone());
         let mut from = from.take(stamp.size);
-        loop {
-            let copied = io::copy(&mut (&mut from).take(SYNC_EVERY as u64), &mut file)?;
+        let mut piece = Vec::with_capacity(stamp.size.min(SYNC_EVERY as u64) as usize);
+        while (&mut from)
+            .take(SYNC_EVERY as u64)
+            .read_to_end(&mut piece)?
+            > 0
+        {
+            file.write_all(&piece)?;
             file.sync_data()?;
-            if copied == 0 {
-                break;
-            }
+            piece.clear();
         }
         if from.limit() > 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
@@ -378,14 +459,15 @@ impl Follower {
         Ok(())
     }
 
-    /// Saves a batch of changes, and then shows it to reads.
-    pub fn apply(&mut self, number: u64, lines: Vec<u8>) -> Result<()> {
-        if number != self.engine.next_batch() {
-            return Err(DatastoreError::Corrupt(format!(
-                "changes are missing before batch {}",
-                number
-            )));
-        }
+    /// Takes in a batch of changes. Once it is saved, reads see it and `on_saved` is called. This
+    /// only waits for that if too much is on its way, so an error can come from an earlier batch.
+    pub fn apply(
+        &mut self,
+        number: u64,
+        lines: Vec<u8>,
+        on_saved: impl FnOnce() + Send + 'static,
+    ) -> Result<()> {
+        self.unsaved.wait(usize::MAX, MAX_UNSAVED)?;
         let entries = parse_lines(&lines)?;
         let mut files = Vec::new();
         for id in entries.iter().filter_map(|entry| entry.new_file()) {
@@ -393,14 +475,41 @@ impl Follower {
         }
         // Batches don't come with files that they don't name.
         debug_assert!(self.received.is_empty());
+        let bytes = lines.len();
+        {
+            let mut state = self.unsaved.state.lock().unwrap();
+            state.bytes += bytes;
+            state.batches += 1;
+        }
+        let saving = Saving {
+            unsaved: self.unsaved.clone(),
+            bytes,
+            on_saved: Some(Box::new(on_saved)),
+            outcome: Err(DatastoreError::WriteFailed(
+                "the log writer has stopped".to_string(),
+            )),
+        };
         self.engine.apply_batch(
             SavedBatch {
                 number,
                 lines,
                 files,
+                at: Instant::now(),
             },
             entries,
-        )
+            saving,
+        );
+        Ok(())
+    }
+
+    /// Whether any batch could not be saved so far. Doesn't wait.
+    pub fn check(&self) -> Result<()> {
+        self.unsaved.wait(usize::MAX, usize::MAX)
+    }
+
+    /// Waits until all batches are saved.
+    pub fn finish(&self) -> Result<()> {
+        self.unsaved.wait(1, usize::MAX)
     }
 }
 
@@ -433,13 +542,13 @@ pub(super) mod tests {
 
     pub const MANY: u64 = u64::MAX / 2;
 
-    /// Does what a connection between two servers does.
+    /// Does what a connection between two servers does. The batches may not be saved yet.
     pub fn take(follower: &mut Follower, part: Part) -> Result<()> {
         block_in_place(|| match part {
             Part::File(file) => follower.receive_file(file.stamp(), file.open()?),
             Part::State(lines) => follower.receive_state(&lines),
             Part::Complete(next_batch) => follower.complete(next_batch),
-            Part::Batch(batch) => follower.apply(batch.number, batch.lines.clone()),
+            Part::Batch(batch) => follower.apply(batch.number, batch.lines.clone(), || {}),
         })
     }
 
@@ -471,6 +580,7 @@ pub(super) mod tests {
             };
             take(follower, part).unwrap();
         }
+        block_in_place(|| follower.finish()).unwrap();
         true
     }
 
@@ -725,6 +835,37 @@ pub(super) mod tests {
         let mut follower = Follower::open(copy.path(), options).unwrap();
         let refused = connect(&leader, &mut follower, MANY).await;
         assert!(matches!(refused, Err(DatastoreError::CopyIsAhead)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_that_can_not_be_opened_keeps_its_history() {
+        let dir = tempdir().unwrap();
+        let leader = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        for i in 0..100 {
+            let key = format!("k{i:02}").parse().unwrap();
+            leader.put(key, "v".into()).await.unwrap();
+        }
+        let mut follower = Follower::open(tempdir().unwrap().path(), SMALL).unwrap();
+        drop(leader.feed(follower.reconnect(), MANY).await.unwrap());
+        leader.settle().await;
+        let state = leader.state();
+        let file = state.files().next().unwrap().table().path().to_path_buf();
+        drop(state);
+        drop(leader);
+        let before = History::read(dir.path()).unwrap().unwrap();
+        // The start of a batch, which gets dropped.
+        let log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("wal.log"));
+        log.unwrap().write_all(b"\t{").unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::rename(&file, &elsewhere).unwrap();
+        assert!(LsmEngine::open_with(dir.path(), SMALL).is_err());
+        assert_eq!(History::read(dir.path()).unwrap().unwrap(), before);
+
+        std::fs::rename(&elsewhere, &file).unwrap();
+        drop(LsmEngine::open_with(dir.path(), SMALL).unwrap());
+        assert_ne!(History::read(dir.path()).unwrap().unwrap(), before);
     }
 
     #[tokio::test(flavor = "multi_thread")]

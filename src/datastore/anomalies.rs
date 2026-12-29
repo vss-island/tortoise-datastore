@@ -600,11 +600,13 @@ impl Copying<'_> {
             while let Some(part) = feed.next().now_or_never() {
                 take(follower, part?.expect("the leader is there"))?;
             }
-            Ok(())
+            follower.finish()
         };
         let caught_up = caught_up.await;
         if caught_up.is_err() {
             self.feed = None;
+            // Some batches may still be on their way, and the reads that follow need one state.
+            follower.reconnect();
             // As a server would have to.
             if !follower.engine().is_writable() {
                 self.follower = None;
