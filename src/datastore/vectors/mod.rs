@@ -17,6 +17,7 @@
 //! one of another branch, and what a merge has left of that one would be in it.
 
 mod cache;
+mod code;
 mod filter;
 mod search;
 mod vector;

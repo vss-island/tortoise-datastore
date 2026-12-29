@@ -131,8 +131,8 @@ pub(super) fn add_direction(bytes: &[u8], out: &mut Vec<f32>) -> Option<()> {
     if !length.is_finite() {
         return None;
     }
-    let length = if length == 0.0 { 1.0 } else { length };
-    out.extend(numbers().map(|number| (number / length) as f32));
+    let scale = if length == 0.0 { 1.0 } else { 1.0 / length };
+    out.extend(numbers().map(|number| (number * scale) as f32));
     Some(())
 }
 

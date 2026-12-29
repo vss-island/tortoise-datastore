@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::code::{code_len, Fit, Turn};
 use super::vector::{add_direction, split, NUMBER_LEN};
 use crate::datastore::ids::FileId;
 use crate::datastore::{Record, Value};
@@ -17,13 +18,19 @@ use crate::Result;
 const IDLE: Duration = Duration::from_secs(60);
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
+/// Directions with more numbers than this are kept as codes. For shorter ones that saves little,
+/// and more of them would have to be compared exactly, because their estimates are worse.
+const MAX_EXACT: usize = 128;
+
 /// A decoded piece of a data file.
 pub struct Part {
     /// All records of the piece in key order, because any of them can replace a vector in an
     /// older file.
-    pub entries: Vec<Entry>,
-    /// The directions of all vectors, one after the other.
+    entries: Vec<Entry>,
+    /// The directions of vectors that are kept as they are, one after the other.
     numbers: Vec<f32>,
+    /// Those of all others.
+    codes: Vec<u8>,
     attributes: Vec<u8>,
 }
 
@@ -35,20 +42,50 @@ pub struct Entry {
 
 /// Where a vector is in its part.
 struct Place {
-    numbers: (usize, usize),
-    attributes: (usize, usize),
+    dimensions: u32,
+    /// In `codes` if there is a fit, else in `numbers`.
+    start: u32,
+    fit: Option<Fit>,
+    attributes: (u32, u32),
+}
+
+/// A vector of a part.
+pub struct Stored<'a> {
+    pub dimensions: usize,
+    pub direction: Direction<'a>,
+    pub attributes: &'a [u8],
+}
+
+pub enum Direction<'a> {
+    Exact(&'a [f32]),
+    Code(&'a [u8], Fit),
 }
 
 impl Part {
-    pub fn new(records: impl Iterator<Item = Result<Record>>) -> Result<Part> {
+    /// Only has codes of long vectors, which takes less memory but more time to make.
+    pub fn compact(records: impl Iterator<Item = Result<Record>>) -> Result<Part> {
+        Part::new(records, MAX_EXACT)
+    }
+
+    /// Has all numbers of the vectors.
+    pub fn exact(records: impl Iterator<Item = Result<Record>>) -> Result<Part> {
+        Part::new(records, usize::MAX)
+    }
+
+    fn new(records: impl Iterator<Item = Result<Record>>, max_exact: usize) -> Result<Part> {
         let mut part = Part {
             entries: Vec::new(),
             numbers: Vec::new(),
+            codes: Vec::new(),
             attributes: Vec::new(),
         };
+        let mut turn = None;
         for record in records {
             let record = record?;
-            let vector = record.value.as_ref().and_then(|value| part.place(value));
+            let vector = record
+                .value
+                .as_ref()
+                .and_then(|value| part.place(value, max_exact, &mut turn));
             part.entries.push(Entry {
                 key: record.key.into(),
                 timestamp: record.timestamp,
@@ -57,18 +94,43 @@ impl Part {
         }
         part.entries.shrink_to_fit();
         part.numbers.shrink_to_fit();
+        part.codes.shrink_to_fit();
         part.attributes.shrink_to_fit();
         Ok(part)
     }
 
-    fn place(&mut self, value: &Value) -> Option<Place> {
+    /// `turn` is that of the last vector, because mostly the next one can use it too.
+    fn place(
+        &mut self,
+        value: &Value,
+        max_exact: usize,
+        turn: &mut Option<(usize, Turn)>,
+    ) -> Option<Place> {
         let (numbers, attributes) = split(value)?;
-        let starts = (self.numbers.len(), self.attributes.len());
-        add_direction(numbers, &mut self.numbers)?;
+        let dimensions = numbers.len() / NUMBER_LEN;
+        let (start, fit) = if dimensions <= max_exact {
+            let start = self.numbers.len();
+            add_direction(numbers, &mut self.numbers)?;
+            (start, None)
+        } else {
+            let mut direction = Vec::with_capacity(dimensions);
+            add_direction(numbers, &mut direction)?;
+            if turn.as_ref().is_none_or(|(of, _)| *of != dimensions) {
+                *turn = Some((dimensions, Turn::new(dimensions)));
+            }
+            let (_, turn) = turn.as_ref().expect("it was just set");
+            let start = self.codes.len();
+            (start, Some(turn.encode(&direction, &mut self.codes)))
+        };
+        let first = self.attributes.len();
         self.attributes.extend_from_slice(attributes);
+        // Parts are far below 4 GB, because the largest value is.
+        let short = |position: usize| u32::try_from(position).expect("parts are small");
         Some(Place {
-            numbers: (starts.0, self.numbers.len()),
-            attributes: (starts.1, self.attributes.len()),
+            dimensions: short(dimensions),
+            start: short(start),
+            fit,
+            attributes: (short(first), short(self.attributes.len())),
         })
     }
 
@@ -79,16 +141,33 @@ impl Part {
             + self.entries.len() * size_of::<Entry>()
             + keys
             + self.numbers.len() * NUMBER_LEN
+            + self.codes.len()
             + self.attributes.len()
     }
 
-    /// The direction and the attributes of a vector.
-    pub fn vector(&self, entry: &Entry) -> Option<(&[f32], &[u8])> {
+    pub fn vector(&self, entry: &Entry) -> Option<Stored<'_>> {
         let place = entry.vector.as_ref()?;
-        Some((
-            &self.numbers[place.numbers.0..place.numbers.1],
-            &self.attributes[place.attributes.0..place.attributes.1],
-        ))
+        let (dimensions, start) = (place.dimensions as usize, place.start as usize);
+        Some(Stored {
+            dimensions,
+            direction: match place.fit {
+                None => Direction::Exact(&self.numbers[start..start + dimensions]),
+                Some(fit) => Direction::Code(&self.codes[start..start + code_len(dimensions)], fit),
+            },
+            attributes: &self.attributes[place.attributes.0 as usize..place.attributes.1 as usize],
+        })
+    }
+
+    /// The entries whose keys start with `prefix`.
+    pub fn entries_with(&self, prefix: &str) -> &[Entry] {
+        // Mostly it is all of them, which is quicker to find out than where they start and end.
+        let has_prefix = |entry: Option<&Entry>| entry.is_some_and(|e| e.key.starts_with(prefix));
+        if has_prefix(self.entries.first()) && has_prefix(self.entries.last()) {
+            return &self.entries;
+        }
+        let start = self.entries.partition_point(|entry| *entry.key < *prefix);
+        let rest = &self.entries[start..];
+        &rest[..rest.partition_point(|entry| entry.key.starts_with(prefix))]
     }
 
     pub fn timestamp(&self, key: &str) -> Option<u128> {
@@ -112,11 +191,14 @@ struct Cached {
     /// With the time of the last use.
     parts: HashMap<PartId, (Arc<Part>, Instant)>,
     bytes: usize,
+    /// There was no room for a part, and none has been made since.
+    is_full: bool,
     last_sweep: Option<Instant>,
 }
 
 impl Cached {
     fn remove_if(&mut self, remove: impl Fn(&PartId, Instant) -> bool) {
+        let count = self.parts.len();
         let bytes = &mut self.bytes;
         self.parts.retain(|id, (part, used)| {
             let keep = !remove(id, *used);
@@ -125,6 +207,19 @@ impl Cached {
             }
             keep
         });
+        if self.parts.len() < count {
+            self.is_full = false;
+        }
+    }
+
+    /// Whether there may be room for more, after removing what is idle.
+    fn make_room(&mut self) -> bool {
+        let now = Instant::now();
+        if self.is_full && self.last_sweep.is_none_or(|last| now - last > SWEEP_EVERY) {
+            self.last_sweep = Some(now);
+            self.remove_if(|_, used| now - used > IDLE);
+        }
+        !self.is_full
     }
 }
 
@@ -144,27 +239,26 @@ impl PartCache {
         Some(part.clone())
     }
 
-    /// The part, which `load` reads if it isn't in memory. It is kept if there is room.
-    pub fn get(&self, id: PartId, load: impl FnOnce() -> Result<Part>) -> Result<Arc<Part>> {
+    /// The part, which `load` reads if it isn't in memory. That is told whether the part may be
+    /// kept, so should be small.
+    pub fn get(&self, id: PartId, load: impl FnOnce(bool) -> Result<Part>) -> Result<Arc<Part>> {
         if let Some(part) = self.find(id) {
             return Ok(part);
         }
+        let keep = self.state.lock().unwrap().make_room();
         // Not under the lock, so that other searches can go on meanwhile.
-        let part = Arc::new(load()?);
+        let part = Arc::new(load(keep)?);
         self.loads.fetch_add(1, Relaxed);
-        let bytes = part.bytes();
-        let now = Instant::now();
-        let mut state = self.state.lock().unwrap();
-        let is_full = state.bytes + bytes > self.max_bytes;
-        let sweeps = state.last_sweep.is_none_or(|last| now - last > SWEEP_EVERY);
-        if is_full && sweeps {
-            state.last_sweep = Some(now);
-            state.remove_if(|_, used| now - used > IDLE);
-        }
-        // Another search can have read the same part meanwhile.
-        if state.bytes + bytes <= self.max_bytes && !state.parts.contains_key(&id) {
-            state.bytes += bytes;
-            state.parts.insert(id, (part.clone(), now));
+        if keep {
+            let mut state = self.state.lock().unwrap();
+            let bytes = state.bytes + part.bytes();
+            if bytes > self.max_bytes {
+                state.is_full = true;
+            } else if !state.parts.contains_key(&id) {
+                // Else another search has read the same part meanwhile.
+                state.bytes = bytes;
+                state.parts.insert(id, (part.clone(), Instant::now()));
+            }
         }
         Ok(part)
     }
