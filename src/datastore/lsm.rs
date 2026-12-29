@@ -2041,8 +2041,11 @@ mod tests {
         let lost = engine.main().create_branch(named("lost")).await.unwrap();
         lost.put(to_key("x"), "y".into()).await.unwrap();
         lost.merge(OnConflict::Fail).await.unwrap();
-        engine.main().create_branch(named("kept")).await.unwrap();
-        drop((engine, lost));
+        let main = engine.main();
+        let kept = main.create_branch_until(named("kept"), Some(5));
+        // What the log says after the damage could be out of date, so nothing expires after this.
+        kept.await.unwrap();
+        drop((engine, main, lost));
         let log = dir.path().join("wal.log");
         let text = fs::read_to_string(&log).unwrap();
         fs::write(&log, text.replacen("{\"create\"", "x\"create\"", 1)).unwrap();
@@ -2052,6 +2055,10 @@ mod tests {
         assert_keys(&engine, 10).await;
         let names: Vec<_> = engine.branches().into_iter().map(|b| b.name).collect();
         assert_eq!(names, [named("kept"), BranchName::main()]);
+        assert_eq!(engine.expired(u64::MAX, 1), []);
+        drop(engine);
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        assert!(engine.branches().iter().all(|b| b.expires_at.is_none()));
     }
 
     /// A store as the version before batches left it.
