@@ -1,5 +1,6 @@
 //! Reads the commands of one client, and sends the answers in the same order.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::time::{Duration, Instant};
@@ -11,9 +12,10 @@ use tokio::sync::{watch, SemaphorePermit};
 use tokio::time::timeout;
 use tokio_openssl::SslStream;
 
+use super::keys::KeyCommand;
 use super::parser::{Command, Invalid, Parser, Reason};
 use super::reply::{Failure, Reply};
-use super::session::{Session, Step, Task};
+use super::session::{Request, Session, Step, Task};
 use super::Shared;
 
 /// How much is read at once.
@@ -29,8 +31,9 @@ const MAX_IDLE_INPUT: usize = 64 * 1024;
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Answers are sent when there are this many bytes, even if more commands are waiting.
 const MAX_UNSENT: usize = 64 * 1024;
-/// How many writes that a client has sent one after the other are saved together.
-const MAX_WRITES: usize = 128;
+/// How many writes that a client has sent one after the other are saved together, and how many
+/// reads are answered together.
+const MAX_TOGETHER: usize = 128;
 /// How long a client gets to read the last answer before the connection is closed.
 const LAST_ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -75,6 +78,8 @@ pub struct Connection<'a, S> {
     parser: Parser,
     input: BytesMut,
     output: Vec<u8>,
+    /// A command that was read while looking for more of the kind before it.
+    waiting: Option<Request>,
     /// When the client started to send the current command.
     command_since: Option<Instant>,
     /// For a large command, how much of the room is taken by it.
@@ -116,6 +121,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
             parser: Parser::default(),
             input: BytesMut::new(),
             output: Vec::new(),
+            waiting: None,
             command_since: None,
             reserved: None,
             stopping: false,
@@ -128,12 +134,15 @@ impl<'a, S: ClientStream> Connection<'a, S> {
     /// answer can't be sent.
     pub async fn run(mut self) -> io::Result<()> {
         let failure = loop {
-            let command = match self.next_command().await {
-                Ok(command) => command,
-                Err(End::Closed) => break None,
-                Err(End::Invalid(failure)) => break Some(failure),
+            let request = match self.waiting.take() {
+                Some(request) => request,
+                None => match self.next_command().await {
+                    Ok(command) => self.session.interpret(command),
+                    Err(End::Closed) => break None,
+                    Err(End::Invalid(failure)) => break Some(failure),
+                },
             };
-            if let Err(Invalid(reason)) = self.answer(command).await {
+            if let Err(Invalid(reason)) = self.answer(request).await? {
                 break Some(Failure::new(format!("Protocol error: {reason}")));
             }
             if self.session.quit {
@@ -166,46 +175,95 @@ impl<'a, S: ClientStream> Connection<'a, S> {
         reply.write(self.session.protocol, &mut self.output);
     }
 
-    /// Answers the command, and with it those right behind it if they are all writes. The writes
-    /// then share the time that it takes to save them.
-    async fn answer(&mut self, command: Command) -> Result<(), Invalid> {
-        let mut writes = Vec::new();
-        let mut labels = Vec::new();
-        let mut request = self.session.interpret(command);
+    /// Answers the command, and with it those right behind it if all are writes or all are reads.
+    /// Writes then share the time that it takes to save them, and reads the time that it takes to
+    /// hand work to another thread, which is longer than most of them need.
+    async fn answer(&mut self, mut request: Request) -> io::Result<Result<(), Invalid>> {
+        let (mut writes, mut reads) = (Vec::new(), Vec::new());
+        let mut labels = VecDeque::new();
         let after = loop {
-            match request.step {
-                Step::Write(write) => {
-                    writes.push(write);
-                    labels.push((request.name, request.started));
+            let Request {
+                name,
+                started,
+                step,
+            } = request;
+            match step {
+                Step::Write(write) if reads.is_empty() => writes.push(write),
+                Step::Other(Task::Read(read)) if writes.is_empty() && !read.is_search() => {
+                    reads.push(read);
                 }
-                Step::Other(task) => break Ok(Some((request.name, request.started, task))),
+                Step::Other(task) if labels.is_empty() => {
+                    // Until the answer is there, the command still takes up its room.
+                    let _reserved = self.reserved.take();
+                    let reply = self.run_task(name, task).await;
+                    self.record(name, started, &reply);
+                    return Ok(Ok(()));
+                }
+                step => {
+                    self.waiting = Some(Request {
+                        name,
+                        started,
+                        step,
+                    });
+                    break Ok(());
+                }
             }
-            if writes.len() == MAX_WRITES {
-                break Ok(None);
+            labels.push_back((name, started));
+            if labels.len() == MAX_TOGETHER {
+                break Ok(());
             }
-            // Only clients with access get as far as a write.
+            // Only clients with access get as far as a write or a read.
             match self.parser.next(&mut self.input, true) {
                 Ok(Some(command)) => request = self.session.interpret(command),
-                Ok(None) => break Ok(None),
+                Ok(None) => break Ok(()),
                 Err(invalid) => break Err(invalid),
             }
         };
 
-        // Until the answer is there, the command still takes up its room.
-        let _reserved = self.reserved.take();
+        // If a command is waiting, the room is for that one.
+        let _reserved = match self.waiting {
+            Some(_) => None,
+            None => self.reserved.take(),
+        };
         if !writes.is_empty() {
             let replies = self.session.write(writes).await;
-            for ((name, started), reply) in labels.into_iter().zip(replies) {
-                self.shared.metrics.record(name, started, &reply);
-                self.reply(&reply);
+            for ((name, started), reply) in labels.drain(..).zip(replies) {
+                self.record(name, started, &reply);
             }
         }
-        if let Some((name, started, task)) = after? {
-            let reply = self.run_task(name, task).await;
-            self.shared.metrics.record(name, started, &reply);
-            self.reply(&reply);
+        while !reads.is_empty() {
+            // Without this, the answers to many reads could take up a lot of memory.
+            if self.output.len() > MAX_UNSENT {
+                self.flush().await?;
+            }
+            let count = reads.len();
+            let (replies, rest) = self.read(reads).await;
+            debug_assert_eq!(replies.len() + rest.len(), count);
+            reads = rest;
+            for ((name, started), reply) in labels.drain(..replies.len()).zip(replies) {
+                self.record(name, started, &reply);
+            }
         }
-        Ok(())
+        Ok(after)
+    }
+
+    fn record(&mut self, name: &'static str, started: Instant, reply: &Reply) {
+        self.shared.metrics.record(name, started, reply);
+        self.reply(reply);
+    }
+
+    /// Answers the first ones of these commands, and returns the others. Gives up if the client
+    /// leaves.
+    async fn read(&mut self, reads: Vec<KeyCommand>) -> (Vec<Reply>, Vec<KeyCommand>) {
+        let count = reads.len();
+        if !self.left {
+            tokio::select! {
+                biased;
+                answered = self.session.read_first(reads, MAX_UNSENT) => return answered,
+                () = self.stream.left() => self.left = true,
+            }
+        }
+        (vec![closed(); count], Vec::new())
     }
 
     /// Stops commands that only read if the client leaves. Those that change something still run,
@@ -222,11 +280,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
             }
         }
         self.session.skip(name);
-        Failure::with_code(
-            "CLOSED",
-            "The connection was closed before the answer was there",
-        )
-        .into()
+        closed()
     }
 
     /// Waits for the next command. Before it does, it sends the answers so far.
@@ -332,6 +386,14 @@ impl<'a, S: ClientStream> Connection<'a, S> {
         self.output.shrink_to(MAX_UNSENT);
         Ok(())
     }
+}
+
+fn closed() -> Reply {
+    Failure::with_code(
+        "CLOSED",
+        "The connection was closed before the answer was there",
+    )
+    .into()
 }
 
 async fn until(deadline: Option<Instant>) {

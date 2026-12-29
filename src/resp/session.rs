@@ -329,6 +329,30 @@ impl<'a> Session<'a> {
         self.finish(reply)
     }
 
+    /// Answers commands that only read and are not searches, in their order. Ends early once the
+    /// answers have `enough` bytes, and then also returns the commands that are left. All that are
+    /// answered see the same moment.
+    pub async fn read_first(
+        &mut self,
+        commands: Vec<KeyCommand>,
+        enough: usize,
+    ) -> (Vec<Reply>, Vec<KeyCommand>) {
+        let count = commands.len();
+        let Some(_place) = self.shared.limits.try_start() else {
+            return (vec![busy().into(); count], Vec::new());
+        };
+        let answers = async {
+            let branch = self.caller()?.branch(&self.branch, Access::Read)?;
+            keys::read_first(commands, enough, &branch).await
+        };
+        let (answers, left) = match answers.await {
+            Ok(answered) => answered,
+            Err(failure) => (vec![Err(failure); count], Vec::new()),
+        };
+        let answers = answers.into_iter().map(|reply| self.finish(reply));
+        (answers.collect(), left)
+    }
+
     async fn read(&self, command: KeyCommand) -> Answer {
         self.caller()?.branch(&self.branch, Access::Read)?;
         let _place = self.start_search(command.is_search()).await?;

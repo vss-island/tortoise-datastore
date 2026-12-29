@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tortoise_datastore::{AccessControl, Limits, LsmEngine, RespServer, RespStore};
@@ -75,42 +75,47 @@ pub fn command(parts: &[&str]) -> String {
     text
 }
 
+/// The next answer in a short form: `[a 1 nil]` for a list, and `-CODE message` for an error.
+pub async fn read(from: &mut (impl AsyncBufRead + Unpin)) -> String {
+    let mut line = String::new();
+    from.read_line(&mut line).await.unwrap();
+    let line = line.trim_end();
+    if line.is_empty() {
+        return "closed".to_string();
+    }
+    let (kind, rest) = line.split_at(1);
+    match kind {
+        "+" | ":" => rest.to_string(),
+        "_" => "nil".to_string(),
+        "$" | "*" if rest == "-1" => "nil".to_string(),
+        "$" => {
+            let mut text = vec![0; rest.parse::<usize>().unwrap() + 2];
+            from.read_exact(&mut text).await.unwrap();
+            text.truncate(text.len() - 2);
+            // The numbers of vectors, for example, aren't text.
+            String::from_utf8_lossy(&text).into_owned()
+        }
+        "*" | "%" => {
+            let each = if kind == "%" { 2 } else { 1 };
+            let mut items = Vec::new();
+            for _ in 0..rest.parse::<usize>().unwrap() * each {
+                items.push(Box::pin(read(&mut *from)).await);
+            }
+            let (open, close) = if kind == "%" { ('{', '}') } else { ('[', ']') };
+            format!("{open}{}{close}", items.join(" "))
+        }
+        _ => line.to_string(),
+    }
+}
+
 impl Client {
     pub async fn send(&mut self, text: &str) {
         self.0.write_all(text.as_bytes()).await.unwrap();
     }
 
-    /// The next answer in a short form: `[a 1 nil]` for a list, and `-CODE message` for an error.
+    /// The next answer, see `read`.
     pub async fn read(&mut self) -> String {
-        let mut line = String::new();
-        self.0.read_line(&mut line).await.unwrap();
-        let line = line.trim_end();
-        if line.is_empty() {
-            return "closed".to_string();
-        }
-        let (kind, rest) = line.split_at(1);
-        match kind {
-            "+" | ":" => rest.to_string(),
-            "_" => "nil".to_string(),
-            "$" | "*" if rest == "-1" => "nil".to_string(),
-            "$" => {
-                let mut text = vec![0; rest.parse::<usize>().unwrap() + 2];
-                self.0.read_exact(&mut text).await.unwrap();
-                text.truncate(text.len() - 2);
-                // The numbers of vectors, for example, aren't text.
-                String::from_utf8_lossy(&text).into_owned()
-            }
-            "*" | "%" => {
-                let each = if kind == "%" { 2 } else { 1 };
-                let mut items = Vec::new();
-                for _ in 0..rest.parse::<usize>().unwrap() * each {
-                    items.push(Box::pin(self.read()).await);
-                }
-                let (open, close) = if kind == "%" { ('{', '}') } else { ('[', ']') };
-                format!("{open}{}{close}", items.join(" "))
-            }
-            _ => line.to_string(),
-        }
+        read(&mut self.0).await
     }
 
     pub async fn call(&mut self, parts: &[&str]) -> String {

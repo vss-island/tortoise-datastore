@@ -101,7 +101,8 @@ pub fn search(
         if found.vector.dimensions != direction.len() {
             return Ok(());
         }
-        let element = &found.entry.key[prefix.len()..];
+        // Only for the few that need it, because the keys are all over the memory.
+        let element = || &found.entry.key[prefix.len()..];
         // What takes longer than comparing comes last. Checking that a vector is current before
         // it takes a place means that outdated ones never push out others, however many there are.
         let is_accepted = |found: &Found| {
@@ -118,12 +119,12 @@ pub fn search(
                 }
                 let score = cosine(numbers, &direction);
                 if score >= best.least()
-                    && best.has_place_for(score, element)
+                    && best.has_place_for(score, element())
                     && is_accepted(&found)?
                 {
                     best.add_least(score);
                     best.add(Hit {
-                        element: element.to_string(),
+                        element: element().to_string(),
                         score,
                         attributes: text(found.vector.attributes),
                     });
@@ -135,7 +136,7 @@ pub fn search(
                     best.add_least(estimate - margin);
                     let candidate = Candidate {
                         most: estimate + margin,
-                        element: element.to_string(),
+                        element: element().to_string(),
                         source: found.source,
                     };
                     candidates.add(candidate, best.least());
