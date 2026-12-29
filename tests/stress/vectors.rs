@@ -40,15 +40,42 @@ pub struct Query {
     pub count: usize,
     /// Finds only those whose attribute `n` is below this.
     pub below: Option<u64>,
-    /// The lowest score.
-    pub min_score: Option<f64>,
+    /// How different they can be.
+    pub epsilon: Option<f64>,
+}
+
+/// How a set compares vectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Distance {
+    Cosine,
+    Dot,
+    Euclidean,
+}
+
+pub const DISTANCES: [Distance; 3] = [Distance::Cosine, Distance::Dot, Distance::Euclidean];
+
+impl Distance {
+    pub fn name(self) -> &'static str {
+        match self {
+            Distance::Cosine => "cosine",
+            Distance::Dot => "dot",
+            Distance::Euclidean => "euclidean",
+        }
+    }
+}
+
+/// What all vectors of a set have in common.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    pub dimensions: usize,
+    pub distance: Distance,
 }
 
 /// Two numbers of different sets with the same name never mix, whatever a merge has left.
 pub struct Set {
     name: String,
     generation: u64,
-    pub dimensions: usize,
+    pub shape: Shape,
 }
 
 pub fn definition_key(set: &str) -> Text {
@@ -59,17 +86,25 @@ fn all_vectors(set: &str) -> String {
     format!("\0v{set}\0")
 }
 
-fn definition(generation: u64, dimensions: Option<usize>) -> Bytes {
-    let shape = dimensions.map_or(String::new(), |dimensions| {
-        format!(r#","shape":{{"dimensions":{dimensions},"distance":"cosine"}}"#)
+fn definition(generation: u64, shape: Option<Shape>) -> Bytes {
+    let shape = shape.map_or(String::new(), |shape| {
+        let (dimensions, distance) = (shape.dimensions, shape.distance.name());
+        format!(r#","shape":{{"dimensions":{dimensions},"distance":"{distance}"}}"#)
     });
     format!(r#"{{"generation":{generation}{shape}}}"#).into()
 }
 
-fn parse_definition(value: &[u8]) -> Option<(u64, Option<usize>)> {
+fn parse_definition(value: &[u8]) -> Option<(u64, Option<Shape>)> {
     let json: Json = serde_json::from_slice(value).ok()?;
-    let dimensions = json["shape"]["dimensions"].as_u64();
-    Some((json["generation"].as_u64()?, dimensions.map(|d| d as usize)))
+    let shape = || {
+        let shape = &json["shape"];
+        let mut distances = DISTANCES.into_iter();
+        Some(Shape {
+            dimensions: shape["dimensions"].as_u64()? as usize,
+            distance: distances.find(|distance| shape["distance"] == distance.name())?,
+        })
+    };
+    Some((json["generation"].as_u64()?, shape()))
 }
 
 /// The name of the set, the generation, the rest of what the set was like, and the element.
@@ -101,9 +136,9 @@ fn split(value: &[u8]) -> (&[u8], &str) {
 
 impl Set {
     fn prefix(&self) -> String {
-        let (generation, dimensions) = (self.generation, self.dimensions);
-        let vectors = all_vectors(&self.name);
-        format!("{vectors}{generation}:{dimensions}:cosine\0")
+        let (generation, dimensions) = (self.generation, self.shape.dimensions);
+        let (vectors, distance) = (all_vectors(&self.name), self.shape.distance.name());
+        format!("{vectors}{generation}:{dimensions}:{distance}\0")
     }
 
     fn key(&self, element: &str) -> Text {
@@ -126,12 +161,41 @@ impl Set {
 /// `None` if there is no such set, or not any more.
 pub fn find(values: &Values, set: &str) -> Option<Set> {
     let held = values.get(&definition_key(set))?;
-    let (generation, dimensions) = parse_definition(&held.value)?;
+    let (generation, shape) = parse_definition(&held.value)?;
     Some(Set {
         name: set.to_string(),
         generation,
-        dimensions: dimensions?,
+        shape: shape?,
     })
+}
+
+/// `unknown` stands for the generation if the set gets a random one.
+fn make(values: &mut Values, set: &str, shape: Shape, unknown: u64) -> Set {
+    let generation = if was_defined(values, set) { unknown } else { 1 };
+    let value = definition(generation, Some(shape));
+    values.set(&definition_key(set), Some(value));
+    Set {
+        name: set.to_string(),
+        generation,
+        shape,
+    }
+}
+
+/// Whether the set would get a random generation if it was made now.
+pub fn gets_random(values: &Values, set: &str) -> bool {
+    was_defined(values, set) && find(values, set).is_none()
+}
+
+/// Makes an empty set.
+pub fn create(values: &mut Values, set: &str, shape: Shape, unknown: u64) -> Answer {
+    match find(values, set) {
+        Some(found) if found.shape == shape => Answer::Flags(vec![false]),
+        Some(_) => Answer::OtherShape,
+        None => {
+            make(values, set, shape, unknown);
+            Answer::Flags(vec![true])
+        }
+    }
 }
 
 /// Whether there ever was one, so that it has a definition.
@@ -139,20 +203,18 @@ pub fn was_defined(values: &Values, set: &str) -> bool {
     values.get(&definition_key(set)).is_some()
 }
 
-/// `unknown` stands for the generation if the set gets a random one.
+/// Makes a set that compares by cosine if there is none.
 pub fn add(values: &mut Values, set: &str, added: &[Added], unknown: u64) -> Answer {
     let dimensions = added[0].numbers.len();
     let found = find(values, set).unwrap_or_else(|| {
-        let generation = if was_defined(values, set) { unknown } else { 1 };
-        let value = definition(generation, Some(dimensions));
-        values.set(&definition_key(set), Some(value));
-        Set {
-            name: set.to_string(),
-            generation,
+        let distance = Distance::Cosine;
+        let shape = Shape {
             dimensions,
-        }
+            distance,
+        };
+        make(values, set, shape, unknown)
     });
-    if found.dimensions != dimensions {
+    if found.shape.dimensions != dimensions {
         return Answer::WrongDimensions;
     }
     let mut are_new = Vec::new();
@@ -241,12 +303,20 @@ pub fn sets(values: &Values, prefix: &str) -> Vec<Text> {
     names.map(Text::from).collect()
 }
 
-/// From 1 for the same direction to 0 for the opposite one.
-fn score(a: &[f32], b: &[f32]) -> f64 {
+/// As a cosine, from 1 for the same direction to 0 for the opposite one.
+fn score(distance: Distance, a: &[f32], b: &[f32]) -> f64 {
     let dot = |a: &[f32], b: &[f32]| -> f64 {
         let products = a.iter().zip(b).map(|(a, b)| f64::from(*a) * f64::from(*b));
         products.sum()
     };
+    match distance {
+        Distance::Cosine => {}
+        Distance::Dot => return dot(a, b),
+        Distance::Euclidean => {
+            let differences = a.iter().zip(b).map(|(a, b)| f64::from(*a) - f64::from(*b));
+            return differences.map(|d| d * d).sum::<f64>().sqrt();
+        }
+    }
     let lengths = (dot(a, a) * dot(b, b)).sqrt();
     let cosine = if lengths == 0.0 {
         0.0
@@ -283,9 +353,22 @@ pub fn check_search(
             None => return same(Answer::NoElement),
         },
     };
-    if target.len() != set.dimensions {
+    let distance = set.shape.distance;
+    if target.len() != set.shape.dimensions {
         return same(Answer::WrongDimensions);
     }
+    let least = match (distance, query.epsilon) {
+        (_, None) => f64::NEG_INFINITY,
+        (Distance::Cosine, Some(epsilon)) => 1.0 - epsilon,
+        (Distance::Dot, Some(_)) => return same(Answer::NoEpsilon),
+        (Distance::Euclidean, Some(epsilon)) => 0.0 - epsilon,
+    };
+    // Below, higher is always better.
+    let sign = if distance == Distance::Euclidean {
+        -1.0
+    } else {
+        1.0
+    };
     let Answer::Hits(hits) = answer else {
         return Err(format!("got {answer:?}, expected vectors"));
     };
@@ -298,10 +381,10 @@ pub fn check_search(
             })
         })
         .map(|(name, numbers, attributes)| {
-            (name, (score(&target, &numbers_of(numbers)), attributes))
+            let score = score(distance, &target, &numbers_of(numbers));
+            (name, (sign * score, attributes))
         })
         .collect();
-    let least = query.min_score.unwrap_or(-1.0);
     let mut last: Option<(f64, &Text)> = None;
     for Hit {
         element,
@@ -310,6 +393,7 @@ pub fn check_search(
     } in hits
     {
         let found: f64 = score.parse().map_err(|_| format!("the score {score}"))?;
+        let found = 0.0 + sign * found;
         // Taken out, so finding it twice is an error too.
         let Some((right, right_attributes)) = expected.remove(element) else {
             return Err(format!("found {element:?}, which should not be there"));
@@ -359,8 +443,8 @@ pub fn shown_vector(set: &str, element: &str) -> Text {
     format!("vector {element:?} in {set}").into()
 }
 
-pub fn shown_shape(dimensions: usize) -> Bytes {
-    format!("cosine, {dimensions}").into()
+pub fn shown_shape(distance: &str, dimensions: usize) -> Bytes {
+    format!("{distance}, {dimensions}").into()
 }
 
 pub fn shown_element(numbers: &[u8], attributes: Option<&str>) -> Bytes {
@@ -380,8 +464,8 @@ pub fn shown_key(key: &Text) -> Text {
 pub fn shown_value(key: &str, value: Option<Bytes>) -> Option<Bytes> {
     let value = value?;
     if key.starts_with("\0s") {
-        let (_, dimensions) = parse_definition(&value)?;
-        return dimensions.map(shown_shape);
+        let (_, shape) = parse_definition(&value)?;
+        return shape.map(|shape| shown_shape(shape.distance.name(), shape.dimensions));
     }
     if key.starts_with("\0v") {
         let (numbers, attributes) = split(&value);
@@ -405,8 +489,8 @@ pub fn shown_change(change: Change) -> Change {
 /// The record with another generation, if it has this one.
 fn with_generation(key: &Text, value: &Bytes, from: u64, to: u64) -> Option<(Text, Bytes)> {
     if key.starts_with("\0s") {
-        let (generation, dimensions) = parse_definition(value)?;
-        return (generation == from).then(|| (key.clone(), definition(to, dimensions)));
+        let (generation, shape) = parse_definition(value)?;
+        return (generation == from).then(|| (key.clone(), definition(to, shape)));
     }
     let (set, generation, shape, element) = parse_vector_key(key)?;
     let renamed = || format!("{}{to}:{shape}\0{element}", all_vectors(set)).into();

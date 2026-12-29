@@ -149,6 +149,7 @@ fn branch_of(ask: &Ask) -> Option<&str> {
         | Ask::Set { branch, .. }
         | Ask::Update { branch, .. }
         | Ask::AddVectors { branch, .. }
+        | Ask::CreateSet { branch, .. }
         | Ask::RemoveVector { branch, .. }
         | Ask::SetAttributes { branch, .. }
         | Ask::DropSet { branch, .. }
@@ -284,6 +285,13 @@ fn to_command(ask: &Ask) -> Vec<Bytes> {
         Ask::Drop { name } => add(&["BRANCH.DROP", name]),
         Ask::Branches => add(&["BRANCH.LIST"]),
         Ask::Backup => add(&["BACKUP.CREATE"]),
+        Ask::CreateSet { set, shape, .. } => add(&[
+            "VEC.CREATE",
+            set,
+            &shape.dimensions.to_string(),
+            "DISTANCE",
+            shape.distance.name(),
+        ]),
         Ask::AddVectors { .. } => unreachable!("these can be several commands"),
         Ask::RemoveVector { set, element, .. } => add(&["VREM", set, element]),
         Ask::SetAttributes {
@@ -309,8 +317,8 @@ fn to_command(ask: &Ask) -> Vec<Bytes> {
             if let Some(below) = query.below {
                 add(&["FILTER", &format!(".n < {below}")]);
             }
-            if let Some(score) = query.min_score {
-                add(&["EPSILON", &(1.0 - score).to_string()]);
+            if let Some(epsilon) = query.epsilon {
+                add(&["EPSILON", &epsilon.to_string()]);
             }
         }
         Ask::CountVectors { set, .. } => add(&["VCARD", set]),
@@ -333,6 +341,8 @@ fn to_answer(ask: &Ask, reply: Reply) -> Answer {
             Some("BRANCHEXISTS") => Answer::BranchExists,
             _ if message.starts_with("ERR The main branch") => Answer::IsMain,
             _ if message.starts_with("ERR Vector dimension") => Answer::WrongDimensions,
+            _ if message.starts_with("ERR The set exists, with") => Answer::OtherShape,
+            _ if message.starts_with("ERR EPSILON doesn't work for dot") => Answer::NoEpsilon,
             _ if message.starts_with("ERR element not found") => Answer::NoElement,
             _ => Answer::Unexpected(message.clone()),
         };
@@ -476,9 +486,10 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
             }
             Answer::Flags(Reply::List(flags).each(Reply::flag)?)
         }
-        Ask::RemoveVector { .. } | Ask::SetAttributes { .. } | Ask::DropSet { .. } => {
-            Answer::Flags(vec![reply.flag()?])
-        }
+        Ask::RemoveVector { .. }
+        | Ask::SetAttributes { .. }
+        | Ask::CreateSet { .. }
+        | Ask::DropSet { .. } => Answer::Flags(vec![reply.flag()?]),
         Ask::Search { .. } => {
             let Reply::List(entries) = reply else {
                 return None;
@@ -560,12 +571,13 @@ impl Reply {
             let numbers = parts.pop()?.bytes()?;
             return Some(Some(shown_element(&numbers, attributes.as_deref())));
         }
-        let [metric, cosine, dimensions, Reply::Number(count)] = Reply::List(parts).items()? else {
+        let [metric, distance, dimensions, Reply::Number(count)] = Reply::List(parts).items()?
+        else {
             return None;
         };
-        let is_right =
-            metric.is("distance-metric") && cosine.is("cosine") && dimensions.is("vector-dim");
-        is_right.then(|| Some(shown_shape(count)))
+        let is_right = metric.is("distance-metric") && dimensions.is("vector-dim");
+        let distance = distance.text()?;
+        is_right.then(|| Some(shown_shape(&distance, count)))
     }
 
     fn is(&self, text: &str) -> bool {

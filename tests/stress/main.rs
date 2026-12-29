@@ -20,7 +20,7 @@
 //! What it checks:
 //!
 //! - Workers read, write, scan, branch, merge and drop. Each answer has to be the exact one.
-//! - The same for sets of vectors, which they also search.
+//! - The same for sets of vectors, which they also search, with each kind of distance.
 //! - Now and then a worker sends several at once: a large merge, and changes to both branches.
 //!   Some order of them has to explain all answers and what is there afterwards.
 //! - They also move amounts between shared accounts, which shows lost and half-made updates.
