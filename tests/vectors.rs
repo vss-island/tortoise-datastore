@@ -386,7 +386,7 @@ fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
         snapshot.count_vectors(set, &never).unwrap(),
         all.len() as u64
     );
-    let vector = random_vector(rng);
+    let vector = random_vector(rng, set.shape.dimensions);
     let least = [None, Some(rng.gen_range(-1.0..1.0))].choose(rng).copied();
     let filter = [None, Some(".n >= 3")].choose(rng).copied().flatten();
     let query = Nearest {
@@ -425,12 +425,16 @@ fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
     assert!(sorted, "{hits:?}");
 }
 
-fn random_vector(rng: &mut StdRng) -> Vector {
-    // Long enough that the records of the test don't all stay in one file.
-    Vector::new((0..20).map(|_| rng.gen_range(-3.0..3.0)).collect()).unwrap()
+fn random_vector(rng: &mut StdRng, dimensions: usize) -> Vector {
+    Vector::new((0..dimensions).map(|_| rng.gen_range(-3.0..3.0)).collect()).unwrap()
 }
 
-async fn random_changes(seed: u64, max_vector_bytes: usize, max_recent_memory: u64) {
+async fn random_changes(
+    seed: u64,
+    dimensions: usize,
+    max_vector_bytes: usize,
+    max_recent_memory: u64,
+) {
     let mut rng = StdRng::seed_from_u64(seed);
     let options = Options {
         max_recent_records: 20,
@@ -445,13 +449,13 @@ async fn random_changes(seed: u64, max_vector_bytes: usize, max_recent_memory: u
     let dir = tempfile::tempdir().unwrap();
     let mut engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
     let shape = Shape {
-        dimensions: 20,
+        dimensions,
         distance: Distance::Cosine,
     };
     let definition = Definition::next(None, shape);
     let set = VectorSet::new("s".parse::<SetName>().unwrap(), definition).unwrap();
     let mut branches = vec![main_branch()];
-    for step in 0..400 {
+    for step in 0..8_000 / dimensions.max(20) + 100 {
         let name = branches.choose(&mut rng).unwrap().clone();
         let branch = engine.branch(name.clone());
         match rng.gen_range(0..20) {
@@ -489,7 +493,7 @@ async fn random_changes(seed: u64, max_vector_bytes: usize, max_recent_memory: u
                                 number => format!("{{\"n\":{number}}}"),
                             };
                             let element = Element {
-                                vector: random_vector(&mut rng),
+                                vector: random_vector(&mut rng, dimensions),
                                 attributes: Attributes::new(text).unwrap(),
                             };
                             Edit::Set(key, element.to_value())
@@ -514,13 +518,84 @@ async fn random_changes(seed: u64, max_vector_bytes: usize, max_recent_memory: u
 async fn a_search_finds_what_comparing_everything_finds() {
     // No room for vectors that were searched, some, and enough. The same for recent changes,
     // which then move to files early, also those that several branches share.
-    let runs = (0..9).map(|seed| {
+    let runs = (0..18).map(|seed| {
+        // Long enough that the records don't all stay in one file. Those of the longer ones are
+        // compared by their codes first.
+        let dimensions = [20, 150][seed as usize / 9];
         let room = [0, 10_000, 10_000_000][seed as usize % 3];
-        let recent = [1_000, 10_000, 10_000_000][seed as usize / 3];
-        tokio::spawn(random_changes(seed, room, recent))
+        let recent = [1_000, 10_000, 10_000_000][seed as usize / 3 % 3];
+        tokio::spawn(random_changes(seed, dimensions, room, recent))
     });
     for run in runs.collect::<Vec<_>>() {
         run.await.unwrap();
+    }
+}
+
+/// Many vectors are very similar, or even the same, so their codes don't tell which are the best.
+#[tokio::test]
+async fn finds_the_best_among_many_similar_vectors() {
+    let options = Options {
+        max_recent_records: 700,
+        ..Options::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+    let branch = engine.branch(main_branch());
+    let shape = Shape {
+        dimensions: 200,
+        distance: Distance::Cosine,
+    };
+    let definition = Definition::next(None, shape);
+    let set = VectorSet::new("s".parse::<SetName>().unwrap(), definition).unwrap();
+    let mut rng = StdRng::seed_from_u64(1);
+    let centers: Vec<_> = (0..4).map(|_| random_vector(&mut rng, 200)).collect();
+    let near = |rng: &mut StdRng, distance: f32| {
+        let center = centers.choose(rng).unwrap().numbers().iter();
+        Vector::new(
+            center
+                .map(|n| n + distance * rng.gen_range(-1.0..1.0))
+                .collect(),
+        )
+        .unwrap()
+    };
+    for batch in 0..30 {
+        let edits = (0..100).map(|i| {
+            let distance = [0.0, 0.001, 0.1, 1.0][i % 4];
+            let element = Element {
+                vector: near(&mut rng, distance),
+                attributes: Attributes::new(format!("{{\"n\":{}}}", i % 7)).unwrap(),
+            };
+            let key = set.key(&format!("{batch}-{i}")).unwrap();
+            Edit::Set(key, element.to_value())
+        });
+        let update = Update::new(Vec::new(), edits.collect()).unwrap();
+        branch.update(update).await.unwrap();
+    }
+    for _ in 0..30 {
+        check(&branch, &set, &mut rng);
+    }
+    // The best ones are the same. Of these, those that come first by name are found.
+    let snapshot = branch.snapshot().unwrap();
+    for count in [10, 1000] {
+        let query = Nearest {
+            vector: centers[0].clone(),
+            count,
+            min_score: None,
+            filter: None,
+        };
+        let never = AtomicBool::new(false);
+        let hits = snapshot.nearest(&set, &query, &never).unwrap();
+        let score = |element: &Element| cosine(element.vector.numbers(), centers[0].numbers());
+        let mut all: Vec<_> = (elements(&branch, &set).iter())
+            .map(|(name, element)| (score(element), name.clone()))
+            .collect();
+        all.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let is_same = hits[0].score == hits[9].score;
+        assert!(is_same && hits.len() == count);
+        for (hit, (score, name)) in hits.iter().zip(&all) {
+            assert!((hit.score - score).abs() < 1e-6);
+            assert!(hit.score < 1.0 - 1e-9 || hit.element == *name);
+        }
     }
 }
 

@@ -132,7 +132,7 @@ facts.vsim("facts", [0.2, 0.8, 0.1], with_scores=True, count=5,
 
 ### Differences from Redis
 
-- Every search compares all vectors of the set, so it always finds the best ones. Redis finds most of them, but is faster in large sets. The options `EF`, `M`, `CAS`, `FILTER-EF`, `TRUTH` and `NOTHREAD` only matter for the way Redis searches, so they change nothing here.
+- Every search looks at all vectors of the set, so it finds the best ones ([almost certainly](#speed-and-memory)). Redis only finds most of them, but is faster in large sets. The options `EF`, `M`, `CAS`, `FILTER-EF`, `TRUTH` and `NOTHREAD` only matter for the way Redis searches, so they change nothing here.
 - Vectors are stored as they are, and Redis rounds them by default. Scores can therefore differ slightly. `NOQUANT` is accepted, and `Q8`, `BIN`, `REDUCE` and `VEMB` with `RAW` are errors.
 - Sets have names of their own, apart from the keys. `GET`, `SET`, `EXISTS`, `DEL` and `WATCH` don't work on them, so delete a set with `VEC.DROP`. A set stays when its last vector is removed.
 - Names of elements must be UTF-8 text, attributes a JSON object, and numbers finite.
@@ -140,9 +140,9 @@ facts.vsim("facts", [0.2, 0.8, 0.1], with_scores=True, count=5,
 
 ### Speed and memory
 
-A search takes time in proportion to the size of the set, with one processor core. With 768 numbers per vector, it took about 11 ms for 20,000 vectors, 23 ms for 50,000 and 0.3 s for 400,000 on a machine with 4 cores. Filters add little, unless they rule out nearly everything. As many searches run at once as there are cores, and others wait. If too many wait, a search gets a `BUSY` error. Searches stop if their client closes the connection, or its sending side.
+A search takes time in proportion to the size of the set, with one processor core. With 768 numbers per vector, it took about 3 ms for 20,000 vectors, 4 ms for 50,000 and 32 ms for 340,000 on a machine with 4 cores. It takes longer if thousands of vectors are the same or nearly so. Filters add little, unless they rule out nearly everything. As many searches run at once as there are cores, and others wait. If too many wait, a search gets a `BUSY` error. Searches stop if their client closes the connection, or its sending side.
 
-Vectors that were searched stay in memory, up to `TORTOISE_VECTOR_MEMORY_MB`. They take 4 bytes per number, so 50,000 of the vectors above take about 160 MB. Any more are read from disk for each search. The server loads nothing at its start, so the first search in a set takes longer, about 0.2 s for 50,000 vectors.
+Vectors that were searched stay in memory, up to `TORTOISE_VECTOR_MEMORY_MB`. Vectors with more than 128 numbers are kept as codes with 4 bits per number, so 340,000 of the vectors above take about 200 MB with their names and attributes. A search compares the codes, and then reads the few vectors that can be among the best from disk to compare them exactly. So the scores are exact, and the chance that a search misses a vector is below one in a million. Vectors for which there is no memory are read from disk for each search. The server loads nothing at its start, so the first search in a set takes longer: about 0.3 s for 50,000 vectors and 2 s for 340,000.
 
 ## Safe updates
 

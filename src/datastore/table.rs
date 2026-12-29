@@ -543,19 +543,29 @@ impl Table {
                 return None;
             }
             let part = self.part_of(block);
-            let is_before = |b: &BlockHandle, part| b.offset / PART_SIZE < part;
-            let blocks = self.blocks.partition_point(|b| is_before(b, part))
-                ..self.blocks.partition_point(|b| is_before(b, part + 1));
+            // All but the last block have at least BLOCK_SIZE bytes, so the part begins and ends
+            // close by. Looking there is much faster than looking through a large file.
+            const MOST: usize = PART_SIZE as usize / BLOCK_SIZE + 1;
+            let near = block.saturating_sub(MOST)..self.blocks.len().min(block + MOST);
+            let first = |part| {
+                let before = |b: &BlockHandle| b.offset / PART_SIZE < part;
+                near.start + self.blocks[near.clone()].partition_point(before)
+            };
+            let blocks = first(part)..first(part + 1);
             block = blocks.end;
-            Some(self.part_cache().get((self.id, part), || {
+            Some(self.part_cache().get((self.id, part), |keep| {
                 // One block at a time, because large values are only needed for a moment.
-                Part::new(blocks.flat_map(|index| {
+                let records = blocks.flat_map(|index| {
                     let (records, error) = match self.read_block(index) {
                         Ok(records) => (records, None),
                         Err(error) => (Vec::new(), Some(Err(error))),
                     };
                     records.into_iter().map(Ok).chain(error)
-                }))
+                });
+                match keep {
+                    true => Part::compact(records),
+                    false => Part::exact(records),
+                }
             }))
         })
     }
