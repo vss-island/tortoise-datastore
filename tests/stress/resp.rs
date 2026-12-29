@@ -6,8 +6,9 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use crate::api::{short, Answer, Ask, Condition, Failure, Item};
+use crate::api::{short, Answer, Ask, Condition, Failure, Hit, Item};
 use crate::model::{Bytes, Change, Conflict, OnConflict, Text, MAIN};
+use crate::vectors::{bytes_of, shown_element, shown_set, shown_shape, shown_vector, Target};
 
 /// Far longer than any request should take, so running into it is reported as a bug.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -58,9 +59,8 @@ impl Client {
                 }
             }
         }
-        let command = to_command(ask);
-        let command: Vec<&[u8]> = command.iter().map(|part| &**part).collect();
-        let reply = connection.call(&command).map_err(|_| Failure::Unknown)?;
+        let reply = connection.run(to_commands(ask));
+        let reply = reply.map_err(|_| Failure::Unknown)?;
         self.connection = Some(connection);
         Ok(to_answer(ask, reply))
     }
@@ -78,13 +78,27 @@ impl Connection {
         })
     }
 
-    fn call(&mut self, command: &[&[u8]]) -> io::Result<Reply> {
-        let mut bytes = format!("*{}\r\n", command.len()).into_bytes();
-        for part in command {
-            bytes.extend(format!("${}\r\n", part.len()).as_bytes());
-            bytes.extend(*part);
-            bytes.extend(b"\r\n");
+    /// Sends all commands at once, and returns the last reply. The others only prepare it.
+    fn run(&mut self, commands: Vec<Vec<Bytes>>) -> io::Result<Reply> {
+        let mut bytes = Vec::new();
+        for command in &commands {
+            let parts: Vec<&[u8]> = command.iter().map(|part| &**part).collect();
+            write_command(&mut bytes, &parts);
         }
+        self.stream.get_mut().write_all(&bytes)?;
+        let mut replies = Vec::new();
+        for _ in &commands {
+            replies.push(self.read()?);
+        }
+        let last = replies.pop().expect("there is always a command");
+        // Tells more than that the transaction failed.
+        let refused = replies.into_iter().find(|r| matches!(r, Reply::Error(_)));
+        Ok(refused.unwrap_or(last))
+    }
+
+    fn call(&mut self, command: &[&[u8]]) -> io::Result<Reply> {
+        let mut bytes = Vec::new();
+        write_command(&mut bytes, command);
         self.stream.get_mut().write_all(&bytes)?;
         self.read()
     }
@@ -118,15 +132,53 @@ impl Connection {
     }
 }
 
+fn write_command(out: &mut Vec<u8>, parts: &[&[u8]]) {
+    out.extend(format!("*{}\r\n", parts.len()).as_bytes());
+    for part in parts {
+        out.extend(format!("${}\r\n", part.len()).as_bytes());
+        out.extend(*part);
+        out.extend(b"\r\n");
+    }
+}
+
 /// The branch that has to be in use for this, if it matters.
 fn branch_of(ask: &Ask) -> Option<&str> {
     match ask {
         Ask::Get { branch, .. }
         | Ask::Scan { branch, .. }
         | Ask::Set { branch, .. }
-        | Ask::Update { branch, .. } => Some(branch),
+        | Ask::Update { branch, .. }
+        | Ask::AddVectors { branch, .. }
+        | Ask::RemoveVector { branch, .. }
+        | Ask::SetAttributes { branch, .. }
+        | Ask::DropSet { branch, .. }
+        | Ask::Search { branch, .. }
+        | Ask::CountVectors { branch, .. }
+        | Ask::Elements { branch, .. }
+        | Ask::Sets { branch, .. } => Some(branch),
         _ => None,
     }
+}
+
+/// Several vectors are added in a transaction.
+fn to_commands(ask: &Ask) -> Vec<Vec<Bytes>> {
+    let Ask::AddVectors { set, added, .. } = ask else {
+        return vec![to_command(ask)];
+    };
+    let add = added.iter().map(|added| {
+        let numbers = bytes_of(&added.numbers);
+        let mut command: Vec<Bytes> = vec!["VADD".into(), set.into(), "FP32".into()];
+        command.extend([numbers.into(), added.element.as_bytes().into()]);
+        if let Some(attributes) = &added.attributes {
+            command.extend(["SETATTR".into(), attributes.as_bytes().into()]);
+        }
+        command
+    });
+    if added.len() == 1 {
+        return add.collect();
+    }
+    let around = |name: &str| std::iter::once(vec![Bytes::from(name)]);
+    around("MULTI").chain(add).chain(around("EXEC")).collect()
 }
 
 fn to_command(ask: &Ask) -> Vec<Bytes> {
@@ -219,6 +271,42 @@ fn to_command(ask: &Ask) -> Vec<Bytes> {
         Ask::Drop { name } => add(&["BRANCH.DROP", name]),
         Ask::Branches => add(&["BRANCH.LIST"]),
         Ask::Backup => add(&["BACKUP.CREATE"]),
+        Ask::AddVectors { .. } => unreachable!("these can be several commands"),
+        Ask::RemoveVector { set, element, .. } => add(&["VREM", set, element]),
+        Ask::SetAttributes {
+            set,
+            element,
+            attributes,
+            ..
+        } => add(&["VSETATTR", set, element, attributes]),
+        Ask::DropSet { set, .. } => add(&["VEC.DROP", set]),
+        Ask::Search { set, query, .. } => {
+            add(&["VSIM", set]);
+            match &query.target {
+                Target::Element(element) => add(&["ELE", element]),
+                Target::Numbers(numbers) => {
+                    let numbers = numbers.iter().map(f32::to_string);
+                    let numbers: Vec<_> = numbers.collect();
+                    add(&["VALUES", &numbers.len().to_string()]);
+                    numbers.iter().for_each(|number| add(&[number]));
+                }
+            }
+            let count = query.count.to_string();
+            add(&["WITHSCORES", "WITHATTRIBS", "COUNT", &count]);
+            if let Some(below) = query.below {
+                add(&["FILTER", &format!(".n < {below}")]);
+            }
+            if let Some(score) = query.min_score {
+                add(&["EPSILON", &(1.0 - score).to_string()]);
+            }
+        }
+        Ask::CountVectors { set, .. } => add(&["VCARD", set]),
+        Ask::Elements {
+            set, start, count, ..
+        } => add(&["VRANGE", set, &format!("[{start}"), "+", &count.to_string()]),
+        Ask::Sets { start, limit, .. } => {
+            add(&["VEC.LIST", "START", start, "LIMIT", &limit.to_string()])
+        }
     }
     command
 }
@@ -231,6 +319,8 @@ fn to_answer(ask: &Ask, reply: Reply) -> Answer {
             Some("NOPARENT") => Answer::NoParent,
             Some("BRANCHEXISTS") => Answer::BranchExists,
             _ if message.starts_with("ERR The main branch") => Answer::IsMain,
+            _ if message.starts_with("ERR Vector dimension") => Answer::WrongDimensions,
+            _ if message.starts_with("ERR element not found") => Answer::NoElement,
             _ => Answer::Unexpected(message.clone()),
         };
     }
@@ -263,9 +353,9 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
             let items = items.each(|item| {
                 let [key, before, after] = item.items()?;
                 Some(Change {
-                    key: key.text()?,
-                    before: before.optional_bytes()?,
-                    after: after.optional_bytes()?,
+                    key: key.shown_key()?,
+                    before: before.shown_value()?,
+                    after: after.shown_value()?,
                 })
             });
             Answer::Changes(items?, next.optional()?)
@@ -333,10 +423,10 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
                     let conflicts = conflicts.each(|conflict| {
                         let [key, base, branch, parent] = conflict.items()?;
                         Some(Conflict {
-                            key: key.text()?,
-                            base: base.optional_bytes()?,
-                            branch: branch.optional_bytes()?,
-                            parent: parent.optional_bytes()?,
+                            key: key.shown_key()?,
+                            base: base.shown_value()?,
+                            branch: branch.shown_value()?,
+                            parent: parent.shown_value()?,
                         })
                     });
                     Answer::Conflicts(conflicts?, count)
@@ -346,11 +436,53 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
         }
         Ask::Branches => {
             let branches = reply.each(|branch| {
-                let [name, parent] = branch.items()?;
+                let [name, parent, _expires_at] = branch.items()?;
                 let parent = parent.optional()?.map(|parent| parent.to_string());
                 Some((name.text()?.to_string(), parent))
             });
             Answer::Branches(branches?.into_iter().collect())
+        }
+        Ask::AddVectors { added, .. } => {
+            let flags = match reply {
+                Reply::List(flags) => flags,
+                one => vec![one],
+            };
+            if added.len() != flags.len() {
+                return None;
+            }
+            if flags.iter().all(|flag| {
+                matches!(flag, Reply::Error(message) if message.starts_with("ERR Vector dimension"))
+            }) {
+                return Some(Answer::WrongDimensions);
+            }
+            Answer::Flags(Reply::List(flags).each(Reply::flag)?)
+        }
+        Ask::RemoveVector { .. } | Ask::SetAttributes { .. } | Ask::DropSet { .. } => {
+            Answer::Flags(vec![reply.flag()?])
+        }
+        Ask::Search { .. } => {
+            let Reply::List(entries) = reply else {
+                return None;
+            };
+            let mut entries = entries.into_iter();
+            let mut hits = Vec::new();
+            while let Some(element) = entries.next() {
+                hits.push(Hit {
+                    element: element.text()?,
+                    score: entries.next()?.text()?,
+                    attributes: entries.next()?.optional()?,
+                });
+            }
+            Answer::Hits(hits)
+        }
+        Ask::CountVectors { .. } => match reply {
+            Reply::Number(count) => Answer::Count(count),
+            _ => return None,
+        },
+        Ask::Elements { .. } => Answer::Names(reply.each(Reply::text)?),
+        Ask::Sets { .. } => {
+            let [_, names] = reply.items()?;
+            Answer::Names(names.each(Reply::text)?)
         }
         Ask::Backup => {
             let Reply::List(entries) = reply else {
@@ -377,6 +509,44 @@ impl Reply {
             Reply::List(items) => items.into_iter().map(parse).collect(),
             _ => None,
         }
+    }
+
+    fn flag(self) -> Option<bool> {
+        match self {
+            Reply::Number(number @ 0..=1) => Some(number == 1),
+            _ => None,
+        }
+    }
+
+    /// The key of a record, or the names of a set or a vector.
+    fn shown_key(self) -> Option<Text> {
+        let Reply::List(names) = self else {
+            return self.text();
+        };
+        let names = Reply::List(names).each(Reply::text)?;
+        match &names[..] {
+            [set] => Some(shown_set(set)),
+            [set, element] => Some(shown_vector(set, element)),
+            _ => None,
+        }
+    }
+
+    /// The value of a record, or what a set or a vector is like.
+    fn shown_value(self) -> Option<Option<Bytes>> {
+        let Reply::List(mut parts) = self else {
+            return self.optional_bytes();
+        };
+        if parts.len() == 2 {
+            let attributes = parts.pop()?.optional()?;
+            let numbers = parts.pop()?.bytes()?;
+            return Some(Some(shown_element(&numbers, attributes.as_deref())));
+        }
+        let [metric, cosine, dimensions, Reply::Number(count)] = Reply::List(parts).items()? else {
+            return None;
+        };
+        let is_right =
+            metric.is("distance-metric") && cosine.is("cosine") && dimensions.is("vector-dim");
+        is_right.then(|| Some(shown_shape(count)))
     }
 
     fn is(&self, text: &str) -> bool {

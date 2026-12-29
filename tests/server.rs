@@ -378,6 +378,26 @@ fn a_backup_can_be_checked_and_started() {
 }
 
 #[test]
+fn branches_that_expired_are_dropped() {
+    let server = Server::start(&[]);
+    let create = command(&["BRANCH.CREATE", "short", "EXPIRESIN", "1"]);
+    let keep = command(&["BRANCH.CREATE", "long", "EXPIRESIN", "1000"]);
+    let mut stream = server.send_resp(&(create + &keep));
+    let start = Instant::now();
+    loop {
+        stream
+            .write_all(command(&["BRANCH.LIST"]).as_bytes())
+            .unwrap();
+        let list = read_some(&mut stream);
+        if list.contains("long") && !list.contains("short") {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{list}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
 fn backups_need_a_folder() {
     let server = Server::start(&[]);
     for command in ["BACKUP.LIST", "BACKUP.CREATE"] {
