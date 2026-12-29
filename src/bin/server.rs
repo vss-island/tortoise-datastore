@@ -260,7 +260,11 @@ async fn main() -> Result<()> {
     match &arguments[..] {
         [] => {}
         [command, folder] if command == "check" => return check(Path::new(folder)),
-        _ => bail!("start the server without arguments, or use \"check FOLDER\""),
+        [argument] if argument == "--version" => {
+            println!("tortoise {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => bail!("start the server without arguments, or use \"check FOLDER\" or \"--version\""),
     }
     let config = Config::load(|name| env::var(name).ok())?;
 

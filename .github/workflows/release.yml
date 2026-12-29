@@ -1,0 +1,74 @@
+name: Release
+
+# Publishes a version when its tag is pushed. CHANGELOG.md says how to make one.
+on:
+  push:
+    tags: [ "v*" ]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  IMAGE: ghcr.io/${{ github.repository }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+    - run: scripts/release-notes.sh "$TAG"
+    - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+    - run: cargo test --locked
+
+  image:
+    needs: test
+    strategy:
+      matrix:
+        include:
+        - { arch: amd64, runner: ubuntu-latest }
+        - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+    - uses: actions/checkout@v7
+    - run: >-
+        docker build --tag "$IMAGE:${TAG#v}-${{ matrix.arch }}"
+        --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" .
+    - run: scripts/test-container.sh "$IMAGE:${TAG#v}-${{ matrix.arch }}"
+    - run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      env:
+        TOKEN: ${{ github.token }}
+    - run: docker push "$IMAGE:${TAG#v}-${{ matrix.arch }}"
+
+  publish:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@v7
+    - run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+    - name: Publish the image for both kinds of processors under one name
+      run: |
+        version=${TAG#v}
+        names=(--tag "$IMAGE:$version")
+        # A trial version such as 1.0.0-rc.1 doesn't become the latest one.
+        [[ "$version" == *-* ]] || names+=(--tag "$IMAGE:latest")
+        docker buildx imagetools create "${names[@]}" "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
+    - name: Publish the release
+      run: |
+        scripts/release-notes.sh "$TAG" > notes.md
+        options=()
+        [[ "$TAG" != *-* ]] || options+=(--prerelease)
+        gh release create "$TAG" --verify-tag --title "Tortoise ${TAG#v}" --notes-file notes.md "${options[@]}"
