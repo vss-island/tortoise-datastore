@@ -1,7 +1,7 @@
 //! Who may do what. Whoever sends a command or a request is a [`Caller`], which is the only way
 //! they get at the data, so each of them has to say what access it needs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::future::{ready, Future, Ready};
@@ -9,13 +9,14 @@ use std::io::{ErrorKind, Write};
 use std::ops::{Bound, Deref};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use actix_web::{
     dev::Payload,
     http::{header, StatusCode},
     web, FromRequest, HttpRequest, HttpResponse, ResponseError,
 };
+use futures_util::future::join_all;
 use openssl::{memcmp, rand::rand_bytes, sha::sha256};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, MutexGuard, OwnedRwLockReadGuard};
@@ -27,6 +28,10 @@ use crate::{Branch, BranchName, LsmEngine};
 const FILE_NAME: &str = "tokens.json";
 const TOKEN_PREFIX: &str = "tortoise_";
 const MIN_ADMIN_TOKEN_LEN: usize = 20;
+/// How often to look for branches that have expired.
+const EXPIRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Something is wrong with the disk then, and each try logs that.
+const EXPIRY_INTERVAL_AFTER_ERROR: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -37,7 +42,7 @@ pub enum Access {
 }
 
 /// Which data a token is for. As text it is the name of the branch, or `*` for every branch.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Scope {
     /// Also what belongs to no single branch, such as making and merging them.
@@ -209,6 +214,49 @@ impl AccessControl {
         self.0.is_some()
     }
 
+    /// Drops branches soon after they have expired, with the tokens limited to them, for as long
+    /// as this is polled.
+    pub async fn drop_expired_branches(self, engine: LsmEngine) {
+        loop {
+            let wait = match self.drop_expired(&engine, now()).await {
+                Ok(()) => EXPIRY_INTERVAL,
+                Err(e) => {
+                    error!("Could not drop branches that have expired: {}", e);
+                    EXPIRY_INTERVAL_AFTER_ERROR
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Drops all branches that have expired at this time.
+    async fn drop_expired(&self, engine: &LsmEngine, now: u64) -> Result<()> {
+        // In parts, so that others who change tokens don't have to wait for thousands.
+        while !engine.expired(now, 1).is_empty() {
+            let changing = match &self.0 {
+                Some(tokens) => Some((tokens, tokens.changing.lock().await)),
+                None => None,
+            };
+            // Only now, because they can have been given more time before.
+            let expired = engine.expired(now, 1000);
+            if let Some((tokens, changing)) = &changing {
+                let scopes = expired.iter().cloned().map(Scope::Branch).collect();
+                tokens.revoke_all(changing, &scopes).await?;
+            }
+            // All at once, so that they are saved together.
+            let drops = expired.into_iter().map(|name| {
+                let branch = engine.branch(name);
+                async move { Result::Ok((branch.drop_if_expired(now).await?, branch)) }
+            });
+            for dropped in join_all(drops).await {
+                if let (true, branch) = dropped? {
+                    info!("Dropped branch {}, because it has expired", branch.name());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn role(&self, token: Option<&str>) -> std::result::Result<Role, AccessError> {
         match &self.0 {
             None => Ok(Role::Admin),
@@ -264,6 +312,34 @@ impl Tokens {
             Ok(())
         })
         .await?
+    }
+
+    /// Takes away all tokens that are limited to one of these branches, and waits until nobody
+    /// uses them any more.
+    async fn revoke_all(
+        self: &Arc<Self>,
+        changing: &MutexGuard<'_, ()>,
+        scopes: &HashSet<Scope>,
+    ) -> Result<()> {
+        let revoked: Vec<_> = {
+            let grants = self.grants.read().unwrap();
+            let limited_to_them = grants
+                .values()
+                .filter(|grant| scopes.contains(&grant.scope));
+            limited_to_them.map(|grant| grant.in_use.clone()).collect()
+        };
+        if revoked.is_empty() {
+            return Ok(());
+        }
+        self.update(changing, |grants| {
+            grants.retain(|_, grant| !scopes.contains(&grant.scope))
+        })
+        .await?;
+        // These only use their branch, so they can't be waiting for `changing`.
+        for in_use in revoked {
+            let _ = in_use.write().await;
+        }
+        Ok(())
     }
 }
 
@@ -411,6 +487,30 @@ impl Caller {
         }
     }
 
+    /// Lets a branch expire this many seconds from now, or never.
+    pub async fn expire_branch(
+        &self,
+        name: &BranchName,
+        seconds: Option<u64>,
+    ) -> std::result::Result<Result<()>, AccessError> {
+        let engine = self.store(Access::Write)?;
+        let branch = engine.branch(name.clone());
+        let at = match seconds.map(expiry).transpose() {
+            Ok(at) => at,
+            Err(e) => return Ok(Err(e)),
+        };
+        let tokens = self.access.0.clone();
+        Ok(run_to_end(async move {
+            // So that a branch that is about to be dropped can't lose its tokens and then stay.
+            let _changing = match &tokens {
+                Some(tokens) => Some(tokens.changing.lock().await),
+                None => None,
+            };
+            branch.expire(at).await
+        })
+        .await)
+    }
+
     /// Deletes a branch and the tokens limited to it. Otherwise those would work again on a
     /// later branch with the same name.
     pub async fn delete_branch(
@@ -426,23 +526,11 @@ impl Caller {
         Ok(run_to_end(async move {
             // Held until the branch is gone, so that nobody can make a token for it meanwhile.
             let changing = tokens.changing.lock().await;
-            let revoked: Vec<_> = {
-                let grants = tokens.grants.read().unwrap();
-                let limited_to_it = |grant: &&Grant| grant.scope == scope;
-                let in_use = |grant: &Grant| grant.in_use.clone();
-                grants.values().filter(limited_to_it).map(in_use).collect()
-            };
             // Main can't be deleted, so its tokens have to stay.
-            if !revoked.is_empty() && *branch.name() != BranchName::main() {
+            if *branch.name() != BranchName::main() {
                 tokens
-                    .update(&changing, |grants| {
-                        grants.retain(|_, grant| grant.scope != scope)
-                    })
+                    .revoke_all(&changing, &HashSet::from([scope]))
                     .await?;
-                // These only use this branch, so they can't be waiting for `changing`.
-                for in_use in revoked {
-                    let _ = in_use.write().await;
-                }
             }
             branch.drop_branch().await
         })
@@ -469,15 +557,7 @@ impl TokenAdmin {
     pub async fn create(self, new: NewToken) -> Result<(String, TokenInfo)> {
         let tokens = self.tokens.ok_or(DatastoreError::NoAdminToken)?;
         let created_at = now();
-        let expires_at = match new.expires_in {
-            Some(0) => return Err(DatastoreError::TokenLifetime),
-            Some(seconds) => Some(
-                created_at
-                    .checked_add(seconds)
-                    .ok_or(DatastoreError::TokenLifetime)?,
-            ),
-            None => None,
-        };
+        let expires_at = new.expires_in.map(expiry).transpose()?;
         let no_branch = |_| DatastoreError::NoBranch(new.branch.clone());
         let scope = Scope::try_from(new.branch.clone()).map_err(no_branch)?;
         let id = random_hex(8)?;
@@ -555,6 +635,14 @@ async fn run_to_end<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     tokio::spawn(work).await?
+}
+
+/// The time that is this many seconds from now, in seconds since 1970.
+pub(crate) fn expiry(seconds: u64) -> Result<u64> {
+    let at = now().checked_add(seconds);
+    // Clients get it as a signed number.
+    at.filter(|at| seconds > 0 && i64::try_from(*at).is_ok())
+        .ok_or(DatastoreError::Lifetime)
 }
 
 fn random_hex(len: usize) -> Result<String> {
@@ -650,6 +738,38 @@ mod tests {
             .branches()
             .iter()
             .all(|branch| branch.name != try_name));
+
+        // The same for a branch that has expired. Others and their tokens stay.
+        let main = engine.main();
+        main.create_branch_until(named("try"), Some(10))
+            .await
+            .unwrap();
+        main.create_branch_until(named("later"), Some(11))
+            .await
+            .unwrap();
+        let (token, _) = make("try").await.unwrap();
+        let (later, _) = make("later").await.unwrap();
+        let agent = caller(&engine, &access, &token);
+        access.drop_expired(&engine, 9).await.unwrap();
+        let allowed = agent.branch(&try_name, Access::Write).unwrap();
+        let mut drop_expired = Box::pin(access.drop_expired(&engine, 10));
+        refuse_and_wait(drop_expired.as_mut(), &agent).await;
+        // Too late to give it more time, because its tokens are gone.
+        let mut expire = Box::pin(admin.expire_branch(&try_name, None));
+        let waited = timeout(Duration::from_millis(100), &mut expire).await;
+        assert!(waited.is_err(), "didn't wait");
+        drop(allowed);
+        drop_expired.await.unwrap();
+        let expired = expire.await.unwrap();
+        assert!(matches!(expired, Err(DatastoreError::NoBranch(_))));
+        let names: Vec<_> = engine.branches().into_iter().map(|b| b.name).collect();
+        assert_eq!(names, [named("later"), BranchName::main()]);
+        assert!(caller(&engine, &access, &later).is_valid());
+        // More at once than are dropped in one go.
+        let many = (0..1100).map(|i| main.create_branch_until(named(&format!("b{i}")), Some(5)));
+        join_all(many).await;
+        access.drop_expired(&engine, 10).await.unwrap();
+        assert_eq!(engine.branches().len(), 2);
 
         // A token for every branch can be revoked while it is deleting one.
         for _ in 0..20 {

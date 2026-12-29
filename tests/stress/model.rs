@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 use imbl::OrdMap;
 
+use crate::vectors::{shown_key, shown_value};
+
 pub const MAIN: &str = "main";
 
 pub type Text = Arc<str>;
@@ -64,6 +66,13 @@ impl Values {
 
     pub fn iter(&self) -> impl Iterator<Item = (&Text, &Held)> + Clone {
         self.map.iter()
+    }
+
+    pub fn starting_with(&self, prefix: &str) -> impl Iterator<Item = (&Text, &Held)> {
+        let start: Text = prefix.into();
+        let end = start.clone();
+        let rest = self.map.range(start..);
+        rest.take_while(move |(key, _)| key.starts_with(&*end))
     }
 
     pub fn hash(&self) -> u64 {
@@ -167,6 +176,10 @@ pub struct Model {
     next_id: u64,
     /// How many transfers between shared accounts this worker has made in `main`.
     pub transfers: u64,
+    /// Generations of sets of vectors that the server hasn't told yet. See `vectors`.
+    pub unknown: Vec<u64>,
+    /// What a drop of a set of vectors has found, and deletes next.
+    pub left_over: Vec<Text>,
     /// Free for use by whoever compares several models.
     pub tag: usize,
 }
@@ -185,6 +198,8 @@ impl Model {
             branches: OrdMap::unit(MAIN.to_string(), main),
             next_id: 1,
             transfers: 0,
+            unknown: Vec::new(),
+            left_over: Vec::new(),
             tag: 0,
         }
     }
@@ -204,7 +219,7 @@ impl Model {
     /// The same for models that hold and know the same.
     pub fn fingerprint(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
-        (self.list(), self.transfers).hash(&mut hasher);
+        (self.list(), self.transfers, &self.left_over).hash(&mut hasher);
         for branch in self.branches.values() {
             for values in [&branch.values, &branch.base] {
                 (values.hash, values.versions).hash(&mut hasher);
@@ -254,10 +269,10 @@ impl Model {
                         let values = [&change.before, &change.after, &current];
                         let size: usize = values.into_iter().flatten().map(|v| v.len()).sum();
                         let conflict = Conflict {
-                            key: change.key.clone(),
-                            base: change.before,
-                            branch: change.after,
-                            parent: current,
+                            key: shown_key(&change.key),
+                            base: shown_value(&change.key, change.before),
+                            branch: shown_value(&change.key, change.after),
+                            parent: shown_value(&change.key, current),
                         };
                         conflicts.push((change.key.len() + size, conflict));
                         continue;

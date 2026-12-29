@@ -28,7 +28,7 @@ pub enum DatastoreError {
     #[error("The branch that {0} was made from has been deleted")]
     NoParent(String),
 
-    #[error("The main branch can't be merged or deleted")]
+    #[error("The main branch can't be merged or deleted, and doesn't expire")]
     MainBranch,
 
     #[error("Branch names have 1 to 100 letters, digits, dots, dashes and underscores, and no dot at the start")]
@@ -76,8 +76,8 @@ pub enum DatastoreError {
     #[error("Another backup is running")]
     BackupRunning,
 
-    #[error("EXPIRESIN must be a number of seconds above 0")]
-    TokenLifetime,
+    #[error("The time until something expires must be a number of seconds above 0")]
+    Lifetime,
 
     #[error("Could not get random bytes: {0}")]
     Random(String),

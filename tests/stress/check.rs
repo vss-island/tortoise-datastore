@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::api::{short, Answer, Ask, Failure, Item};
 use crate::model::{changes, hash_of, Bytes, Change, Model, Text, Values, MAIN};
 use crate::resp::Client;
+use crate::vectors::shown_change;
 
 /// Keys that all workers change, and their prefix.
 pub const SHARED: &str = "shared/";
@@ -183,8 +184,19 @@ pub fn matching(
         Err(format!("branches are {branches:?}, expected {expected:?}"))
     })?;
 
+    // Sets of vectors. The server alone chooses some of the numbers in these.
+    let mut reserved = BTreeMap::new();
     for name in branches.keys() {
-        let items = read_keys(client, name, &prefix_of(worker))?;
+        let mine = prefix_of(worker);
+        let mut items = read_keys(client, name, &format!("\0s{mine}"))?;
+        items.extend(read_keys(client, name, &format!("\0v{mine}"))?);
+        reserved.insert(name.clone(), items);
+    }
+    keep(&mut possible, |model| model.learn(&reserved))?;
+
+    for (name, mut items) in reserved {
+        let name = &name;
+        items.extend(read_keys(client, name, &prefix_of(worker))?);
         let hash = items.iter().fold(0u64, |sum, item| {
             sum.wrapping_add(hash_of(&item.key, &item.value))
         });
@@ -239,7 +251,8 @@ pub fn matching(
         let found = read_changes(client, name)?;
         keep(&mut possible, |model| {
             let branch = &model.branches[name];
-            let expected = changes(&branch.base, &branch.values);
+            let expected = changes(&branch.base, &branch.values).into_iter();
+            let expected: Vec<_> = expected.map(shown_change).collect();
             if found == expected {
                 return Ok(());
             }

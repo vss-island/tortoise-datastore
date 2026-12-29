@@ -11,7 +11,7 @@ use super::parser::{Command, Reason, MAX_COMMAND_BYTES};
 use super::reply::{Failure, Protocol, Reply};
 use super::vectors::{self, VectorCommand};
 use super::Shared;
-use crate::auth::{Access, AccessError, Caller, NewToken, TokenInfo};
+use crate::auth::{expiry, Access, AccessError, Caller, NewToken, TokenInfo};
 use crate::error::DatastoreError;
 use crate::limits::MAX_KEYS;
 use crate::{first_page, BranchName, Checked, Key, Merged, OnConflict, PageLimit, SetName};
@@ -22,12 +22,13 @@ type Answer = Result<Reply, Failure>;
 const UNKNOWN: &str = "unknown";
 
 /// Every command except for those about the connection, and so all that count as work.
-const DATA_COMMANDS: [&str; 40] = [
+const DATA_COMMANDS: [&str; 41] = [
     "BACKUP.CREATE",
     "BACKUP.LIST",
     "BRANCH.CHANGES",
     "BRANCH.CREATE",
     "BRANCH.DROP",
+    "BRANCH.EXPIRE",
     "BRANCH.LIST",
     "BRANCH.MERGE",
     "BRANCH.REFRESH",
@@ -503,28 +504,43 @@ impl<'a> Session<'a> {
                 let branches = self.caller()?.store(Access::Read)?.branches();
                 let branches = branches.into_iter().map(|branch| {
                     let parent = branch.parent.map(String::from);
-                    Reply::List(vec![String::from(branch.name).into(), parent.into()])
+                    let expires_at = branch.expires_at.map_or(Reply::Null, Reply::Number);
+                    let name = String::from(branch.name);
+                    Reply::List(vec![name.into(), parent.into(), expires_at])
                 });
                 Ok(Reply::List(branches.collect()))
             }
             "BRANCH.CREATE" => {
                 let name = arguments.text()?.parse::<BranchName>()?;
                 let mut parent = self.branch.clone();
-                if let Some(option) = arguments.option()? {
+                let mut expires_at = None;
+                while let Some(option) = arguments.option()? {
                     match option.as_str() {
                         "FROM" => parent = arguments.branch()?,
+                        "EXPIRESIN" => expires_at = Some(expiry(arguments.number()?)?),
                         _ => return Err(arguments.unknown_option(&option)),
                     }
                 }
-                arguments.end()?;
                 let engine = self.caller()?.store(Access::Write)?;
-                engine.branch(parent).create_branch(name).await?;
+                let parent = engine.branch(parent);
+                parent.create_branch_until(name, expires_at).await?;
                 Ok(Reply::Status("OK"))
             }
             "BRANCH.DROP" => {
                 let name = arguments.branch()?;
                 arguments.end()?;
                 self.caller()?.delete_branch(&name).await??;
+                Ok(Reply::Status("OK"))
+            }
+            "BRANCH.EXPIRE" => {
+                let name = arguments.branch()?;
+                let time = arguments.text()?;
+                arguments.end()?;
+                let seconds = match time.eq_ignore_ascii_case("NEVER") {
+                    true => None,
+                    false => Some(time.parse().map_err(|_| DatastoreError::Lifetime)?),
+                };
+                self.caller()?.expire_branch(&name, seconds).await??;
                 Ok(Reply::Status("OK"))
             }
             "BRANCH.CHANGES" => self.changes(arguments).await,
