@@ -9,6 +9,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use imbl::OrdMap;
 
@@ -137,6 +138,9 @@ pub struct Branch {
     pub base: Values,
     /// The shared keys as this branch sees them, once read. They never change in a branch.
     pub shared: Option<Text>,
+    /// The first and the last time at which it can expire, in seconds since 1970. They are the
+    /// same once the server has told it.
+    pub expires: Option<(u64, u64)>,
     /// This worker's finished transfers when the branch was made.
     pub transfers: u64,
 }
@@ -192,6 +196,7 @@ impl Model {
             values: Values::default(),
             base: Values::default(),
             shared: None,
+            expires: None,
             transfers: 0,
         };
         Model {
@@ -224,7 +229,7 @@ impl Model {
             for values in [&branch.values, &branch.base] {
                 (values.hash, values.versions).hash(&mut hasher);
             }
-            (&branch.shared, branch.transfers).hash(&mut hasher);
+            (&branch.shared, branch.expires, branch.transfers).hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -238,6 +243,7 @@ impl Model {
             values: parent.values.clone(),
             base: parent.values.clone(),
             shared: parent.shared.clone().filter(|_| !in_main),
+            expires: None,
             transfers: if in_main {
                 self.transfers
             } else {
@@ -297,6 +303,7 @@ impl Model {
             self.create(name, &parent);
             let refreshed = &mut self.branches[name];
             refreshed.id = branch.id;
+            refreshed.expires = branch.expires;
             refreshed.values = values;
         } else {
             self.branches[&parent].values = values;
@@ -304,6 +311,14 @@ impl Model {
         }
         Merge::Done(count)
     }
+}
+
+/// The first and the last time that `seconds` from now can be, if the server gets to it within a
+/// minute. It has the same clock.
+pub fn expiry(seconds: u64) -> (u64, u64) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let at = now.as_secs() + seconds;
+    (at, at + 60)
 }
 
 /// The keys whose value differs, in order. On purpose not how the engine does it.

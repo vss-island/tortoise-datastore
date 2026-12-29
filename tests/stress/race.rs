@@ -94,7 +94,7 @@ pub fn apply(ask: &Ask, model: &mut Model) -> Answer {
         },
         Ask::Create { from, .. } if !model.branches.contains_key(from) => Answer::NoBranch,
         Ask::Create { name, .. } if model.branches.contains_key(name) => Answer::BranchExists,
-        Ask::Create { name, from } => {
+        Ask::Create { name, from, .. } => {
             model.create(name, from);
             Answer::Created
         }

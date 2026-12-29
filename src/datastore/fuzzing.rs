@@ -71,8 +71,12 @@ pub fn log(dir: &Path, input: &[u8]) {
         let found = read(&engine).await.unwrap();
         // The thread that writes must not have panicked either.
         let main = engine.main();
-        main.put("new".parse().unwrap(), "v".into()).await.unwrap();
-        main.delete("new".into()).await.unwrap();
+        let mut key = "new".to_string();
+        while main.get(key.clone()).await.unwrap().is_some() {
+            key.push('+');
+        }
+        main.put(key.parse().unwrap(), "v".into()).await.unwrap();
+        main.delete(key).await.unwrap();
         assert_eq!(read(&engine).await.unwrap(), found);
         found
     });

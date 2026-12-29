@@ -60,6 +60,13 @@ pub enum Ask {
     Create {
         name: String,
         from: String,
+        /// In seconds from now.
+        expires_in: Option<u64>,
+    },
+    Expire {
+        name: String,
+        /// `None` for never.
+        seconds: Option<u64>,
     },
     Merge {
         name: String,
@@ -168,8 +175,9 @@ pub enum Answer {
     /// The first conflicts, and how many there are.
     Conflicts(Vec<Conflict>, usize),
     Dropped,
-    /// Each branch and its parent.
-    Branches(BTreeMap<String, Option<String>>),
+    Expires,
+    /// Each branch and its parent, and when it expires, in seconds since 1970.
+    Branches(BTreeMap<String, (Option<String>, Option<u64>)>),
     /// The name of its folder.
     Backup(String),
     /// For each vector whether it is new, or whether there was such a vector or set.

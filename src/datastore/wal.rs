@@ -30,7 +30,7 @@ use tracing::{error, info, warn};
 
 use super::disk::{self as fs, read_exact_at, File, OpenOptions};
 use super::folder::Temporary;
-use super::ids::{zero_is_none, BranchId, FileId};
+use super::ids::{self, zero_is_none, BranchId, FileId};
 use crate::datastore::{BranchName, Record};
 use crate::error::DatastoreError;
 use crate::Result;
@@ -624,6 +624,10 @@ impl Batches {
         let (Some(number), Some(len)) = (field(NUMBER_AT), field(LEN_AT)) else {
             return Ok(Batch::Damaged);
         };
+        // Numbers go up by one, so no store ever gets there, and it couldn't go on from there.
+        if number > ids::MAX {
+            return Ok(Batch::Damaged);
+        }
         if len > left - HEADER_LEN as u64 {
             return Ok(Batch::CutOff);
         }
@@ -680,7 +684,7 @@ impl Batches {
                 if let (0, Some(Entry::Start { batches, .. })) = (offset, &first) {
                     state_end = number.saturating_add(*batches);
                 }
-                found.next_batch = number.saturating_add(1);
+                found.next_batch = number + 1;
                 found.last_batch_at = offset;
                 self.offset = self.position;
                 found.complete_len = self.offset;
@@ -957,6 +961,52 @@ mod tests {
             add_line(&mut lines, entry).unwrap();
         }
         lines
+    }
+
+    /// It is moved into place as a whole, so this can't be an interrupted write.
+    #[test]
+    fn refuses_a_log_whose_only_batch_is_damaged_or_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let batch = to_batch(FIRST_BATCH, &lines(&[START, write("a")]));
+        let changed = (1..batch.len()).map(|i| {
+            let mut changed = batch.clone();
+            changed[i] ^= 1;
+            changed
+        });
+        // The first byte alone is what shows that a log has batches.
+        let cut = (1..batch.len()).map(|len| batch[..len].to_vec());
+        for bytes in changed.chain(cut) {
+            fs::write(&path, &bytes).unwrap();
+            let context = String::from_utf8_lossy(&bytes);
+            assert!(Wal::open(&path, false, |_, _| Ok(())).is_err(), "{context}");
+            assert!(check(&path).is_err(), "{context}");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn a_check_tells_an_interrupted_write_from_a_damaged_last_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let first = to_batch(FIRST_BATCH, &lines(&[START]));
+        let last = to_batch(FIRST_BATCH + 1, &lines(&[write("a")]));
+        fs::write(&path, [&first[..], &last[..last.len() - 5]].concat()).unwrap();
+        assert!(check(&path).is_ok());
+        let mut damaged = [first, last].concat();
+        *damaged.iter_mut().rev().nth(5).unwrap() ^= 1;
+        fs::write(&path, &damaged).unwrap();
+        assert!(check(&path).is_err());
+    }
+
+    #[test]
+    fn refuses_a_batch_after_which_there_are_no_more_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        for number in [u64::MAX, ids::MAX + 1] {
+            fs::write(&path, to_batch(number, &lines(&[START]))).unwrap();
+            assert!(Wal::open(&path, false, |_, _| Ok(())).is_err());
+        }
     }
 
     /// A log with one batch for each list of entries, and where each batch ends.

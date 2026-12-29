@@ -36,23 +36,31 @@ impl BackupFolder {
     }
 
     /// Returns the name of the new backup once it is complete and has been read back. The backup
-    /// goes on if the caller stops waiting.
-    pub(crate) async fn create(&self, engine: LsmEngine) -> Result<(String, Checked)> {
+    /// goes on if the caller stops waiting. Also returns how many of its bytes the backup before
+    /// doesn't have.
+    pub(crate) async fn create(&self, engine: LsmEngine) -> Result<(String, Checked, u64)> {
         let running = self.running.clone().try_lock_owned();
         let running = running.map_err(|_| DatastoreError::BackupRunning)?;
         let name = name_at(OffsetDateTime::now_utc());
-        let to = self.path.join(&name);
+        let folder = self.path.clone();
         let cancelled = self.cancelled.clone();
+        let new_name = name.clone();
         let made = tokio::task::spawn_blocking(move || {
             let _running = running;
-            let made = engine.backup_blocking(&to, &cancelled);
+            let to = folder.join(&new_name);
+            let before = names_in(&folder)?.pop().map(|name| folder.join(name));
+            let made = engine.backup_blocking(&to, before.as_deref(), &cancelled);
             match &made {
-                Ok(_) => info!("Made the backup {}", to.display()),
+                Ok((_, new)) => info!("Made the backup {} with {} new bytes", to.display(), new),
+                Err(_) if cancelled.load(SeqCst) => {
+                    info!("Gave up the backup {}, to stop", to.display())
+                }
                 Err(e) => error!("Could not make the backup {}: {}", to.display(), e),
             }
             made
         });
-        Ok((name, made.await??))
+        let (checked, new_bytes) = made.await??;
+        Ok((name, checked, new_bytes))
     }
 
     /// The names of the complete backups, oldest first.

@@ -6,8 +6,8 @@
 #[cfg(not(test))]
 mod real {
     pub use std::fs::{
-        copy, create_dir, create_dir_all, metadata, read, read_dir, remove_dir_all, remove_file,
-        rename, write, File, OpenOptions,
+        copy, create_dir, create_dir_all, hard_link, metadata, read, read_dir, remove_dir_all,
+        remove_file, rename, write, File, OpenOptions,
     };
 
     #[cfg(unix)]

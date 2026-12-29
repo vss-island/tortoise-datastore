@@ -13,5 +13,5 @@ The first release.
 - **Vectors:** sets of vectors with the commands of Redis, searched by similarity and by their attributes, also in branches.
 - **Safe updates:** change a key only if it still has the version that you read, or several keys at once.
 - **Durability:** a write is confirmed only once it is on disk. Checksums find damage in the log and in data files.
-- **Operations:** backups of a running server, access tokens for single branches, TLS, health checks and metrics.
+- **Operations:** backups of a running server that only store what is new, access tokens for single branches, TLS, health checks and metrics.
 - **Settled format:** later versions read the stores of this one.

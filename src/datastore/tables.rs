@@ -23,7 +23,7 @@ use tracing::{error, info, warn};
 
 use super::disk as fs;
 use super::folder::Folder;
-use super::ids::FileId;
+use super::ids::{self, FileId};
 use super::table::{sync_dir, takes_shortcuts, Table, TableBuilder, TableIter};
 use super::Record;
 use crate::error::DatastoreError;
@@ -428,16 +428,17 @@ fn files_with_extension(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// Far below what a log can have, so that numbers after it are good in a log too.
+fn file_number(name: &str) -> Option<FileId> {
+    let number: u64 = name.parse().ok()?;
+    (number <= ids::MAX / 4).then(|| FileId::try_from(number).ok())?
+}
+
 /// Files named `<number>.<extension>`, in ascending order.
 fn numbered_files(dir: &Path, extension: &str) -> Result<Vec<(FileId, PathBuf)>> {
     let mut files: Vec<(FileId, PathBuf)> = files_with_extension(dir, extension)?
         .into_iter()
-        .filter_map(|path| {
-            Some((
-                FileId::try_from(path.file_stem()?.to_str()?.parse::<u64>().ok()?).ok()?,
-                path,
-            ))
-        })
+        .filter_map(|path| Some((file_number(path.file_stem()?.to_str()?)?, path)))
         .collect();
     files.sort();
     Ok(files)

@@ -60,6 +60,8 @@ fn after_reply(bytes: &[u8]) -> Option<&[u8]> {
     let len = || line.parse::<usize>().ok();
     match kind {
         "+" | "-" | ":" => Some(rest),
+        "#" => matches!(line, "t" | "f").then_some(rest),
+        "," => line.parse::<f64>().is_ok().then_some(rest),
         "_" => line.is_empty().then_some(rest),
         "$" | "*" if line == "-1" => Some(rest),
         "$" => {

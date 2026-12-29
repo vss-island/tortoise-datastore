@@ -392,15 +392,25 @@ impl LsmEngine {
     /// writes go on meanwhile. The copy can be opened like any store.
     pub async fn backup(&self, to: impl Into<PathBuf>) -> Result<Checked> {
         let (engine, to) = (self.clone(), to.into());
-        tokio::task::spawn_blocking(move || engine.backup_blocking(&to, &AtomicBool::new(false)))
-            .await?
+        tokio::task::spawn_blocking(move || {
+            let cancelled = AtomicBool::new(false);
+            let (checked, _) = engine.backup_blocking(&to, None, &cancelled)?;
+            Ok(checked)
+        })
+        .await?
     }
 
-    /// Like `backup`, but on this thread. Once `cancelled` is set, it stops after the current
-    /// file and removes what there is of the copy.
-    pub fn backup_blocking(&self, to: &Path, cancelled: &AtomicBool) -> Result<Checked> {
+    /// Like `backup`, but on this thread. Data files that the backup `before` has too are shared
+    /// with it, if the file system can do that. Also returns how many bytes are new. Once
+    /// `cancelled` is set, it stops after the current file and removes what there is of the copy.
+    pub fn backup_blocking(
+        &self,
+        to: &Path,
+        before: Option<&Path>,
+        cancelled: &AtomicBool,
+    ) -> Result<(Checked, u64)> {
         let branches = self.branches.read().unwrap().clone();
-        backup::write(&branches, to, cancelled)
+        backup::write(&branches, to, before, cancelled)
     }
 
     /// Whether changes can be saved. If not, only opening the store again can help.
@@ -2037,6 +2047,47 @@ mod tests {
         }
     }
 
+    /// Counting on from these would lead to numbers that the next start refuses.
+    #[tokio::test]
+    async fn numbers_near_the_limit_never_break_a_store() {
+        let limit = u64::MAX / 2;
+        let highest = [
+            u64::MAX,
+            limit + 1,
+            limit,
+            limit / 2 + 1,
+            limit / 2,
+            1 << 40,
+        ];
+        for number in highest {
+            let dir = tempfile::tempdir().unwrap();
+            drop(LsmEngine::open_with(dir.path(), SMALL).unwrap());
+            fs::write(dir.path().join(format!("sst/{number}.sst")), "").unwrap();
+            for _ in 0..3 {
+                let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+                write_keys(&engine, 100).await;
+                engine.settle().await;
+                assert_keys(&engine, 100).await;
+            }
+
+            let log = dir.path().join("wal.log");
+            let text = fs::read_to_string(&log).unwrap();
+            let at = text.find("\"next_file\":").unwrap() + 12;
+            let end = at + text[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+            let changed = format!("{}{number}{}", &text[..at], &text[end..]);
+            let changed = crate::datastore::wal::with_new_checksums(changed.as_bytes());
+            fs::write(&log, changed).unwrap();
+            if number > limit / 2 {
+                assert!(LsmEngine::open_with(dir.path(), SMALL).is_err(), "{number}");
+                continue;
+            }
+            for _ in 0..if number == limit / 2 { 1 } else { 3 } {
+                let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+                write_keys(&engine, 100).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn refuses_a_log_in_which_a_saved_state_is_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -2075,8 +2126,11 @@ mod tests {
         let lost = engine.main().create_branch(named("lost")).await.unwrap();
         lost.put(to_key("x"), "y".into()).await.unwrap();
         lost.merge(OnConflict::Fail).await.unwrap();
-        engine.main().create_branch(named("kept")).await.unwrap();
-        drop((engine, lost));
+        let main = engine.main();
+        let kept = main.create_branch_until(named("kept"), Some(5));
+        // What the log says after the damage could be out of date, so nothing expires after this.
+        kept.await.unwrap();
+        drop((engine, main, lost));
         let log = dir.path().join("wal.log");
         let text = fs::read_to_string(&log).unwrap();
         fs::write(&log, text.replacen("{\"create\"", "x\"create\"", 1)).unwrap();
@@ -2086,6 +2140,10 @@ mod tests {
         assert_keys(&engine, 10).await;
         let names: Vec<_> = engine.branches().into_iter().map(|b| b.name).collect();
         assert_eq!(names, [named("kept"), BranchName::main()]);
+        assert_eq!(engine.expired(u64::MAX, 1), []);
+        drop(engine);
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        assert!(engine.branches().iter().all(|b| b.expires_at.is_none()));
     }
 
     /// A store as the version before batches left it.
@@ -2856,27 +2914,34 @@ mod tests {
 
     #[tokio::test]
     async fn a_write_to_the_parent_during_a_merge_can_be_a_conflict() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
-        let main = engine.main();
-        main.put(to_key("k"), "old".into()).await.unwrap();
-        let child = main.create_branch(named("child")).await.unwrap();
-        child.put(to_key("k"), "new".into()).await.unwrap();
-        put_many(&child, "x", 40_000).await;
-        let write = async {
-            // Once this is done, the merge is being prepared.
-            main.put(to_key("other"), "v".into()).await.unwrap();
-            main.put(to_key("k"), "main".into()).await.unwrap();
-        };
-        let (merged, _) = tokio::join!(child.merge(OnConflict::Fail), write);
-        let conflict = Conflict {
-            key: "k".into(),
-            base: Some("old".into()),
-            branch: Some("new".into()),
-            parent: Some("main".into()),
-        };
-        assert_eq!(merged.unwrap(), Merged::Conflicts(vec![conflict]));
-        assert_eq!(read(&engine, "k").await, Some("main".to_string()));
+        // On a busy machine, the merge can be done before the write.
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = LsmEngine::open(dir.path()).unwrap();
+            let main = engine.main();
+            main.put(to_key("k"), "old".into()).await.unwrap();
+            let child = main.create_branch(named("child")).await.unwrap();
+            child.put(to_key("k"), "new".into()).await.unwrap();
+            put_many(&child, "x", 40_000).await;
+            let write = async {
+                // Once this is done, the merge is being prepared.
+                main.put(to_key("other"), "v".into()).await.unwrap();
+                main.put(to_key("k"), "main".into()).await.unwrap();
+            };
+            let (merged, _) = tokio::join!(child.merge(OnConflict::Fail), write);
+            assert_eq!(read(&engine, "k").await, Some("main".to_string()));
+            let conflict = Conflict {
+                key: "k".into(),
+                base: Some("old".into()),
+                branch: Some("new".into()),
+                parent: Some("main".into()),
+            };
+            match merged.unwrap() {
+                Merged::Done(_) => continue,
+                merged => return assert_eq!(merged, Merged::Conflicts(vec![conflict])),
+            }
+        }
+        panic!("the merge never noticed the write");
     }
 
     /// Three generations are written to, merged and refreshed at once. Each writer has keys of
@@ -3077,7 +3142,12 @@ mod tests {
                 random_step(&engine, &mut model, &mut rng, round * 200 + step).await;
             }
             let to = backups.path().join(round.to_string());
-            let written = engine.backup(&to).await.unwrap();
+            // The one before has been changed as a store of its own, so some of its files have
+            // the same number and another content.
+            let before = (round > 0).then(|| backups.path().join((round - 1).to_string()));
+            let cancelled = AtomicBool::new(false);
+            let made = engine.backup_blocking(&to, before.as_deref(), &cancelled);
+            let (written, _) = made.unwrap();
             assert_eq!(written.branches, model.len());
             assert_eq!(crate::check_store(&to).unwrap(), written);
             let copy = LsmEngine::open_with(&to, SMALL).unwrap();
@@ -3134,6 +3204,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backups_share_only_files_with_the_same_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        write_keys(&engine, 200).await;
+        engine.settle().await;
+        let at = |name: &str| backups.path().join(name);
+        let make = |name: &str, before: &str| {
+            let before = at(before);
+            let made = engine.backup_blocking(&at(name), Some(&before), &AtomicBool::new(false));
+            let (checked, new) = made.unwrap();
+            let log = fs::metadata(at(name).join("wal.log")).unwrap().len();
+            assert_eq!(crate::check_store(&at(name)).unwrap(), checked);
+            (checked.bytes - log, new - log)
+        };
+        let (all, new) = make("a", "none");
+        assert!(all > 0 && new == all);
+        assert_eq!(make("b", "a"), (all, 0));
+
+        // Each is complete without the others.
+        fs::remove_dir_all(at("a")).unwrap();
+        crate::check_store(&at("b")).unwrap();
+
+        // A damaged file isn't used again. This also damages the backups that share it.
+        let name = data_files(&at("b")).into_keys().next_back().unwrap();
+        let path = at("b").join("sst").join(name);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[30] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(make("c", "b"), (all, bytes.len() as u64));
+        bytes.pop();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(make("d", "b"), (all, bytes.len() as u64 + 1));
+        assert!(crate::check_store(&at("b")).is_err());
+
+        // Nor is a file that is really somewhere else.
+        #[cfg(unix)]
+        {
+            let elsewhere = at("elsewhere.sst");
+            let name = data_files(&at("d")).into_keys().next().unwrap();
+            let path = at("d").join("sst").join(name);
+            fs::rename(&path, &elsewhere).unwrap();
+            std::os::unix::fs::symlink("../../elsewhere.sst", &path).unwrap();
+            let (all, new) = make("e", "d");
+            assert_eq!(new, fs::metadata(&elsewhere).unwrap().len());
+            assert!(new < all);
+        }
+    }
+
+    #[tokio::test]
     async fn a_failed_backup_leaves_nothing_and_never_replaces_a_folder() {
         let dir = tempfile::tempdir().unwrap();
         let backups = tempfile::tempdir().unwrap();
@@ -3147,7 +3267,7 @@ mod tests {
 
         // Nor does one that is given up.
         let cancelled = AtomicBool::new(true);
-        assert!(engine.backup_blocking(&to, &cancelled).is_err());
+        assert!(engine.backup_blocking(&to, None, &cancelled).is_err());
         assert_eq!(fs::read_dir(backups.path()).unwrap().count(), 0);
 
         // A damaged data file must not end up in a backup.
