@@ -596,11 +596,18 @@ impl<'a> Session<'a> {
                 }
                 let of = Indexed::new(field, prefix)?;
                 let branch = self.caller()?.branch(&self.branch, Access::Write)?;
-                let changed = match name {
-                    "INDEX.CREATE" => branch.create_index(of).await?,
-                    _ => branch.drop_index(of).await?,
+                let mut work = match name {
+                    "INDEX.CREATE" => branch.begin_create_index(of).await?,
+                    _ => branch.begin_drop_index(of).await?,
                 };
-                Ok(Reply::Number(changed.into()))
+                drop(branch);
+                let has_begun = work.is_some();
+                while let Some(left) = work {
+                    // Asked for again each time, so that revoking the token doesn't have to wait.
+                    let branch = self.caller()?.branch(&self.branch, Access::Write)?;
+                    work = branch.continue_index(left).await?;
+                }
+                Ok(Reply::Number(has_begun.into()))
             }
             "INDEX.LIST" => {
                 arguments.end()?;

@@ -574,9 +574,12 @@ impl Worker {
         self.change(ask, after, expected)
     }
 
-    /// The server first makes the set disappear, and then deletes its vectors.
     /// Whatever becomes of it, all other answers stay the same.
     fn change_index(&mut self) -> Checked {
+        if self.number >= 16 {
+            // A branch can't have that many indexes.
+            return self.list_vectors();
+        }
         let branch = self.branch();
         let ask = Ask::Index {
             branch: branch.clone(),
@@ -592,6 +595,7 @@ impl Worker {
         })
     }
 
+    /// The server first makes the set disappear, and then deletes its vectors.
     fn drop_set(&mut self) -> Checked {
         let (branch, set) = (self.branch(), self.set());
         let ask = Ask::DropSet {

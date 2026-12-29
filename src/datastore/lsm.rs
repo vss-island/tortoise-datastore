@@ -832,10 +832,33 @@ impl Branch {
     /// `false` if there is such an index already. If this is interrupted, the index can't be used
     /// until this is called again.
     pub async fn create_index(&self, of: Indexed) -> Result<bool> {
-        let is_it = |index: &StoredIndex| index.of == of;
+        let work = self.begin_create_index(of).await?;
+        self.finish_index(work).await
+    }
+
+    /// Returns once the index and all its records are gone, or `false` if there was none.
+    pub async fn drop_index(&self, of: Indexed) -> Result<bool> {
+        let work = self.begin_drop_index(of).await?;
+        self.finish_index(work).await
+    }
+
+    async fn finish_index(&self, mut work: Option<IndexWork>) -> Result<bool> {
+        let has_begun = work.is_some();
+        while let Some(left) = work {
+            work = self.continue_index(left).await?;
+        }
+        Ok(has_begun)
+    }
+
+    /// The first step of `create_index`. The caller has to do what is left.
+    pub async fn begin_create_index(&self, of: Indexed) -> Result<Option<IndexWork>> {
         let exists = self.indexes()?;
-        if let Some(Stage::Dropping(_)) = exists.iter().find(|i| is_it(i)).map(|i| i.stage) {
-            self.drop_index(of.clone()).await?;
+        let stage = exists.iter().find(|i| i.of == of).map(|i| i.stage);
+        if let Some(Stage::Dropping(_)) = stage {
+            if let Some(mut work) = self.begin_drop_index(of.clone()).await? {
+                work.then_create = true;
+                return Ok(Some(work));
+            }
         }
         let run = rand::random();
         let (name, wanted) = (self.name.clone(), of.clone());
@@ -865,31 +888,26 @@ impl Branch {
             })
             .await?;
         let Some(branch) = begun else {
-            return Ok(false);
+            return Ok(None);
         };
         // Has all values from before that step. Later ones are in the index already.
         let data = self.data()?;
         let mut found = data.state.indexes().iter();
         let index = found.find(|index| index.stage == Stage::Building(run));
         let index = index.cloned().ok_or(DatastoreError::IndexChanged)?;
-        let (mut start, end) = key_range(Some(of.prefix().to_string()), None, None);
-        loop {
-            let (data, index, end) = (data.clone(), index.clone(), end.clone());
-            let page = move || index_page(&data.state, &index, start, end);
-            let (entries, next) = tokio::task::spawn_blocking(page).await??;
-            let last = next.is_none();
-            let stage = Stage::Building(run);
-            self.index_step(move |batch| add_to_index(batch, branch, stage, entries, last))
-                .await?;
-            match next {
-                Some(next) => start = Bound::Included(next),
-                None => return Ok(true),
-            }
-        }
+        let (start, end) = key_range(Some(of.prefix().to_string()), None, None);
+        Ok(Some(IndexWork {
+            branch,
+            data,
+            index,
+            start,
+            end,
+            then_create: false,
+        }))
     }
 
-    /// Returns once the index and all its records are gone, or `false` if there was none.
-    pub async fn drop_index(&self, of: Indexed) -> Result<bool> {
+    /// The first step of `drop_index`. The caller has to do what is left.
+    pub async fn begin_drop_index(&self, of: Indexed) -> Result<Option<IndexWork>> {
         let (name, unwanted) = (self.name.clone(), of.clone());
         let stage = Stage::Dropping(rand::random());
         let begun = self
@@ -908,30 +926,51 @@ impl Branch {
             })
             .await?;
         let Some((branch, index)) = begun else {
-            return Ok(false);
+            return Ok(None);
         };
         // Nothing adds to it any more, so this snapshot has all that is left.
         let data = self.data()?;
         if !data.state.indexes().contains(&index) {
             return Err(DatastoreError::IndexChanged);
         }
-        let (mut start, end) = key_range(Some(index.records()), None, None);
-        loop {
-            let (data, end) = (data.clone(), end.clone());
-            let page = move || {
-                let live = live_records(&data.state, start, end);
-                let keys = live.take(INDEX_STEP).map(|record| Ok(record?.key));
-                keys.collect::<Result<Vec<String>>>()
-            };
-            let keys = tokio::task::spawn_blocking(page).await??;
-            let last = keys.len() < INDEX_STEP;
-            let next = keys.last().cloned();
-            self.index_step(move |batch| remove_from_index(batch, branch, stage, keys, last))
-                .await?;
-            match next {
-                Some(next) if !last => start = Bound::Excluded(next),
-                _ => return Ok(true),
+        let (start, end) = key_range(Some(index.records()), None, None);
+        Ok(Some(IndexWork {
+            branch,
+            data,
+            index,
+            start,
+            end,
+            then_create: false,
+        }))
+    }
+
+    /// Does the next step, and returns what is left after it.
+    pub async fn continue_index(&self, work: IndexWork) -> Result<Option<IndexWork>> {
+        let (branch, stage) = (work.branch, work.index.stage);
+        let page = move || -> Result<_> {
+            let (state, start, end) = (&work.data.state, work.start.clone(), work.end.clone());
+            if matches!(stage, Stage::Building(_)) {
+                let (entries, next) = index_page(state, &work.index, start, end)?;
+                return Ok((work, entries, next.map(Bound::Included)));
             }
+            let live = live_records(state, start, end).take(INDEX_STEP);
+            let entries = live.map(|record| Ok(record?.key));
+            let entries = entries.collect::<Result<Vec<String>>>()?;
+            let is_full = entries.len() == INDEX_STEP;
+            let next = entries.last().filter(|_| is_full).cloned();
+            Ok((work, entries, next.map(Bound::Excluded)))
+        };
+        let (work, entries, next) = tokio::task::spawn_blocking(page).await??;
+        let last = next.is_none();
+        self.index_step(move |batch| match stage {
+            Stage::Building(_) => add_to_index(batch, branch, stage, entries, last),
+            _ => remove_from_index(batch, branch, stage, entries, last),
+        })
+        .await?;
+        match next {
+            Some(start) => Ok(Some(IndexWork { start, ..work })),
+            None if work.then_create => self.begin_create_index(work.index.of).await,
+            None => Ok(None),
         }
     }
 
@@ -958,6 +997,20 @@ impl Branch {
             .send(|answer| Command::Drop { name, answer })
             .await
     }
+}
+
+/// What is left to do to make or drop an index. If nobody does it, `create_index` and `drop_index`
+/// can start again.
+pub struct IndexWork {
+    branch: BranchId,
+    /// As the branch was when this began.
+    data: Arc<BranchData>,
+    index: StoredIndex,
+    /// The keys to look at: those of values if it is being built, or else those of its records.
+    start: Bound<String>,
+    end: Bound<String>,
+    /// Whether to make the same index once it is gone.
+    then_create: bool,
 }
 
 /// Looking for such a range in memory would panic.
@@ -1578,6 +1631,8 @@ impl Writer {
                         let (state, base) = (&branch.state, &branch.base);
                         MergePlan::new(state, base, &parent.state, on_conflict, &stop)
                     }));
+                    // The writer waits for this thread, so nothing slow may come after the answer.
+                    drop((branch, parent));
                     let _ = commands.send(Command::Planned(id, joined(plan)));
                 });
             match thread {
@@ -1956,23 +2011,26 @@ fn apply_update(batch: &mut Batch, branch: &BranchName, update: Update) -> Outco
 
     let mut versions = Vec::with_capacity(changes.len());
     let mut records = Vec::with_capacity(changes.len());
-    let mut in_indexes = Vec::new();
+    let mut replaced = Vec::new();
     for change in changes {
         let (key, value) = change.into_parts();
         let current = branch.state.get(&key)?;
         let record = record_after(current.as_ref(), key.clone(), value);
-        if let Some(record) = &record {
-            stored_index::add_changes(&branch.state, current.as_ref(), record, &mut in_indexes)?;
+        if record.is_some() && !branch.state.indexes().is_empty() {
+            replaced.push(current);
         }
         let version = record.as_ref().and_then(Record::version);
         versions.push(KeyVersion { key, version });
         records.extend(record);
     }
     let written = records.len();
+    let writes: Vec<_> = replaced.into_iter().zip(&records).collect();
+    let in_indexes = stored_index::changes(&branch.state, &writes);
+    let in_indexes = in_indexes.collect::<Result<Vec<_>>>()?;
     let entry = (written > 0).then(|| {
         batch.written.push(branch.id);
         // One entry, so that a crash can't split the update.
-        records.append(&mut in_indexes);
+        records.extend(in_indexes.into_iter().flatten());
         Entry::Write {
             branch: branch.id,
             records,
@@ -2019,7 +2077,7 @@ fn merge(batch: &mut Batch, id: BranchId, request: &MergeRequest) -> Outcome<Mer
         request.on_conflict,
         &AtomicBool::new(false),
     )?;
-    to_entry(batch, plan, &branch, &parent.state, request.refresh)
+    to_entry(batch, plan, &branch, request.refresh)
 }
 
 /// The branch with this number and its parent. The name is for errors.
@@ -2055,30 +2113,23 @@ fn finish_plan(
     for key in keys {
         plan.recheck(key, &branch.state, &branch.base, &parent.state)?;
     }
-    to_entry(batch, plan, &branch, &parent.state, request.refresh)
+    plan.update_indexes(&parent.state)?;
+    to_entry(batch, plan, &branch, request.refresh)
 }
 
 fn to_entry(
     batch: &mut Batch,
     plan: MergePlan,
     branch: &BranchData,
-    parent: &State,
     refresh: bool,
 ) -> Outcome<Merged> {
-    let mut records = match plan.finish() {
+    let (mut records, mut in_indexes) = match plan.finish() {
         Ok(records) => records,
         Err(conflicts) => return Ok((Merged::Conflicts(conflicts), None)),
     };
     let merged = Merged::Done(records.len());
-    if !parent.indexes().is_empty() {
-        // A branch that is refreshed starts with what its parent has too.
-        let mut in_indexes = Vec::new();
-        for record in &records {
-            let old = parent.get(&record.key)?;
-            stored_index::add_changes(parent, old.as_ref(), record, &mut in_indexes)?;
-        }
-        records.append(&mut in_indexes);
-    }
+    // Also right for a refresh, because the branch then starts with what its parent has.
+    records.append(&mut in_indexes);
     let id = branch.id;
     let entry = if refresh {
         batch.written.push(id);
@@ -3270,7 +3321,7 @@ pub(super) mod tests {
                     MergePlan::new(&child.state, &child.base, &main.state, policy, &stop).unwrap()
                 };
                 let result = |plan: MergePlan| {
-                    plan.finish().map(|records| {
+                    plan.finish().map(|(records, _)| {
                         let values = records.into_iter().map(|r| (r.key, r.value));
                         values.collect::<Vec<_>>()
                     })

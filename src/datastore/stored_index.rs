@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! \0i7\0d43829f7note:1    index 7, the checksum of the text, and the key
-//! \0i7\0*note:2           a value with more than MAX_TEXTS texts. Lookups for any text find it.
+//! \0i7\0*note:2           a value with too many texts. Lookups for any text find it.
 //! ```
 //!
 //! The same batch of the log, and even the same entry, has the change to a key and what that
@@ -14,6 +14,8 @@
 //! An index belongs to a branch, and those that are made from it later start with it. It is never
 //! merged. Its records only say what is in the branch, so a merge works them out anew from the
 //! records that it writes, and they don't count as changes of the branch.
+//!
+//! Too many are more than `MAX_TEXTS`, or fewer if the write changes much more, see `Budget`.
 //!
 //! What a lookup finds is compared with the value of the key. So a record too many only costs a
 //! bit of time, and only a missing one would be a mistake. That is what the stages are for:
@@ -124,6 +126,15 @@ impl StoredIndex {
 
     /// The keys of the records for a value, in order.
     pub fn entries(&self, key: &str, value: Option<&Value>) -> Vec<String> {
+        let texts = self.texts(key, value);
+        match texts.len() > MAX_TEXTS {
+            true => vec![self.entry_for_all(key)],
+            false => texts,
+        }
+    }
+
+    /// One for each text, however many there are.
+    fn texts(&self, key: &str, value: Option<&Value>) -> Vec<String> {
         let Some(value) = value.filter(|_| self.of.covers(key)) else {
             return Vec::new();
         };
@@ -134,13 +145,60 @@ impl StoredIndex {
         texts.sort_unstable();
         texts.dedup();
         let records = self.records();
-        match texts.len() > MAX_TEXTS {
-            true => vec![format!("{records}*{key}")],
-            false => texts
-                .into_iter()
-                .map(|text| format!("{records}{text:08x}{key}"))
-                .collect(),
+        // The keys can be long, and nobody looks at the ones after these.
+        texts.truncate(MAX_TEXTS + 1);
+        let texts = texts.into_iter();
+        texts
+            .map(|text| format!("{records}{text:08x}{key}"))
+            .collect()
+    }
+
+    /// The key of the record that lookups for any text find.
+    fn entry_for_all(&self, key: &str) -> String {
+        format!("{}*{key}", self.records())
+    }
+}
+
+/// The key of the value that a record of an index is for.
+pub fn key_of(entry: &str) -> Option<&str> {
+    let (_, rest) = entry.strip_prefix(ENTRY)?.split_once(SEPARATOR)?;
+    rest.strip_prefix('*').or_else(|| rest.get(8..))
+}
+
+/// How many more records a write may add to indexes for single texts, or delete. Without a limit,
+/// one with a few megabytes could need gigabytes. Past it, a key gets the record for all texts.
+/// Deleting can be left out, which only costs lookups a bit of time.
+struct Budget {
+    records: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    /// Small in tests, so that they get past it.
+    const RECORDS: usize = if cfg!(test) { 10 } else { 10_000 };
+    const BYTES: usize = 4 << 20;
+    /// So many for each key on average are always fine.
+    const PER_KEY: usize = 8;
+
+    /// For a write that changes these keys.
+    fn new<'a>(keys: impl Iterator<Item = &'a str>) -> Budget {
+        let (count, bytes) =
+            keys.fold((0, 0), |(count, bytes), key| (count + 1, bytes + key.len()));
+        Budget {
+            records: Budget::RECORDS + count * Budget::PER_KEY,
+            bytes: Budget::BYTES + bytes * Budget::PER_KEY,
         }
+    }
+
+    /// Whether that many records for this key are fine. If so, they are taken from it.
+    fn take(&mut self, count: usize, key: &str) -> bool {
+        let bytes = count * key.len();
+        let fits = count <= self.records && bytes <= self.bytes;
+        if fits {
+            self.records -= count;
+            self.bytes -= bytes;
+        }
+        fits
     }
 }
 
@@ -151,34 +209,65 @@ pub fn is_entry(key: &str) -> bool {
     id.is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Adds what setting or deleting a key changes in the indexes of the branch. `old` is the record
-/// that the key has in it now.
-pub fn add_changes(
+/// What a write changes in the indexes of a branch. It sets or deletes the keys of `writes`, each
+/// of them once. With each comes the record that the key has in the branch now. The result has
+/// the changes for each of them.
+pub fn changes<'a>(
+    state: &'a State,
+    writes: &'a [(Option<Record>, &Record)],
+) -> impl Iterator<Item = Result<Vec<Record>>> + 'a {
+    let mut budget = Budget::new(writes.iter().map(|(_, new)| new.key.as_str()));
+    let writes = writes.iter();
+    writes.map(move |(old, new)| add_changes(state, old.as_ref(), new, &mut budget))
+}
+
+fn add_changes(
     state: &State,
     old: Option<&Record>,
     new: &Record,
-    changes: &mut Vec<Record>,
-) -> Result<()> {
+    budget: &mut Budget,
+) -> Result<Vec<Record>> {
+    let mut changes = Vec::new();
+    let old = old.and_then(|old| old.value.as_ref());
+    if old == new.value.as_ref() {
+        return Ok(changes);
+    }
     for index in state.indexes() {
         if matches!(index.stage, Stage::Dropping(_)) || !index.of.covers(&new.key) {
             continue;
         }
-        let old = old.and_then(|old| old.value.as_ref());
-        if old == new.value.as_ref() {
+        let before = index.texts(&new.key, old);
+        let after = index.texts(&new.key, new.value.as_ref());
+        if before == after && after.len() <= MAX_TEXTS {
             continue;
         }
-        let (before, after) = (
-            index.entries(&new.key, old),
-            index.entries(&new.key, new.value.as_ref()),
-        );
-        for entry in before.iter().filter(|entry| !after.contains(entry)) {
-            changes.extend(change(state, entry, false)?);
+        let for_all = index.entry_for_all(&new.key);
+        // Which of the two forms the old value has can't be told from the value alone.
+        let had_all = !before.is_empty() && state.get(&for_all)?.is_some_and(|r| !r.is_deleted());
+        // With the record for all texts, some of the others may be missing.
+        let added = after.iter().filter(|e| had_all || !before.contains(e));
+        let added: Vec<&String> = added.collect();
+        let takes_all = after.len() > MAX_TEXTS || !budget.take(added.len(), &new.key);
+        if takes_all {
+            changes.extend(change(state, &for_all, true)?);
+        } else {
+            for entry in added {
+                changes.extend(change(state, entry, true)?);
+            }
+            if had_all {
+                changes.extend(change(state, &for_all, false)?);
+            }
         }
-        for entry in after.iter().filter(|entry| !before.contains(entry)) {
-            changes.extend(change(state, entry, true)?);
+        let is_kept = |entry: &String| !takes_all && after.contains(entry);
+        let removed = before.iter().filter(|entry| !is_kept(entry));
+        let removed: Vec<&String> = removed.collect();
+        if before.len() <= MAX_TEXTS && budget.take(removed.len(), &new.key) {
+            for entry in removed {
+                changes.extend(change(state, entry, false)?);
+            }
         }
     }
-    Ok(())
+    Ok(changes)
 }
 
 /// The record that adds or removes this one of an index, unless that is so already.
@@ -235,6 +324,8 @@ impl<'a> Matches<'a> {
             };
             let len = list.len();
             let live = state.scan(start, end).filter_map(move |entry| match entry {
+                // There can be many deleted ones in a row.
+                _ if stop.load(Relaxed) => Some(Err(DatastoreError::Stopped)),
                 Ok(entry) if entry.is_deleted() => None,
                 entry => Some(entry.map(|entry| entry.key[len..].to_string())),
             });
@@ -293,17 +384,29 @@ impl Iterator for Matches<'_> {
 
 #[cfg(test)]
 pub mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
 
     use super::*;
-    use crate::datastore::{Branch, LsmEngine, OnConflict, PageLimit, Snapshot};
+    use crate::datastore::{
+        Branch, Edit, LsmEngine, OnConflict, Options, PageLimit, Snapshot, Update,
+    };
 
     pub fn of(field: &str, prefix: &str) -> Indexed {
         Indexed::new(field.to_string(), prefix.to_string()).unwrap()
     }
 
+    fn index_records(snapshot: &Snapshot, index: &StoredIndex) -> BTreeSet<String> {
+        let (start, end) = key_range(Some(index.records()), None, None);
+        let all = snapshot.state().scan(start, end).map(|r| r.unwrap());
+        let live = all.filter(|record| !record.is_deleted());
+        live.map(|record| record.key).collect()
+    }
+
     /// Each index that is ready must have exactly the records that the values ask for. This only
-    /// holds if nothing was written while it was built.
+    /// holds if nothing was written while it was built, and no write went past the budget.
     pub fn check_indexes(snapshot: &Snapshot) -> Result<()> {
         let all = snapshot.state().scan(Bound::Unbounded, Bound::Unbounded);
         let all = all.collect::<Result<Vec<Record>>>()?;
@@ -360,6 +463,8 @@ pub mod tests {
             assert_eq!(serde_json::to_string(&index).unwrap(), json);
             assert_eq!(serde_json::from_str::<StoredIndex>(&json).unwrap(), index);
         }
+        assert_eq!(key_of("\0i7\x00d43829f7a:1"), Some("a:1"));
+        assert_eq!(key_of("\0i7\0*a:1"), Some("a:1"));
         assert!(is_entry("\0i7\0") && is_entry("\0i12\x00d43829f7a"));
         for other in ["", "i7\0", "\0i7", "\0i\0", "\0ix\0", "\0sfacts", "\0v1\0"] {
             assert!(!is_entry(other), "{other:?}");
@@ -403,6 +508,82 @@ pub mod tests {
             snapshot.scan_matches(start, Bound::Unbounded, &condition, PageLimit::MAX, &never);
         let items = page.unwrap().items.into_iter();
         items.map(|record| record.key).collect()
+    }
+
+    /// Lookups must find everything also if values have the record for all texts at times, and if
+    /// large merges are planned while both branches change.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn writes_past_the_budget_are_found_too() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let (mut for_all, mut left) = (0, 0);
+        for round in 0..30 {
+            let options = Options {
+                max_recent_records: 100,
+                max_quick_merge: if round % 2 == 0 { 0 } else { 1000 },
+                ..Options::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+            let main = engine.main();
+            let update = |rng: &mut StdRng| {
+                let mut changes = BTreeMap::new();
+                for _ in 0..rng.gen_range(1..30) {
+                    let key = format!("k{}", rng.gen_range(0..40));
+                    let count = [0, 1, 3, 12, 40, 120][rng.gen_range(0..6)];
+                    let texts: Vec<u32> = (0..count).map(|_| rng.gen_range(0..200)).collect();
+                    let value = serde_json::json!({ "t": texts }).to_string();
+                    changes.insert(key, rng.gen_bool(0.8).then(|| Value::from(value)));
+                }
+                let changes = changes.into_iter().map(|(key, value)| match value {
+                    Some(value) => Edit::Set(key.parse().unwrap(), value),
+                    None => Edit::Delete(key),
+                });
+                Update::new(Vec::new(), changes.collect()).unwrap()
+            };
+            let created_at = rng.gen_range(0..10);
+            for step in 0..10 {
+                if step == created_at {
+                    assert!(main.create_index(of("t", "")).await.unwrap());
+                }
+                main.update(update(&mut rng)).await.unwrap();
+                let name = format!("b{step}").parse().unwrap();
+                let branch = main.create_branch(name).await.unwrap();
+                for _ in 0..3 {
+                    branch.update(update(&mut rng)).await.unwrap();
+                }
+                let merging = async {
+                    if step % 3 == 0 {
+                        branch.refresh(OnConflict::UseBranch).await.unwrap();
+                    }
+                    branch.merge(OnConflict::UseBranch).await.unwrap();
+                };
+                let writing = async {
+                    for _ in 0..5 {
+                        main.update(update(&mut rng)).await.unwrap();
+                    }
+                };
+                tokio::join!(merging, writing);
+                let snapshot = main.snapshot().unwrap();
+                let Some(index) = snapshot.indexes().first() else {
+                    continue;
+                };
+                let found = index_records(&snapshot, index);
+                let mut wanted = BTreeSet::new();
+                let state = snapshot.state();
+                for record in state.scan(Bound::Included("k".into()), Bound::Unbounded) {
+                    let record = record.unwrap();
+                    let all = index.entry_for_all(&record.key);
+                    let has_all = found.contains(&all);
+                    let entries = index.entries(&record.key, record.value.as_ref());
+                    let is_found = entries.iter().all(|entry| found.contains(entry));
+                    assert!(has_all || is_found, "round {round}: {}", record.key);
+                    for_all += usize::from(has_all && !entries.contains(&all));
+                    wanted.extend(entries);
+                }
+                left += found.difference(&wanted).count();
+            }
+        }
+        assert!(for_all > 100 && left > 100, "{for_all} {left}");
     }
 
     /// Conflicts are where merged records of an index would go wrong.

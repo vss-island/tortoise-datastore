@@ -118,6 +118,11 @@ impl State {
         &self.indexes
     }
 
+    /// The same one for as long as nobody makes, drops or finishes an index.
+    pub fn shared_indexes(&self) -> &Arc<Vec<StoredIndex>> {
+        &self.indexes
+    }
+
     /// The record for `key`, delete markers included.
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
         let recent = self.recent.get(key).map(|found| found.record.clone());
@@ -283,25 +288,23 @@ impl State {
 
     fn add(&mut self, records: Vec<Record>, memory: &Memory) {
         for record in records {
-            // Earlier versions could log an older record after a newer one.
-            let superseded = self
-                .recent
-                .get(record.key.as_str())
-                .is_some_and(|current| current.timestamp > record.timestamp);
-            if superseded {
-                continue;
+            let (timestamp, size) = (record.timestamp, size(&record));
+            let replaced = self.replace(Arc::new(memory.hold(record)));
+            // Earlier versions could log an older record after a newer one. This is rare, so
+            // looking first would be slower.
+            match replaced.filter(|current| current.timestamp > timestamp) {
+                Some(newer) => drop(self.replace(newer)),
+                None => self.written = self.written.saturating_add(size),
             }
-            self.written = self.written.saturating_add(size(&record));
-            self.replace(record, memory);
         }
     }
 
-    fn replace(&mut self, record: Record, memory: &Memory) {
+    /// Returns the recent record that the key had before.
+    fn replace(&mut self, record: Arc<InMemory>) -> Option<Arc<InMemory>> {
         self.memory += footprint(&record);
-        let key = record.key.as_str().into();
-        if let Some(replaced) = self.recent.insert(key, Arc::new(memory.hold(record))) {
-            self.memory -= footprint(&replaced);
-        }
+        let replaced = self.recent.insert(record.key.as_str().into(), record);
+        self.memory -= replaced.as_ref().map_or(0, |replaced| footprint(replaced));
+        replaced
     }
 
     pub fn recent_records(&self) -> Vec<&Record> {
@@ -1196,7 +1199,7 @@ impl Loader {
                     }
                 }
                 for record in records {
-                    state.replace(record, &branches.memory);
+                    state.replace(Arc::new(branches.memory.hold(record)));
                 }
                 recents.add(id, state)?;
             }
