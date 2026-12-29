@@ -14,4 +14,5 @@ The first release.
 - **Safe updates:** change a key only if it still has the version that you read, or several keys at once.
 - **Durability:** a write is confirmed only once it is on disk. Checksums find damage in the log and in data files.
 - **Operations:** backups of a running server that only store what is new, access tokens for single branches, TLS, health checks and metrics.
+- **A live copy:** a second server can follow the first one, answer reads, and take over.
 - **Settled format:** later versions read the stores of this one.

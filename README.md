@@ -381,7 +381,7 @@ TORTOISE_ADDR=127.0.0.1:9088 TORTOISE_RESP_ADDR=127.0.0.1:9089 TORTOISE_DATA_DIR
 It logs `Now a copy of` once it has everything. Until then, it answers with what it has so far. After a restart of either server it connects again by itself, and only gets the data files that it lacks.
 
 - **Reads work on the copy, and changes get `READONLY`.** It has the same branches and tokens. Backups can also be made there, to spare the first server.
-- **The first server doesn't wait for its copy.** If it fails, the copy can lack the last changes that were confirmed. If you stop it, it first passes on all of them, unless that takes longer than 8 seconds.
+- **The first server doesn't wait for its copy.** If it fails, the copy can lack the last changes that were confirmed. If you stop it, it first passes on all of them, unless that takes longer than 8 seconds or the copy isn't connected. The log then has a warning.
 - **A copy is no backup.** It also gets every mistake, such as a dropped branch.
 
 To let the copy take over:

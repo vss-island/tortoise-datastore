@@ -95,6 +95,11 @@ impl RespMetrics {
         new
     }
 
+    /// Whether any copy has been connected since the start.
+    pub(super) fn had_copies(&self) -> bool {
+        !self.progress.lock().unwrap().is_empty()
+    }
+
     /// How far the slowest connected copy is behind.
     fn copies_behind(&self) -> Option<Duration> {
         let all = self.progress.lock().unwrap();

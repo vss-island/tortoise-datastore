@@ -50,10 +50,12 @@ const SILENCE: Duration = Duration::from_secs(30);
 const STOP_INTERVAL: Duration = Duration::from_millis(20);
 /// How long to wait until the next try to connect, at first and at most.
 const RETRY: Duration = Duration::from_millis(500);
-const MAX_RETRY: Duration = Duration::from_secs(15);
+const MAX_RETRY: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How much of a data file is read at once.
 const PIECE: usize = 1024 * 1024;
+/// The length of what comes is only believed up to this before it is there.
+const MAX_RESERVED: u64 = 16 * 1024 * 1024;
 const HEADER_LEN: usize = 13;
 const DEFAULT_PORT: u16 = 8089;
 
@@ -545,12 +547,15 @@ async fn receive(
             saved,
             complete: None,
             metrics: metrics.clone(),
-            from: Input {
-                from,
-                handle,
-                stop,
-                metrics,
-            },
+            from: std::io::BufReader::with_capacity(
+                PIECE,
+                Input {
+                    from,
+                    handle,
+                    stop,
+                    metrics,
+                },
+            ),
         };
         let ended = receiver.run();
         (receiver.follower, receiver.complete.is_some(), ended)
@@ -575,7 +580,7 @@ struct Receiver<R> {
     /// Counts this server as a complete copy, once it is.
     complete: Option<InProgress>,
     metrics: Arc<RespMetrics>,
-    from: Input<R>,
+    from: std::io::BufReader<Input<R>>,
 }
 
 /// Reads from the connection, and gives up when the leader is silent or this server stops.
@@ -610,7 +615,7 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
             let mut header = [0; HEADER_LEN];
             self.from.read_exact(&mut header)?;
             let (kind, len, crc) = parse_header(header);
-            let mut payload = Vec::new();
+            let mut payload = Vec::with_capacity(len.min(MAX_RESERVED) as usize);
             (&mut self.from).take(len).read_to_end(&mut payload)?;
             if payload.len() as u64 != len {
                 return Err(io::Error::from(ErrorKind::UnexpectedEof).into());
@@ -625,7 +630,7 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
                 }
                 kind::TOKENS => {
                     let replaced = self.access.replace_tokens(&payload);
-                    self.from.handle.block_on(replaced)?;
+                    self.from.get_ref().handle.block_on(replaced)?;
                 }
                 kind::FILE => {
                     let stamp: FileStamp = serde_json::from_slice(&payload)?;
@@ -643,10 +648,11 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
                     number = u64::from_le_bytes(sent);
                 }
                 kind::BATCH => {
-                    self.follower.apply(number, payload)?;
-                    self.saved.send_modify(|count| *count += 1);
+                    let saved = self.saved.clone();
+                    let count = move || saved.send_modify(|count| *count += 1);
+                    self.follower.apply(number, payload, count)?;
                 }
-                kind::PING => {}
+                kind::PING => self.follower.check()?,
                 kind::REFUSED => {
                     let reason = String::from_utf8_lossy(&payload);
                     return Err(io::Error::other(format!("it refuses: {reason}")).into());

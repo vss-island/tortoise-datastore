@@ -14,7 +14,7 @@ use super::backup::{self, Checked};
 use super::branches::{size, BranchData, BranchInfo, Branches, Change, Flushed, State};
 use super::disk::{self as fs, File};
 use super::folder::Folder;
-use super::follow::{self, Feed, FeedSender, FeedStart, Held, SavedBatch};
+use super::follow::{self, Feed, FeedSender, FeedStart, Held, SavedBatch, Saving};
 use super::history::History;
 use super::ids::{BranchId, FileId};
 use super::key::Key;
@@ -94,6 +94,7 @@ pub struct LsmEngine {
     folder: Folder,
     /// All changes come from another server.
     follows: bool,
+    had_copies: bool,
 }
 
 /// One branch of the store, found by its name each time it is used.
@@ -251,7 +252,7 @@ enum Command {
     Apply {
         batch: SavedBatch,
         entries: Vec<Entry>,
-        answer: Answer<()>,
+        saving: Saving,
     },
     /// The state of the store that this one follows, which is not a few batches ahead but any.
     Reset(Box<Branches>, u64, Answer<()>),
@@ -314,18 +315,7 @@ impl LsmEngine {
             history = Some(new);
         }
         let folder = Folder::new(&dir, options.max_open_files, options.max_vector_bytes);
-        let replay = |contents: Contents, entries: Entries| {
-            if let (Some(batch), Some(known), false) = (contents.dropped, &history, follows) {
-                // Before it is dropped, else nobody would know about it after a crash.
-                let new = known.clone().after_loss(batch)?;
-                new.save(&path)?;
-                history = Some(new);
-            }
-            if contents.damaged {
-                // Its copies may still have the changes that are missing here, so they must not
-                // take over what is left.
-                History::forget(&path)?;
-            }
+        let load = |contents: Contents, entries: Entries| {
             if !contents.without_branches {
                 let branches = Branches::load(&folder, entries, contents.damaged)?;
                 branches.open_files()?;
@@ -341,6 +331,22 @@ impl LsmEngine {
             branches.adopt(open_unbranched(&folder)?)?;
             for entry in entries {
                 branches.apply(entry?)?;
+            }
+            Ok(branches)
+        };
+        let replay = |contents: Contents, entries: Entries| {
+            // First, because a store that can't be read is left as it is.
+            let branches = load(contents, entries)?;
+            if let (Some(batch), Some(known), false) = (contents.dropped, &history, follows) {
+                // Before it is dropped, else nobody would know about it after a crash.
+                let new = known.clone().after_loss(batch)?;
+                new.save(&path)?;
+                history = Some(new);
+            }
+            if contents.damaged {
+                // Its copies may still have the changes that are missing here, so they must not
+                // take over what is left.
+                History::forget(&path)?;
             }
             Ok(branches)
         };
@@ -385,6 +391,7 @@ impl LsmEngine {
         let metrics = Arc::new(EngineMetrics::default());
         metrics.log_changed(&wal);
         let follows = history.as_ref().is_some_and(|history| history.follows);
+        let had_copies = history.is_some() && !follows;
         let engine_folder = folder.clone();
         let writer = Writer {
             metrics: metrics.clone(),
@@ -428,6 +435,7 @@ impl LsmEngine {
             metrics,
             folder: engine_folder,
             follows,
+            had_copies,
         })
     }
 
@@ -479,13 +487,15 @@ impl LsmEngine {
         self.send_blocking(|answer| Command::Reset(Box::new(state), next_batch, answer))
     }
 
-    /// The same for a batch of changes.
-    pub(super) fn apply_batch(&self, batch: SavedBatch, entries: Vec<Entry>) -> Result<()> {
-        self.send_blocking(|answer| Command::Apply {
+    /// Saves the next batch of the store that this one follows, together with others if they come
+    /// faster than they can be saved. Doesn't wait, but tells `saving` how it went.
+    pub(super) fn apply_batch(&self, batch: SavedBatch, entries: Vec<Entry>, saving: Saving) {
+        // If the writer has stopped, dropping the command tells it.
+        let _ = self.writer.commands.send(Command::Apply {
             batch,
             entries,
-            answer,
-        })
+            saving,
+        });
     }
 
     fn send_blocking<T>(&self, command: impl FnOnce(Answer<T>) -> Command) -> Result<T> {
@@ -519,6 +529,11 @@ impl LsmEngine {
     ) -> Result<(Checked, u64)> {
         let branches = self.branches.read().unwrap().clone();
         backup::write(&branches, to, before, cancelled)
+    }
+
+    /// Whether another store followed this one before it was opened.
+    pub fn had_copies(&self) -> bool {
+        self.had_copies
     }
 
     /// Whether this is a copy that another server makes all changes to.
@@ -823,6 +838,8 @@ struct Batch {
     released: Vec<BranchId>,
     /// Data files that the lines name for the first time.
     new_files: Vec<Arc<DataFile>>,
+    /// How many batches of the store that this one follows are in it.
+    joined: u64,
 }
 
 impl Batch {
@@ -856,6 +873,7 @@ impl Batch {
         }
         self.branches = branches;
         self.lines.extend(saved.lines);
+        self.joined += 1;
         Ok(())
     }
 
@@ -1154,6 +1172,7 @@ impl Writer {
             refreshed: Vec::new(),
             released: Vec::new(),
             new_files: Vec::new(),
+            joined: 0,
         }
     }
 
@@ -1274,10 +1293,22 @@ impl Writer {
             Command::Apply {
                 batch: saved,
                 entries,
-                answer,
+                saving,
             } => {
-                let outcome = batch.add_batch(saved, entries);
-                batch.answer(answer, outcome.map(|_| ((), None)));
+                // Also after one that could not be added, because then this one can't either.
+                let expected = self.wal.next_batch() + batch.joined;
+                let added = if saved.number == expected {
+                    batch.add_batch(saved, entries)
+                } else {
+                    let reason = format!("changes are missing before batch {}", saved.number);
+                    Err(DatastoreError::Corrupt(reason))
+                };
+                batch.confirms.push(Box::new(move |failure| {
+                    saving.ended(match failure {
+                        None => added,
+                        Some(reason) => Err(DatastoreError::WriteFailed(reason.to_string())),
+                    });
+                }));
             }
             Command::Flushed(_)
             | Command::Rewritten
@@ -1295,7 +1326,7 @@ impl Writer {
         // after a restart, so even "there was nothing to delete" could turn out wrong.
         if !batch.lines.is_empty() || self.wal.failed() {
             let started = Instant::now();
-            let appended = self.wal.append(&batch.lines);
+            let appended = self.wal.append_joined(batch.joined.max(1), &batch.lines);
             // Before the answers, so that a client that sees a failure can see it here too.
             self.metrics.log_changed(&self.wal);
             if let Err(e) = appended {

@@ -656,6 +656,7 @@ impl Branches {
                 }
             }
             Entry::Replace { files, with } => self.replace(&files, with)?,
+            Entry::Joined { .. } => {}
             Entry::Start { .. }
             | Entry::Files { .. }
             | Entry::Recent { .. }
