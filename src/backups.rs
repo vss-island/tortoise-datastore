@@ -52,6 +52,9 @@ impl BackupFolder {
             let made = engine.backup_blocking(&to, before.as_deref(), &cancelled);
             match &made {
                 Ok((_, new)) => info!("Made the backup {} with {} new bytes", to.display(), new),
+                Err(_) if cancelled.load(SeqCst) => {
+                    info!("Gave up the backup {}, to stop", to.display())
+                }
                 Err(e) => error!("Could not make the backup {}: {}", to.display(), e),
             }
             made
