@@ -19,7 +19,7 @@ use std::sync::Arc;
 use imbl::ordmap::DiffItem;
 use imbl::{OrdMap, OrdSet};
 use serde::Serialize;
-use tracing::error;
+use tracing::{error, warn};
 
 use super::folder::Folder;
 use super::ids::{BranchId, FileId};
@@ -1037,12 +1037,26 @@ impl Branches {
         if needs_main || branches.find(&BranchName::main()).is_err() {
             return Err(inconsistent("the main branch is missing".to_string()));
         }
+        if recover {
+            branches.keep_all();
+        }
         if !branches.next_file.leaves_room() || !branches.next_branch.leaves_room() {
             return Err(inconsistent("a number is too large".to_string()));
         }
         // These may be long gone already. What is left is cleared by folder listing.
         branches.unused.clear();
         Ok(branches)
+    }
+
+    /// Lets no branch expire any more. The damaged parts of the log can have given one more time,
+    /// and it would be dropped with its changes right after the recovery.
+    fn keep_all(&mut self) {
+        for (at, id) in std::mem::take(&mut self.expiring) {
+            warn!("Branch {} doesn't expire at {} any more", id, at);
+            if let Some(branch) = self.by_id.get_mut(&id) {
+                Arc::make_mut(branch).expires_at = None;
+            }
+        }
     }
 
     /// Checks that the counts match the lists, as a test of everything that changes them.

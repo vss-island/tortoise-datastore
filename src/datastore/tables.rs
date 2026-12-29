@@ -428,13 +428,13 @@ fn files_with_extension(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// Files named `<number>.<extension>`, in ascending order.
 /// Far below what a log can have, so that numbers after it are good in a log too.
 fn file_number(name: &str) -> Option<FileId> {
     let number: u64 = name.parse().ok()?;
     (number <= ids::MAX / 4).then(|| FileId::try_from(number).ok())?
 }
 
+/// Files named `<number>.<extension>`, in ascending order.
 fn numbered_files(dir: &Path, extension: &str) -> Result<Vec<(FileId, PathBuf)>> {
     let mut files: Vec<(FileId, PathBuf)> = files_with_extension(dir, extension)?
         .into_iter()

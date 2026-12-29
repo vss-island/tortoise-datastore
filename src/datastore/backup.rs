@@ -6,8 +6,12 @@
 //! Data files never change, and what reads see is always safe on disk. So a backup takes a
 //! snapshot as a read does, copies the files that it lists, and writes a log that holds only
 //! that state. Writes go on meanwhile, and the files stay until the copy is done.
+//!
+//! Most data files are usually in the backup before too. Those aren't written again: the new
+//! backup gets a hard link to them, so each backup is complete on its own, and any can be deleted.
 
 use std::fs::TryLockError;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
@@ -32,10 +36,16 @@ pub struct Checked {
     pub bytes: u64,
 }
 
-/// Writes the state to the new folder `to`, and reads all of it back to check it. The folder
+/// Writes the state to the new folder `to`, and reads all of it back to check it. Shares the
+/// data files that the backup `before` has too. Also returns how many bytes are new. The folder
 /// has another name until it is complete. Once `cancelled` is set, this stops after the current
 /// file and removes the folder.
-pub fn write(state: &Branches, to: &Path, cancelled: &AtomicBool) -> Result<Checked> {
+pub fn write(
+    state: &Branches,
+    to: &Path,
+    before: Option<&Path>,
+    cancelled: &AtomicBool,
+) -> Result<(Checked, u64)> {
     if to.exists() {
         return Err(already_exists(to));
     }
@@ -47,15 +57,16 @@ pub fn write(state: &Branches, to: &Path, cancelled: &AtomicBool) -> Result<Chec
         std::io::ErrorKind::AlreadyExists => already_exists(&partial),
         _ => e.into(),
     })?;
-    let written = fill(state, &partial, cancelled)
-        .and_then(|_| check(&partial, cancelled))
-        .and_then(|checked| {
+    let written = fill(state, &partial, before, cancelled)
+        .and_then(|shared| Ok((check(&partial, cancelled)?, shared)))
+        .and_then(|(checked, shared)| {
             fs::rename(&partial, to)?;
             // After an error there must be no backup, else it would be listed as a good one.
             sync_parent_dir(to).inspect_err(|_| {
                 let _ = fs::remove_dir_all(to);
             })?;
-            Ok(checked)
+            let new = checked.bytes - shared;
+            Ok((checked, new))
         });
     if written.is_err() {
         let _ = fs::remove_dir_all(&partial);
@@ -76,21 +87,57 @@ fn go_on(cancelled: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn fill(state: &Branches, to: &Path, cancelled: &AtomicBool) -> Result<()> {
+/// Returns the size of the files that are shared.
+fn fill(state: &Branches, to: &Path, before: Option<&Path>, cancelled: &AtomicBool) -> Result<u64> {
+    let mut shared = 0;
     let sst = to.join("sst");
     fs::create_dir(&sst)?;
     for file in state.files() {
         go_on(cancelled)?;
         let table = file.table();
-        let copy = sst.join(format!("{}.sst", file.id));
-        fs::copy(table.path(), &copy)?;
+        let name = format!("{}.sst", file.id);
+        let copy = sst.join(&name);
+        let same = before.map(|before| before.join("sst").join(&name));
+        // If that doesn't work for any reason, such as a file system without links, copy it.
+        if same.is_some_and(|same| share(table.path(), &same, &copy).unwrap_or(false)) {
+            shared += table.size();
+        } else {
+            fs::copy(table.path(), &copy)?;
+        }
         File::open(&copy)?.sync_all()?;
     }
     go_on(cancelled)?;
     write_guard(&sst)?;
     sync_dir(&sst)?;
     Wal::create(&to.join("wal.log"), state.save(u64::MAX)?)?;
-    sync_dir(to)
+    sync_dir(to)?;
+    Ok(shared)
+}
+
+/// Makes `copy` another name of the file `same`, if that has the same content as `file`. The
+/// number of a file isn't enough to know, because `same` can be damaged, or come from another
+/// store that began as a copy of this one.
+fn share(file: &Path, same: &Path, copy: &Path) -> std::io::Result<bool> {
+    const BUFFER: usize = 1 << 18;
+    if fs::metadata(file)?.len() != fs::metadata(same)?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (File::open(file)?, File::open(same)?);
+    let (mut from_a, mut from_b) = (Vec::new(), Vec::new());
+    loop {
+        from_a.clear();
+        from_b.clear();
+        (&mut a).take(BUFFER as u64).read_to_end(&mut from_a)?;
+        (&mut b).take(BUFFER as u64).read_to_end(&mut from_b)?;
+        if from_a != from_b {
+            return Ok(false);
+        }
+        if from_a.is_empty() {
+            break;
+        }
+    }
+    fs::hard_link(same, copy)?;
+    Ok(true)
 }
 
 /// Reads everything in a store that isn't running, and changes nothing. Fails if anything in
