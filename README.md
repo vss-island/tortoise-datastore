@@ -359,7 +359,7 @@ Worth an alert:
 - `tortoise_resp_command_seconds`, `tortoise_log_write_seconds` and `tortoise_log_rewrite_seconds` show where time goes.
 - With a [live copy](#keep-a-live-copy-on-another-server), `tortoise_copies` is lower than it should be, or `tortoise_copy_behind_seconds` stays high: the copy lacks changes that are that old. On the copy, `tortoise_following` is 0 while it isn't connected or not complete yet, and `tortoise_following_silence_seconds` tells for how long it has heard nothing.
 - `tortoise_vector_reads_total` keeps going up while `tortoise_vector_memory_bytes` is near its limit: searches read vectors from disk each time. Raise `TORTOISE_VECTOR_MEMORY_MB`.
-- `tortoise_block_reads_total` goes up much faster than `tortoise_block_hits_total`: the keys that are read often don't fit in memory. If reads are too slow, raise `TORTOISE_BLOCK_MEMORY_MB`.
+- `tortoise_block_reads_total` goes up much faster than `tortoise_block_hits_total`: few reads find their block in memory. If `tortoise_block_memory_bytes` is also near its limit and reads are too slow, raise `TORTOISE_BLOCK_MEMORY_MB`. That doesn't help if most keys are read only once, or for values above about 64 KB, which are never kept.
 
 ### Overload
 
