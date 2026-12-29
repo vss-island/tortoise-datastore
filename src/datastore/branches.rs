@@ -25,6 +25,7 @@ use super::folder::Folder;
 use super::ids::{BranchId, FileId};
 use super::name::BranchName;
 use super::scan::merge;
+use super::table::takes_shortcuts;
 use super::tables::{get_from, pick_merge, pick_stale, DataFile, FileList, Scan};
 use super::vectors::Sources;
 use super::wal::{add_line, Entry, SavedState, VERSION};
@@ -114,6 +115,19 @@ impl State {
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
         let recent = self.recent.get(key).map(|found| found.record.clone());
         get_from(&self.files, key, recent)
+    }
+
+    /// How long the value of `key` is, or 0 if there is none, if finding out and reading it takes
+    /// no file. The rule is that of `get_from`.
+    pub fn len_in_memory(&self, key: &str) -> Option<usize> {
+        let recent = self.recent.get(key).map(|found| &found.record);
+        let mut files = self.files.iter().map(|file| file.table().max_timestamp());
+        let is_newest = match recent {
+            Some(recent) => files.all(|newest| recent.timestamp >= newest),
+            None => files.next().is_none(),
+        };
+        let len = recent.and_then(|record| record.value.as_ref());
+        (takes_shortcuts() && is_newest).then(|| len.map_or(0, |value| value.len()))
     }
 
     pub fn value(&self, key: &str) -> Result<Option<Value>> {

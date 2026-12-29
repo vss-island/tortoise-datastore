@@ -33,6 +33,10 @@ const MAX_ANSWER_BYTES: usize = 2 * PageLimit::MAX.bytes;
 /// What a key takes up in memory on top of its text, roughly.
 pub const BYTES_PER_KEY: usize = 100;
 
+/// Reads with more than this always go to another thread.
+const MAX_QUICK_KEYS: usize = 16;
+const MAX_QUICK_BYTES: usize = 16 * 1024;
+
 /// The commands that work the same way inside and outside of a transaction.
 #[derive(Debug)]
 pub enum KeyCommand {
@@ -154,6 +158,23 @@ impl KeyCommand {
     /// Whether this keeps a processor core busy.
     pub fn is_search(&self) -> bool {
         matches!(self, KeyCommand::Vector(command) if command.is_search())
+    }
+
+    /// Whether the answer can be put together from memory in less time than it takes to hand the
+    /// command to another thread. Then it can't hold up other clients.
+    fn is_quick(&self, snapshot: &Snapshot) -> bool {
+        let keys = match self {
+            KeyCommand::Get(key) | KeyCommand::GetVersion(key) => std::slice::from_ref(key),
+            KeyCommand::GetMany(keys) | KeyCommand::CountExisting(keys) => keys,
+            _ => return false,
+        };
+        keys.len() <= MAX_QUICK_KEYS
+            && keys
+                .iter()
+                .try_fold(0, |bytes, key| {
+                    Some(bytes + snapshot.len_in_memory(key.as_str())?)
+                })
+                .is_some_and(|bytes| bytes <= MAX_QUICK_BYTES)
     }
 
     /// Roughly what it takes up in memory.
@@ -492,6 +513,43 @@ impl Transaction {
 pub async fn read(command: KeyCommand, branch: &Branch) -> std::result::Result<Reply, Failure> {
     let snapshot = branch.snapshot()?;
     run_blocking(move |stop| View::new(&snapshot, stop).run(&command)).await?
+}
+
+/// Answers of commands, and the commands that have none yet.
+type Answered = (Vec<std::result::Result<Reply, Failure>>, Vec<KeyCommand>);
+
+/// Answers commands that only read, like `read` for each of them but all at the same moment. Ends
+/// once the answers have `enough` bytes. At least one command is answered.
+pub async fn read_first(
+    commands: Vec<KeyCommand>,
+    enough: usize,
+    branch: &Branch,
+) -> std::result::Result<Answered, Failure> {
+    let snapshot = branch.snapshot()?;
+    if commands.iter().all(|command| command.is_quick(&snapshot)) {
+        let never = AtomicBool::new(false);
+        return Ok(answer_first(commands, enough, &snapshot, &never));
+    }
+    Ok(run_blocking(move |stop| answer_first(commands, enough, &snapshot, stop)).await?)
+}
+
+fn answer_first(
+    mut commands: Vec<KeyCommand>,
+    enough: usize,
+    snapshot: &Snapshot,
+    stop: &AtomicBool,
+) -> Answered {
+    let (mut answers, mut bytes) = (Vec::with_capacity(commands.len()), 0);
+    for command in &commands {
+        let mut view = View::new(snapshot, stop);
+        answers.push(view.run(command));
+        bytes += view.answer_bytes;
+        if bytes >= enough || stop.load(Relaxed) {
+            break;
+        }
+    }
+    let left = commands.split_off(answers.len());
+    (answers, left)
 }
 
 /// Runs something that reads files or takes long. It is told to stop if the answer isn't awaited

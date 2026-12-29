@@ -112,6 +112,12 @@ impl Snapshot {
         Ok(record.filter(|record| !record.is_deleted()))
     }
 
+    /// How many bytes `get` returns for this key, if it needs no file for that and so takes hardly
+    /// any time.
+    pub fn len_in_memory(&self, key: &str) -> Option<usize> {
+        self.data.state.len_in_memory(key)
+    }
+
     /// Live records between the bounds, in key order, and where to go on. This reads files too.
     pub fn scan_page(
         &self,
@@ -1819,6 +1825,44 @@ mod tests {
         assert!(dir.path().join("sst/1.sst").exists());
         let engine = LsmEngine::open(dir.path()).unwrap();
         assert_eq!(read(&engine, "k1").await, Some("newer".to_string()));
+    }
+
+    /// Only then may a read do without another thread.
+    #[tokio::test]
+    async fn knows_which_values_need_no_file() {
+        let _in_use = crate::datastore::table::SHORTCUTS_IN_USE.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        let len = |engine: &LsmEngine, key: &str| {
+            let snapshot = engine.main().snapshot().unwrap();
+            snapshot.len_in_memory(key)
+        };
+        engine.put(to_key("a"), "four".into()).await.unwrap();
+        assert_eq!(len(&engine, "a"), Some(4));
+        assert_eq!(len(&engine, "none"), Some(0), "there are no files yet");
+        engine.delete("a".into()).await.unwrap();
+        assert_eq!(len(&engine, "a"), Some(0));
+
+        write_keys(&engine, 2500).await;
+        engine.settle().await;
+        assert_eq!(len(&engine, "k1"), None);
+        assert_eq!(len(&engine, "none"), None);
+        let stored = engine.get("k1".into()).await.unwrap().unwrap();
+        drop(engine);
+        // It is in memory, but the one in the file wins.
+        append_to_log(
+            dir.path(),
+            &Record {
+                value: Some("older".into()),
+                timestamp: 1,
+                ..stored.clone()
+            },
+        );
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        assert_eq!(len(&engine, "k1"), None);
+        assert_eq!(engine.get("k1".into()).await.unwrap(), Some(stored));
+        engine.put(to_key("k1"), "newest".into()).await.unwrap();
+        assert_eq!(len(&engine, "k1"), Some(6));
     }
 
     #[tokio::test]

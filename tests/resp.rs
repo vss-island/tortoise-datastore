@@ -387,6 +387,86 @@ async fn pipelined_commands_run_in_their_order() {
     assert_eq!(client.read().await, "closed");
 }
 
+/// Reads that arrive together are answered together, from memory or from files, but in their order
+/// and none before the writes in front of it.
+#[tokio::test]
+async fn pipelined_reads_are_answered_like_single_ones() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    let mut other = server.connect().await;
+    let mut commands = String::new();
+    // Enough that most of them go to data files, and answers of several MB.
+    let value = |i: usize| format!("{i}-{}", "x".repeat(i % 7 * 3000));
+    for i in 0..1500 {
+        commands += &command(&["SET", &format!("k{i:04}"), &value(i)]);
+    }
+    client.send(&commands).await;
+    for _ in 0..1500 {
+        assert_eq!(client.read().await, "OK");
+    }
+    client
+        .expect(&["VADD", "set", "VALUES", "1", "1", "e"], "1")
+        .await;
+
+    let (mut commands, mut expected) = (String::new(), Vec::new());
+    for i in 0..1500 {
+        let (key, next) = (format!("k{i:04}"), format!("k{:04}", i + 1));
+        commands += &command(&["GET", &key]);
+        expected.push(value(i));
+        match i % 300 {
+            // As many as are answered together, and more, come before each of these.
+            10 => {
+                commands += &command(&["SET", &key, "new"]);
+                commands += &command(&["GET", &key]);
+                expected.extend(["OK".to_string(), "new".to_string()]);
+            }
+            20 => {
+                commands += &command(&["GET"]);
+                expected.push("-ERR".to_string());
+            }
+            30 => {
+                commands += &command(&["VSIM", "set", "ELE", "e"]);
+                expected.push("[e]".to_string());
+            }
+            40 => {
+                commands += &command(&["EXISTS", &key, "none", &next]);
+                commands += &command(&["MGET", &key, "none"]);
+                commands += &command(&["KV.GET", "none"]);
+                commands += &command(&["PING"]);
+                let both = format!("[{} nil]", value(i));
+                expected.extend(["2", &both, "nil", "PONG"].map(String::from));
+            }
+            50 => {
+                commands += &command(&["MULTI"]);
+                commands += &command(&["GET", &key]);
+                commands += &command(&["EXEC"]);
+                let all = format!("[{}]", value(i));
+                expected.extend(["OK", "QUEUED", &all].map(String::from));
+            }
+            _ => {}
+        }
+    }
+    commands += "nonsense\r\n";
+    expected.push("-ERR Protocol error".to_string());
+    // At the same time, because the server stops reading while nobody takes its answers.
+    let (reader, mut writer) = client.0.into_inner().into_split();
+    let sending = tokio::spawn(async move {
+        writer.write_all(commands.as_bytes()).await.unwrap();
+        writer
+    });
+    let mut reader = tokio::io::BufReader::new(reader);
+    for (i, expected) in expected.iter().enumerate() {
+        let answer = client::read(&mut reader).await;
+        match expected.starts_with('-') {
+            true => assert!(answer.starts_with(expected), "{i}: {answer}"),
+            false => assert!(answer == *expected, "{i}: {:.50} {:.50}", answer, expected),
+        }
+    }
+    assert_eq!(client::read(&mut reader).await, "closed");
+    sending.await.unwrap();
+    other.expect(&["GET", "k0010"], "new").await;
+}
+
 #[tokio::test]
 async fn branches_can_be_compared_merged_refreshed_and_dropped() {
     let server = Server::start(None).await;
