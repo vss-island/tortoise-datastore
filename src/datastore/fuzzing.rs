@@ -33,7 +33,7 @@ pub fn log(dir: &Path, input: &[u8]) {
     fs::create_dir(&sst).unwrap();
     fs::write(sst.join("00.sst"), "").unwrap();
     let folder = Folder::new(&sst, 2, 10_000);
-    for id in 1..=4 {
+    for id in 1..=5 {
         let records =
             [("a", Some("1")), ("b", None), ("c", Some("3"))].map(|(key, value)| Record {
                 key: format!("{key}{}", id % 2),

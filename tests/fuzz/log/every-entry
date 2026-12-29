@@ -22,6 +22,6 @@
 	{}
 {"flush":{"branch":1,"file":4}}
 	{}
-{"replace":{"files":[1,2],"with":4}}
+{"replace":{"files":[1,2],"with":5}}
 	{}
 {"drop":{"branch":2}}
