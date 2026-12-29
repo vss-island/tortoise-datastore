@@ -216,7 +216,11 @@ impl Totals {
     /// Call after it has ended, when it can't log any more.
     fn add_log(&mut self, server: &Server) -> Result<(), String> {
         let problems = std::mem::take(&mut *server.problems.lock().unwrap());
-        match problems.iter().find(|line| line.contains(" ERROR ")) {
+        // Right if it was stopped during a backup.
+        let is_error = |line: &&String| {
+            line.contains(" ERROR ") && !line.ends_with("the backup was cancelled")
+        };
+        match problems.iter().find(is_error) {
             Some(error) => Err(format!("the server logged: {error}")),
             None => {
                 self.warnings.extend(problems);
