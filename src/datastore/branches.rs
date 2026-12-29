@@ -27,7 +27,7 @@ use super::name::BranchName;
 use super::scan::merge;
 use super::stored_index::{is_entry, Stage, StoredIndex};
 use super::table::takes_shortcuts;
-use super::tables::{get_from, pick_merge, pick_stale, DataFile, FileList, Scan};
+use super::tables::{get_from, get_from_memory, pick_merge, pick_stale, DataFile, FileList, Scan};
 use super::vectors::Sources;
 use super::wal::{add_line, Entry, SavedState, VERSION};
 use super::{Record, Value};
@@ -129,17 +129,19 @@ impl State {
         get_from(&self.files, key, recent)
     }
 
-    /// How long the value of `key` is, or 0 if there is none, if finding out and reading it takes
-    /// no file. The rule is that of `get_from`.
-    pub fn len_in_memory(&self, key: &str) -> Option<usize> {
-        let recent = self.recent.get(key).map(|found| &found.record);
-        let mut files = self.files.iter().map(|file| file.table().max_timestamp());
-        let is_newest = match recent {
-            Some(recent) => files.all(|newest| recent.timestamp >= newest),
-            None => files.next().is_none(),
+    /// Like `get`, or `None` if that takes long: if it has to read from disk, or the value has more
+    /// than `max_len` bytes.
+    pub fn get_quickly(&self, key: &str, max_len: usize) -> Option<Option<Record>> {
+        let fits = |record: &Record| {
+            let value = record.value.as_ref();
+            value.is_none_or(|value| value.len() <= max_len)
         };
-        let len = recent.and_then(|record| record.value.as_ref());
-        (takes_shortcuts() && is_newest).then(|| len.map_or(0, |value| value.len()))
+        let recent = self.recent.get(key).map(|found| &found.record);
+        if !takes_shortcuts() || !recent.is_none_or(fits) {
+            return None;
+        }
+        let record = get_from_memory(&self.files, key, recent.cloned())?;
+        record.as_ref().is_none_or(fits).then_some(record)
     }
 
     pub fn value(&self, key: &str) -> Result<Option<Value>> {
@@ -1497,12 +1499,20 @@ impl Saver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datastore::folder::CacheSizes;
 
     #[test]
     fn refuses_entries_that_use_a_file_twice() {
         let entry = |line: &str| serde_json::from_str::<Entry>(line).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let mut branches = Branches::new(&Folder::new(dir.path(), 2, 1_000));
+        let mut branches = Branches::new(&Folder::new(
+            dir.path(),
+            2,
+            CacheSizes {
+                vectors: 1_000,
+                blocks: 5_000,
+            },
+        ));
         for line in [
             r#"{"flush":{"branch":0,"file":1}}"#,
             r#"{"flush":{"branch":0,"file":2}}"#,
@@ -1534,7 +1544,14 @@ mod tests {
             r#"{"start":{"version":3,"next_branch":1,"next_file":3,"batches":1,"recents":[]}}"#,
             r#"{"files":{"id":0,"files":[1,2,1]}}"#,
         ];
-        let folder = Folder::new(dir.path(), 2, 1_000);
+        let folder = Folder::new(
+            dir.path(),
+            2,
+            CacheSizes {
+                vectors: 1_000,
+                blocks: 5_000,
+            },
+        );
         let loaded = Branches::load(
             &folder,
             lines.map(|line| Ok(entry(line))).into_iter(),

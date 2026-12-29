@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use super::branches::Branches;
 use super::disk::{self as fs, File};
-use super::folder::Folder;
+use super::folder::{CacheSizes, Folder};
 use super::table::sync_dir;
 use super::tables::write_guard;
 use super::wal::{self, sync_parent_dir, Wal};
@@ -176,7 +176,7 @@ fn check(path: &Path, cancelled: &AtomicBool) -> Result<Checked> {
         Err(e) => return Err(e.into()),
     };
     let log = path.join("wal.log");
-    let folder = Folder::new(&sst, OPEN_FILES, 0);
+    let folder = Folder::new(&sst, OPEN_FILES, CacheSizes::default());
     let state = Branches::load(&folder, wal::check(&log)?, false)?;
     let mut checked = Checked {
         branches: state.ids().count(),

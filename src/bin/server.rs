@@ -56,6 +56,7 @@ struct Config {
     follow_ca: Option<PathBuf>,
     max_requests: usize,
     max_vector_bytes: usize,
+    max_block_bytes: usize,
     /// In bytes, or `None` for the default.
     max_recent_memory: Option<u64>,
 }
@@ -84,17 +85,17 @@ impl Config {
                 _ => bail!("TORTOISE_MAX_REQUESTS must be a whole number above 0, not {value:?}"),
             },
         };
-        let max_vector_bytes = match var("TORTOISE_VECTOR_MEMORY_MB") {
-            None => Options::default().max_vector_bytes,
-            Some(value) => match value
-                .parse::<usize>()
-                .ok()
-                .and_then(|mb| mb.checked_mul(MB))
-            {
-                Some(bytes) => bytes,
-                None => bail!("TORTOISE_VECTOR_MEMORY_MB must be a whole number, not {value:?}"),
-            },
+        let cache_size = |name: &str, default: usize| {
+            let Some(value) = var(name) else {
+                return Ok(default);
+            };
+            let mb = value.parse::<usize>().ok();
+            mb.and_then(|mb| mb.checked_mul(MB))
+                .with_context(|| format!("{name} must be a whole number, not {value:?}"))
         };
+        let defaults = Options::default();
+        let max_vector_bytes = cache_size("TORTOISE_VECTOR_MEMORY_MB", defaults.max_vector_bytes)?;
+        let max_block_bytes = cache_size("TORTOISE_BLOCK_MEMORY_MB", defaults.max_block_bytes)?;
         let max_recent_memory = match var("TORTOISE_RECENT_MEMORY_MB") {
             None => None,
             Some(value) => match value.parse::<u64>().map(|mb| mb.checked_mul(1024 * 1024)) {
@@ -124,6 +125,7 @@ impl Config {
             follow_ca: var("TORTOISE_FOLLOW_CA").map(PathBuf::from),
             max_requests,
             max_vector_bytes,
+            max_block_bytes,
             max_recent_memory,
         })
     }
@@ -336,6 +338,7 @@ async fn main() -> Result<()> {
     let options = Options {
         recover: config.recover,
         max_vector_bytes: config.max_vector_bytes,
+        max_block_bytes: config.max_block_bytes,
         max_recent_memory: (config.max_recent_memory)
             .unwrap_or(Options::default().max_recent_memory),
         ..Options::default()
@@ -467,6 +470,7 @@ mod tests {
             follow_ca: None,
             max_requests: 1024,
             max_vector_bytes: 1024 * MB,
+            max_block_bytes: 128 * MB,
             max_recent_memory: None,
         };
         assert_eq!(load(&[]).unwrap(), expected);
@@ -490,6 +494,7 @@ mod tests {
             ("TORTOISE_FOLLOW_CA", "ca.pem"),
             ("TORTOISE_MAX_REQUESTS", "50"),
             ("TORTOISE_VECTOR_MEMORY_MB", "0"),
+            ("TORTOISE_BLOCK_MEMORY_MB", "3"),
             ("TORTOISE_RECENT_MEMORY_MB", "2"),
         ])
         .unwrap();
@@ -512,6 +517,7 @@ mod tests {
                 follow_ca: Some("ca.pem".into()),
                 max_requests: 50,
                 max_vector_bytes: 0,
+                max_block_bytes: 3 * MB,
                 max_recent_memory: Some(2 * 1024 * 1024),
             }
         );

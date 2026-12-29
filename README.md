@@ -299,6 +299,7 @@ Settings are environment variables, and all of them are optional.
 | `TORTOISE_RECOVER` | `0` | Set to `1` to open a store with a damaged log. See [Damaged files](#damaged-files). |
 | `TORTOISE_MAX_REQUESTS` | `1024` | Commands to work on at once. Any more get `BUSY`. |
 | `TORTOISE_VECTOR_MEMORY_MB` | `1024` | How much memory to use for [vectors](#speed-and-memory) that were searched. |
+| `TORTOISE_BLOCK_MEMORY_MB` | `128` | How much memory to use for blocks of data files that were read for single keys, so that reading them again is faster. `0` turns this off. |
 | `TORTOISE_RECENT_MEMORY_MB` | `256` | Memory for changes that are not in a data file yet, over all branches together. Above it, Tortoise moves some to data files early, so less memory means more and smaller files. Writes only wait at twice as much. The whole server needs more than this, up to about twice as much when it starts. |
 | `TORTOISE_FOLLOW` | not set | Address of the server to be [a live copy](#keep-a-live-copy-on-another-server) of, like `rediss://first.example:8089`, or `redis://` if it has no TLS. |
 | `TORTOISE_FOLLOW_TOKEN` | `TORTOISE_ADMIN_TOKEN` | Admin token of that server, if it has another one. |
@@ -358,6 +359,7 @@ Worth an alert:
 - `tortoise_resp_command_seconds`, `tortoise_log_write_seconds` and `tortoise_log_rewrite_seconds` show where time goes.
 - With a [live copy](#keep-a-live-copy-on-another-server), `tortoise_copies` is lower than it should be, or `tortoise_copy_behind_seconds` stays high: the copy lacks changes that are that old. On the copy, `tortoise_following` is 0 while it isn't connected or not complete yet, and `tortoise_following_silence_seconds` tells for how long it has heard nothing.
 - `tortoise_vector_reads_total` keeps going up while `tortoise_vector_memory_bytes` is near its limit: searches read vectors from disk each time. Raise `TORTOISE_VECTOR_MEMORY_MB`.
+- `tortoise_block_reads_total` goes up much faster than `tortoise_block_hits_total`: the keys that are read often don't fit in memory. If reads are too slow, raise `TORTOISE_BLOCK_MEMORY_MB`.
 
 ### Overload
 

@@ -3,6 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use super::blocks::BlockCache;
 use super::disk::{self as fs, File};
 use super::ids::FileId;
 use super::index::IndexCache;
@@ -19,13 +20,14 @@ pub struct Folder {
 }
 
 impl Folder {
-    pub fn new(path: &Path, max_open_files: usize, max_vector_bytes: usize) -> Folder {
+    pub fn new(path: &Path, max_open_files: usize, memory: CacheSizes) -> Folder {
         Folder {
             path: path.into(),
             open_files: Arc::new(OpenFiles {
                 max: max_open_files.min(allowed_open_files() / 4).max(1),
                 state: Mutex::default(),
-                parts: PartCache::new(max_vector_bytes),
+                parts: PartCache::new(memory.vectors),
+                blocks: BlockCache::new(memory.blocks),
                 indexes: IndexCache::default(),
             }),
         }
@@ -81,11 +83,20 @@ fn allowed_open_files() -> usize {
     usize::MAX
 }
 
+/// How many bytes to keep in memory at most.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CacheSizes {
+    pub vectors: usize,
+    pub blocks: usize,
+}
+
 pub struct OpenFiles {
     max: usize,
     state: Mutex<State>,
     /// What searches for vectors keep of the files, open or not.
     pub parts: PartCache,
+    /// What reads of single keys keep of them.
+    pub blocks: BlockCache,
     /// What scans with a condition keep of them.
     pub indexes: IndexCache,
 }
@@ -150,7 +161,7 @@ mod tests {
     #[test]
     fn closes_the_file_that_was_used_least_recently() {
         let dir = tempfile::tempdir().unwrap();
-        let folder = Folder::new(dir.path(), 2, 0);
+        let folder = Folder::new(dir.path(), 2, CacheSizes::default());
         for id in (1..=3).map(FileId::new) {
             File::create(folder.path_of(id)).unwrap();
         }

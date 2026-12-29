@@ -13,7 +13,7 @@ use tracing::{error, info, warn};
 use super::backup::{self, Checked};
 use super::branches::{size, BranchData, BranchInfo, Branches, Change, Flushed, State};
 use super::disk::{self as fs, File};
-use super::folder::Folder;
+use super::folder::{CacheSizes, Folder};
 use super::follow::{self, Feed, FeedSender, FeedStart, Held, SavedBatch, Saving};
 use super::history::History;
 use super::ids::{BranchId, FileId};
@@ -67,11 +67,23 @@ pub struct Options {
     /// How much memory to use for vectors, so that searches need not read them again. Those that
     /// don't fit are read for each search.
     pub max_vector_bytes: usize,
+    /// How much memory to use for blocks of data files, so that reads of the same keys, or of keys
+    /// next to them, need not get them from disk again.
+    pub max_block_bytes: usize,
     /// Merges of a branch with more changes than this, or more than 1 KiB for each of them, are
     /// prepared on another thread, so that they don't hold up other writes for long.
     pub max_quick_merge: usize,
     /// Open a store with a damaged log anyway, without the changes in the damaged parts.
     pub recover: bool,
+}
+
+impl Options {
+    fn cache_sizes(&self) -> CacheSizes {
+        CacheSizes {
+            vectors: self.max_vector_bytes,
+            blocks: self.max_block_bytes,
+        }
+    }
 }
 
 impl Default for Options {
@@ -83,6 +95,7 @@ impl Default for Options {
             max_log_growth: 4 * 1024 * 1024,
             max_open_files: 128,
             max_vector_bytes: 1024 * 1024 * 1024,
+            max_block_bytes: 128 * 1024 * 1024,
             max_quick_merge: 1000,
             recover: false,
         }
@@ -131,10 +144,11 @@ impl Snapshot {
         &self.data.state
     }
 
-    /// How many bytes `get` returns for this key, if it needs no file for that and so takes hardly
-    /// any time.
-    pub fn len_in_memory(&self, key: &str) -> Option<usize> {
-        self.data.state.len_in_memory(key)
+    /// Like `get`, or `None` if that has to read from disk, or the value has more than `max_len`
+    /// bytes. So this takes hardly any time.
+    pub fn get_quickly(&self, key: &str, max_len: usize) -> Option<Option<Record>> {
+        let record = self.data.state.get_quickly(key, max_len)?;
+        Some(record.filter(|record| !record.is_deleted()))
     }
 
     /// Live records between the bounds, in key order, and where to go on. This reads files too.
@@ -346,7 +360,7 @@ impl LsmEngine {
             new.save(&path)?;
             history = Some(new);
         }
-        let folder = Folder::new(&dir, options.max_open_files, options.max_vector_bytes);
+        let folder = Folder::new(&dir, options.max_open_files, options.cache_sizes());
         let load = |contents: Contents, entries: Entries| {
             if !contents.without_branches {
                 let branches = Branches::load(&folder, entries, contents.damaged)?;
@@ -582,8 +596,8 @@ impl LsmEngine {
     /// Numbers about the store, for Prometheus.
     pub fn metrics(&self) -> Vec<prometheus::proto::MetricFamily> {
         let branches = self.branches.read().unwrap().clone();
-        let vectors = &self.folder.open_files.parts;
-        self.metrics.collect(&branches, vectors, self.is_writable())
+        let files = &self.folder.open_files;
+        (self.metrics).collect(&branches, &files.parts, &files.blocks, self.is_writable())
     }
 
     /// The live record for `key`, or `None` if it was never written or has been deleted.
@@ -634,7 +648,7 @@ impl LsmEngine {
         let wal = Wal::from_file(&wal_path, File::open(&wal_path).unwrap(), 0).unwrap();
         let dir = path.join("sst");
         let options = Options::default();
-        let folder = Folder::new(&dir, options.max_open_files, options.max_vector_bytes);
+        let folder = Folder::new(&dir, options.max_open_files, options.cache_sizes());
         let branches = Branches::new(&folder);
         LsmEngine::start(folder, wal, branches, options, None, None).unwrap()
     }
@@ -2289,6 +2303,7 @@ pub(super) mod tests {
         max_log_growth: 1024 * 1024,
         max_open_files: 128,
         max_vector_bytes: 1024 * 1024,
+        max_block_bytes: 1024 * 1024,
         max_quick_merge: 1000,
         recover: true,
     };
@@ -2400,7 +2415,9 @@ pub(super) mod tests {
         let engine = LsmEngine::open(dir.path()).unwrap();
         let len = |engine: &LsmEngine, key: &str| {
             let snapshot = engine.main().snapshot().unwrap();
-            snapshot.len_in_memory(key)
+            let record = snapshot.get_quickly(key, 6)?;
+            let value = record.and_then(|record| record.value);
+            Some(value.map_or(0, |value| value.len()))
         };
         engine.put(to_key("a"), "four".into()).await.unwrap();
         assert_eq!(len(&engine, "a"), Some(4));
@@ -2410,9 +2427,18 @@ pub(super) mod tests {
 
         write_keys(&engine, 2500).await;
         engine.settle().await;
+        // Writes look for the record before, which can bring blocks into memory.
+        drop(engine);
+        let engine = LsmEngine::open(dir.path()).unwrap();
         assert_eq!(len(&engine, "k1"), None);
-        assert_eq!(len(&engine, "none"), None);
+        assert_eq!(len(&engine, "none"), Some(0), "the filters rule it out");
         let stored = engine.get("k1".into()).await.unwrap().unwrap();
+        let value_len = stored.value.as_ref().unwrap().len();
+        assert_eq!(
+            len(&engine, "k1"),
+            Some(value_len),
+            "its block was just read"
+        );
         drop(engine);
         // It is in memory, but the one in the file wins.
         append_to_log(
@@ -2428,6 +2454,8 @@ pub(super) mod tests {
         assert_eq!(engine.get("k1".into()).await.unwrap(), Some(stored));
         engine.put(to_key("k1"), "newest".into()).await.unwrap();
         assert_eq!(len(&engine, "k1"), Some(6));
+        engine.put(to_key("k1"), "larger!".into()).await.unwrap();
+        assert_eq!(len(&engine, "k1"), None);
     }
 
     #[tokio::test]
@@ -2444,7 +2472,7 @@ pub(super) mod tests {
             timestamp: 1,
         };
         write_table(
-            &Folder::new(&sst, 1, 0),
+            &Folder::new(&sst, 1, CacheSizes::default()),
             FileId::new(2),
             &[record(300), record(301)],
         )
@@ -2492,7 +2520,12 @@ pub(super) mod tests {
             let engine = LsmEngine::open(dir.path()).unwrap();
             write_keys(&engine, count).await;
             drop(engine);
-            assert!(open_unbranched(&Folder::new(&dir.path().join("sst"), 8, 0)).is_err());
+            assert!(open_unbranched(&Folder::new(
+                &dir.path().join("sst"),
+                8,
+                CacheSizes::default()
+            ))
+            .is_err());
         }
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
     }
@@ -2857,6 +2890,7 @@ pub(super) mod tests {
         max_open_files: 3,
         // Room for some of the vectors.
         max_vector_bytes: 20_000,
+        max_block_bytes: 10_000,
         max_quick_merge: 10,
         recover: false,
     };
@@ -2910,8 +2944,11 @@ pub(super) mod tests {
             check_matches(&branch, &found).unwrap();
             for i in 0..60 {
                 let key = format!("k{:02}", i);
-                let found = branch.get(key.clone()).await.unwrap();
-                let found = found.and_then(|record| record.value);
+                let record = branch.get(key.clone()).await.unwrap();
+                if let Some(quickly) = branch.snapshot().unwrap().get_quickly(&key, 1000) {
+                    assert_eq!(quickly, record, "{name} {key}");
+                }
+                let found = record.and_then(|record| record.value);
                 assert_eq!(found.as_ref(), expected.values.get(&key));
             }
             if *name != BranchName::main() {
@@ -3177,6 +3214,7 @@ pub(super) mod tests {
             max_log_growth: 50_000,
             max_open_files: 100,
             max_vector_bytes: 0,
+            max_block_bytes: 0,
             max_quick_merge: 10,
             recover: false,
         };

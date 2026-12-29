@@ -4,6 +4,7 @@ use prometheus::core::Collector;
 use prometheus::proto::MetricFamily;
 use prometheus::{Histogram, HistogramOpts, IntCounter, IntGauge};
 
+use super::blocks::BlockCache;
 use super::branches::Branches;
 use super::vectors::PartCache;
 use super::wal::Wal;
@@ -70,6 +71,7 @@ impl EngineMetrics {
         &self,
         branches: &Branches,
         vectors: &PartCache,
+        blocks: &BlockCache,
         writable: bool,
     ) -> Vec<MetricFamily> {
         let current = |name, help, value| {
@@ -82,6 +84,17 @@ impl EngineMetrics {
             "Parts of data files that searches had to read, because they were not in memory.",
         );
         vector_reads.inc_by(vectors.loads());
+        let block_hits = counter(
+            "tortoise_block_hits_total",
+            "Blocks of data files that reads of single keys found in memory.",
+        );
+        let (hits, misses) = blocks.hits_and_misses();
+        block_hits.inc_by(hits);
+        let block_reads = counter(
+            "tortoise_block_reads_total",
+            "Blocks of data files that reads of single keys had to read, because they were not in memory.",
+        );
+        block_reads.inc_by(misses);
         let (files, bytes) = branches
             .file_sizes()
             .fold((0, 0), |(files, bytes), size| (files + 1, bytes + size));
@@ -108,6 +121,11 @@ impl EngineMetrics {
                 vectors.bytes() as i64,
             ),
             current(
+                "tortoise_block_memory_bytes",
+                "Memory used for blocks of data files, so that reads need not get them again.",
+                blocks.bytes() as i64,
+            ),
+            current(
                 "tortoise_recent_bytes",
                 "Memory for changes that are not in a data file yet.",
                 branches.memory.used() as i64,
@@ -119,6 +137,8 @@ impl EngineMetrics {
             self.merges.collect(),
             self.data_file_failures.collect(),
             vector_reads.collect(),
+            block_hits.collect(),
+            block_reads.collect(),
         ]
         .concat()
     }

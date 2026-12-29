@@ -107,6 +107,23 @@ pub fn get_from(
     key: &str,
     recent: Option<Record>,
 ) -> Result<Option<Record>> {
+    newest(files, recent, |table| table.get(key))
+}
+
+/// Like `get_from`, or `None` if that has to read from disk.
+pub fn get_from_memory(
+    files: &[Arc<DataFile>],
+    key: &str,
+    recent: Option<Record>,
+) -> Option<Option<Record>> {
+    newest(files, recent, |table| table.get_in_memory(key).ok_or(())).ok()
+}
+
+fn newest<E>(
+    files: &[Arc<DataFile>],
+    recent: Option<Record>,
+    get: impl Fn(&Table) -> std::result::Result<Option<Record>, E>,
+) -> std::result::Result<Option<Record>, E> {
     let mut best = recent;
     for file in files.iter().rev() {
         let table = file.table();
@@ -117,7 +134,7 @@ pub fn get_from(
         {
             continue;
         }
-        if let Some(record) = table.get(key)? {
+        if let Some(record) = get(table)? {
             if best
                 .as_ref()
                 .is_none_or(|best| record.timestamp > best.timestamp)
@@ -549,12 +566,13 @@ fn read_legacy_file(path: &Path, records: &mut BTreeMap<String, Record>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datastore::folder::CacheSizes;
     use rand::{rngs::StdRng, Rng, SeedableRng};
     use tempfile::{tempdir, TempDir};
 
     /// So few open files that nearly every read has to open one.
     fn folder(dir: &TempDir) -> Folder {
-        Folder::new(dir.path(), 2, 0)
+        Folder::new(dir.path(), 2, CacheSizes::default())
     }
 
     type Model = BTreeMap<String, Record>;

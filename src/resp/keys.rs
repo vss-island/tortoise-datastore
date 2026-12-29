@@ -10,7 +10,7 @@ use super::parser::MAX_COMMAND_BYTES;
 use super::reply::{Failure, Reply};
 use super::run_in_order;
 use super::vectors::VectorCommand;
-use crate::datastore::key_range;
+use crate::datastore::{key_range, Record};
 use crate::limits::MAX_KEYS;
 use crate::{
     Branch, Condition, Edit, Expected, Key, PageLimit, Result, Snapshot, Update, Updated, Value,
@@ -185,21 +185,34 @@ impl KeyCommand {
         }
     }
 
-    /// Whether the answer can be put together from memory in less time than it takes to hand the
-    /// command to another thread. Then it can't hold up other clients.
-    fn is_quick(&self, snapshot: &Snapshot) -> bool {
-        let keys = match self {
-            KeyCommand::Get(key) | KeyCommand::GetVersion(key) => std::slice::from_ref(key),
-            KeyCommand::GetMany(keys) | KeyCommand::CountExisting(keys) => keys,
-            _ => return false,
+    /// The answer and roughly its size, if it can be put together from memory in less time than it
+    /// takes to hand the command to another thread. Then it can't hold up other clients.
+    fn answer_quickly(&self, snapshot: &Snapshot) -> Option<(Reply, usize)> {
+        let mut bytes_left = MAX_QUICK_BYTES;
+        let mut get = |key: &Key| {
+            let record = snapshot.get_quickly(key.as_str(), bytes_left)?;
+            let value = record.as_ref().and_then(|record| record.value.as_ref());
+            bytes_left -= value.map_or(0, |value| value.len());
+            Some(record)
         };
-        keys.len() <= MAX_QUICK_KEYS
-            && keys
-                .iter()
-                .try_fold(0, |bytes, key| {
-                    Some(bytes + snapshot.len_in_memory(key.as_str())?)
-                })
-                .is_some_and(|bytes| bytes <= MAX_QUICK_BYTES)
+        let reply = match self {
+            KeyCommand::Get(key) => get(key)?.and_then(|record| record.value).into(),
+            KeyCommand::GetVersion(key) => get(key)?.map_or(Reply::Null, with_version),
+            KeyCommand::GetMany(keys) if keys.len() <= MAX_QUICK_KEYS => {
+                let value = |key| Some(Reply::from(get(key)?.and_then(|record| record.value)));
+                Reply::List(keys.iter().map(value).collect::<Option<_>>()?)
+            }
+            KeyCommand::CountExisting(keys) if keys.len() <= MAX_QUICK_KEYS => {
+                let mut count = 0;
+                for key in keys {
+                    count += u64::from(get(key)?.is_some());
+                }
+                Reply::Number(count)
+            }
+            _ => return None,
+        };
+        let bytes = MAX_QUICK_BYTES - bytes_left + (self.key_count() + 1) * BYTES_AROUND_VALUE;
+        Some((reply, bytes))
     }
 
     /// Roughly what it takes up in memory.
@@ -552,14 +565,23 @@ type Answered = (Vec<std::result::Result<Reply, Failure>>, Vec<KeyCommand>);
 /// Answers commands that only read, like `read` for each of them but all at the same moment. Ends
 /// once the answers have `enough` bytes. At least one command is answered.
 pub async fn read_first(
-    commands: Vec<KeyCommand>,
+    mut commands: Vec<KeyCommand>,
     enough: usize,
     branch: &Branch,
 ) -> std::result::Result<Answered, Failure> {
     let snapshot = branch.snapshot()?;
-    if commands.iter().all(|command| command.is_quick(&snapshot)) {
-        let never = AtomicBool::new(false);
-        return Ok(answer_first(commands, enough, &snapshot, &never));
+    let (mut answers, mut bytes) = (Vec::new(), 0);
+    while let Some(command) = commands.get(answers.len()).filter(|_| bytes < enough) {
+        let Some((answer, len)) = command.answer_quickly(&snapshot) else {
+            break;
+        };
+        bytes += len;
+        answers.push(Ok(answer));
+    }
+    // The next call goes on with the others, if there are any.
+    if !answers.is_empty() {
+        let left = commands.split_off(answers.len());
+        return Ok((answers, left));
     }
     Ok(run_blocking(move |stop| answer_first(commands, enough, &snapshot, stop)).await?)
 }
@@ -581,6 +603,11 @@ fn answer_first(
     }
     let left = commands.split_off(answers.len());
     (answers, left)
+}
+
+fn with_version(record: Record) -> Reply {
+    let version = record.version();
+    Reply::List(vec![record.value.into(), version.into()])
 }
 
 /// Runs something that reads files or takes long. It is told to stop if the answer isn't awaited
@@ -671,9 +698,8 @@ impl View<'_> {
                 let Some(record) = self.snapshot.get(key.as_str())? else {
                     return Ok(Reply::Null);
                 };
-                let version = record.version();
                 self.count_bytes(record.value.as_ref().map_or(0, |value| value.len()))?;
-                Reply::List(vec![record.value.into(), version.into()])
+                with_version(record)
             }
             KeyCommand::Scan {
                 start,
