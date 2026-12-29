@@ -81,7 +81,7 @@ Any other command or option is an error, never ignored. Keys must be UTF-8 text 
 | `BRANCH.DROP name` | `OK`. |
 | `TOKEN.CREATE branch READ \| WRITE [EXPIRESIN seconds]` | The token and what it allows. |
 | `TOKEN.LIST`, `TOKEN.REVOKE id` | The tokens without their secrets, and 1, or 0 if there is no such token. |
-| `BACKUP.CREATE`, `BACKUP.LIST` | The new backup once it is complete, and the names of all. |
+| `BACKUP.CREATE`, `BACKUP.LIST` | The new backup once it is complete, with its size and how much of that is new, and the names of all. |
 
 A page ends once its keys and values reach 4 MiB, so it can hold fewer items than `LIMIT`, which is 100 by default and at most 1,000, even if more follow. The key for the next page is null only on the last one.
 
@@ -346,7 +346,11 @@ redis-cli -p 8089 BACKUP.CREATE
 
 It copies the whole store, with all branches, as it is at that moment. The answer comes once the copy is complete and has been read back, and has the name of its folder. That can take longer than some clients wait for an answer by default. `BACKUP.LIST` lists the complete backups, oldest first. With [tokens](#limit-access) on, making a backup needs one that can write to `*`, and listing them one that can read it.
 
-Reads and writes go on during a backup. Each backup is a full copy and takes as much room as the store. The server makes one at a time and never deletes any, so remove old ones yourself. To make them regularly, run the command from cron or a similar tool. A folder that ends in `.partial` belongs to a backup that is running, or that was interrupted by a crash and can be deleted. Stopping the server cancels a backup that takes longer than the other commands in progress may take, and removes its folder.
+Reads and writes go on during a backup. Each backup is complete on its own. Data files that the backup before has too are stored only once, as hard links, so a backup takes little room if little has changed. `new_bytes` in the answer says how much. The server makes one at a time and never deletes any, so remove old ones yourself, in any order. If the file system has no hard links, each backup takes as much room as the store.
+
+Backups that share a file also share its damage. The server compares each file with the store before it shares it, so a new backup is always good, but keep a copy of some backups on another machine. Most tools for that copy a backup in full, and `rsync -H` keeps what several have in common.
+
+To make them regularly, run the command from cron or a similar tool. A folder that ends in `.partial` belongs to a backup that is running, or that was interrupted by a crash and can be deleted. Stopping the server cancels a backup that takes longer than the other commands in progress may take, and removes its folder.
 
 A backup is a data folder of its own. To restore one:
 
@@ -366,7 +370,7 @@ Access tokens are not part of a backup, because restoring them could bring back 
 The log, `wal.log`, and the data files have checksums, so damage is reported and never returned as data.
 
 - **Interrupted write:** after a crash or a power loss, the end of the log can hold a write that was never confirmed. The server drops it and starts normally. If it can't rule out damage to a confirmed write, it logs a warning and keeps a copy of the log as `wal.damaged.1`.
-- **Damaged log:** if anything before the last write is damaged, the server doesn't start, because confirmed changes are missing. [Restore a backup](#back-up-and-restore) if you have one. Otherwise start the server once with `TORTOISE_RECOVER=1`. It skips the damaged parts, logs what it skipped, and keeps the original log as `wal.damaged.1` and data files that it can't place as `sst/N.sst.unused`. The state at the start of the log is stored in parts too, so damage there usually costs only the changes in that part. If the part with the list of data files or with the `main` branch is damaged, or a data file is missing, only a backup helps.
+- **Damaged log:** if anything before the last write is damaged, the server doesn't start, because confirmed changes are missing. [Restore a backup](#back-up-and-restore) if you have one. Otherwise start the server once with `TORTOISE_RECOVER=1`. It skips the damaged parts, logs what it skipped, lets no [branch](#branches) expire any more, because the damaged parts may have given it more time, and keeps the original log as `wal.damaged.1` and data files that it can't place as `sst/N.sst.unused`. The state at the start of the log is stored in parts too, so damage there usually costs only the changes in that part. If the part with the list of data files or with the `main` branch is damaged, or a data file is missing, only a backup helps.
 - **Damaged data file:** the server doesn't start if it can't open a file. If only some records in it are damaged, reading those is a `FAILED` error.
 
 ## Upgrade from an earlier version

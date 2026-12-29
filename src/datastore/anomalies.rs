@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::{Bound, RangeBounds};
 use std::path::Path;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ use super::table;
 use super::update::Edit;
 use super::{BranchName, Expected, LsmEngine, Merged, OnConflict, Options, Update, Updated, Value};
 use crate::error::DatastoreError;
-use crate::Result;
+use crate::{check_store, Result};
 
 const TINY: Options = Options {
     max_recent_records: 4,
@@ -613,15 +613,26 @@ async fn a_backup_is_whole_or_not_there_whatever_fails() {
     let (engine, model) = finished_store(store.path(), 7).await;
     let mut failed = 0;
     for failures in [Failures::Once, Failures::FromThenOn, Failures::Full] {
+        // How many in a row had nothing to fail any more. Both kinds have to get there.
+        let mut done = 0;
         for operation in 0.. {
             let backups = tempdir().unwrap();
+            // Every other time there is one before, which has the same data files.
+            let before = backups.path().join("a");
+            if operation % 2 == 1 {
+                engine.backup(&before).await.unwrap();
+            }
             let disk = Disk::watch(backups.path());
             disk.fail_after(operation, failures);
             let to = backups.path().join("b");
-            let made = engine.backup(&to).await;
+            let cancelled = AtomicBool::new(false);
+            let made = engine.backup_blocking(&to, Some(&before), &cancelled);
             let context = format!("{failures:?} at {operation}: {}", disk.first_failure());
             let is_done = disk.repair() == 0;
             drop(disk);
+            if operation % 2 == 1 {
+                check_store(&before).unwrap();
+            }
             if made.is_ok() {
                 check_left(&to, &[&model], &context).await;
             } else {
@@ -633,10 +644,11 @@ async fn a_backup_is_whole_or_not_there_whatever_fails() {
                 );
                 if failures == Failures::Full {
                     let left = fs::read_dir(backups.path()).unwrap().count();
-                    assert_eq!(left, 0, "{context}: takes up space");
+                    assert_eq!(left, operation % 2, "{context}: takes up space");
                 }
             }
-            if is_done {
+            done = if is_done { done + 1 } else { 0 };
+            if done == 2 {
                 break;
             }
         }
@@ -652,20 +664,30 @@ async fn a_backup_is_whole_or_not_there_after_a_power_loss() {
     let (engine, model) = finished_store(store.path(), 7).await;
     let backups = tempdir().unwrap();
     let disk = Disk::watch(backups.path());
-    engine.backup(backups.path().join("b")).await.unwrap();
+    engine.backup(backups.path().join("a")).await.unwrap();
+    let after_first = disk.events();
+    let (to, before) = (backups.path().join("b"), backups.path().join("a"));
+    let made = engine.backup_blocking(&to, Some(&before), &AtomicBool::new(false));
+    let (checked, new) = made.unwrap();
+    assert!(new < checked.bytes, "shares nothing");
     let mut rng = StdRng::seed_from_u64(1);
     let mut whole = 0;
     for events in 0..=disk.events() {
         for damage in 0..5 {
             let left = tempdir().unwrap();
             disk.lose_power(events, (damage > 0).then_some(&mut rng), left.path());
-            let copy = left.path().join("b");
             let context = format!("power loss {damage} after {events}");
-            if copy.exists() {
-                check_left(&copy, &[&model], &context).await;
-                whole += 1;
+            for (name, complete) in [("a", after_first), ("b", disk.events())] {
+                let copy = left.path().join(name);
+                if copy.exists() {
+                    check_left(&copy, &[&model], &context).await;
+                    whole += 1;
+                }
+                assert!(
+                    events < complete || copy.exists(),
+                    "{context}: {name} is lost"
+                );
             }
-            assert!(events < disk.events() || copy.exists(), "{context}: lost");
         }
     }
     assert!(whole >= 5);
