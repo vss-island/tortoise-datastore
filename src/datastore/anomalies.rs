@@ -603,7 +603,7 @@ async fn finished_store(dir: &Path, seed: u64) -> (LsmEngine, Model) {
         }
     }
     engine.settle().await;
-    assert!(data_files(dir) > 1);
+    assert!(data_files(dir) > 0);
     (engine, models[steps.len()].clone())
 }
 
@@ -673,11 +673,12 @@ async fn a_backup_is_whole_or_not_there_after_a_power_loss() {
 
 #[tokio::test]
 async fn reads_can_start_and_end_at_any_key() {
-    let mut compared = 0;
+    let (mut compared, mut files) = (0, 0);
     for seed in 0..10 {
         let dir = tempdir().unwrap();
         let _disk = Disk::watch(dir.path());
         let (engine, model) = finished_store(dir.path(), seed).await;
+        files += data_files(dir.path());
         // Also before the first key, and after the last one.
         let keys: Vec<String> = (0..=KEYS).map(|i| format!("k{i:02}")).collect();
         let keys = [&["a".to_string()], &keys[..]].concat();
@@ -707,6 +708,8 @@ async fn reads_can_start_and_end_at_any_key() {
         }
     }
     assert!(compared > 20, "only {compared} changes");
+    // In a single store, merges can have left only one. That depends on their timing.
+    assert!(files > 50, "only {files} data files");
 }
 
 /// The same script has to end the same, whichever ways there are to save time, and without any.
