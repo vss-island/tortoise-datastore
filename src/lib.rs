@@ -14,9 +14,10 @@ pub use auth::{Access, AccessControl, AccessError, Caller, Scope};
 pub use backups::BackupFolder;
 pub use datastore::{
     check_store, first_page, Attributes, Branch, BranchInfo, BranchName, Change, Checked, Conflict,
-    Definition, Distance, Edit, Element, Expected, Filter, Hit, Key, KeyVersion, LsmEngine, Merged,
-    Nearest, OnConflict, Operations, Options, Page, PageLimit, ReservedKey, SetName, Shape,
-    Snapshot, Update, Updated, Value, Vector, VectorSet, Version,
+    Definition, Distance, Edit, Element, Expected, Feed, FileStamp, FileToSend, Filter, Follower,
+    Held, Hit, Key, KeyVersion, LsmEngine, Merged, Nearest, OnConflict, Operations, Options, Page,
+    PageLimit, Part, ReservedKey, SavedBatch, SetName, Shape, Snapshot, Update, Updated, Value,
+    Vector, VectorSet, Version,
 };
 pub use error::Result;
 pub use limits::Limits;

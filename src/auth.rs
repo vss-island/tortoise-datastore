@@ -17,11 +17,12 @@ use actix_web::{
     web, FromRequest, HttpRequest, HttpResponse, ResponseError,
 };
 use futures_util::future::join_all;
-use openssl::{memcmp, rand::rand_bytes, sha::sha256};
+use openssl::{memcmp, sha::sha256};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, MutexGuard, OwnedRwLockReadGuard};
 use tracing::{error, info};
 
+use crate::datastore::{hex, random_hex};
 use crate::error::{DatastoreError, Result};
 use crate::{Branch, BranchName, LsmEngine};
 
@@ -643,16 +644,6 @@ pub(crate) fn expiry(seconds: u64) -> Result<u64> {
     // Clients get it as a signed number.
     at.filter(|at| seconds > 0 && i64::try_from(*at).is_ok())
         .ok_or(DatastoreError::Lifetime)
-}
-
-fn random_hex(len: usize) -> Result<String> {
-    let mut bytes = vec![0; len];
-    rand_bytes(&mut bytes).map_err(|e| DatastoreError::Random(e.to_string()))?;
-    Ok(hex(&bytes))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn now() -> u64 {

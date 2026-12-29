@@ -13,10 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use tempfile::{tempdir, TempDir};
 
 use super::disk::{Disk, Failures};
+use super::follow::tests::{connect, take, take_state, MANY};
+use super::follow::{Feed, Follower};
 use super::table;
 use super::update::Edit;
 use super::{BranchName, Expected, LsmEngine, Merged, OnConflict, Options, Update, Updated, Value};
@@ -569,8 +572,205 @@ lose_power_anywhere! {
     survives_a_power_loss_anywhere_in_an_old_store: Start::Oldest, 3;
 }
 
+/// A store that runs a script, and a copy that follows it on a disk that fails.
+struct Copying<'a> {
+    dir: &'a Path,
+    leader: LsmEngine,
+    follower: Option<Follower>,
+    feed: Option<Feed>,
+}
+
+impl Copying<'_> {
+    /// Gets the copy up to date, whatever state it is in.
+    async fn catch_up(&mut self) -> Result<()> {
+        if self.follower.is_none() {
+            self.feed = None;
+            self.follower = Some(Follower::open(self.dir, TINY)?);
+        }
+        let follower = self.follower.as_mut().unwrap();
+        let caught_up = async {
+            let feed = match &mut self.feed {
+                Some(feed) => feed,
+                none => {
+                    let mut feed = connect(&self.leader, follower, MANY).await?;
+                    take_state(&mut feed, follower).await?;
+                    none.insert(feed)
+                }
+            };
+            while let Some(part) = feed.next().now_or_never() {
+                take(follower, part?.expect("the leader is there"))?;
+            }
+            Ok(())
+        };
+        let caught_up = caught_up.await;
+        if caught_up.is_err() {
+            self.feed = None;
+            // As a server would have to.
+            if !follower.engine().is_writable() {
+                self.follower = None;
+            }
+        }
+        caught_up
+    }
+}
+
+/// Runs the script. Calls `caught_up` with how many steps are done after each try to get the copy
+/// up to date, which a part of the script does without.
+async fn run_with_copy<'a>(
+    leader: &Path,
+    dir: &'a Path,
+    steps: &[Step],
+    mut caught_up: impl AsyncFnMut(usize, &Copying, Result<()>),
+) -> Copying<'a> {
+    let mut copying = Copying {
+        dir,
+        leader: LsmEngine::open_with(leader, TINY).unwrap(),
+        follower: None,
+        feed: None,
+    };
+    for (i, step) in steps.iter().enumerate() {
+        if let Step::Reopen = step {
+            copying.feed = None;
+            drop(copying.leader);
+            copying.leader = LsmEngine::open_with(leader, TINY).unwrap();
+        } else {
+            step.run(&copying.leader).await.unwrap();
+        }
+        copying.leader.settle().await;
+        match i * 10 / steps.len() {
+            // Misses these, and then gets a new state while it has files from before.
+            3..=6 => copying.feed = None,
+            8 => copying.follower = None,
+            _ => {
+                let result = copying.catch_up().await;
+                caught_up(i + 1, &copying, result).await;
+            }
+        }
+    }
+    copying
+}
+
+async fn fail_each_operation_of_a_copy(seed: u64, steps: usize, failures: Failures) {
+    let (steps, models) = script(seed, steps, first_model());
+    let mut runs = 0;
+    for operation in 0.. {
+        let (store, dir) = (tempdir().unwrap(), tempdir().unwrap());
+        // Only so that it doesn't wait for the real disk.
+        let _fast = Disk::watch(store.path());
+        let disk = Disk::watch(dir.path());
+        disk.fail_after(operation, failures);
+        let context = format!("copy, seed {seed}, {failures:?} at {operation}");
+        let mut confirmed = 0;
+        let check = async |done: usize, copying: &Copying, result: Result<()>| {
+            if result.is_ok() {
+                confirmed = done;
+            }
+            let Some(follower) = &copying.follower else {
+                return;
+            };
+            if disk.failed() == 0 && !done.is_multiple_of(5) {
+                return;
+            }
+            if let Ok(found) = read_all(follower.engine()).await {
+                assert!(models[confirmed..=done].contains(&found), "{context}");
+            }
+        };
+        let mut copying = run_with_copy(store.path(), dir.path(), &steps, check).await;
+        let context = format!("{context} ({})", disk.first_failure());
+        let failed = disk.repair();
+        let mut result = copying.catch_up().await;
+        if result.is_err() {
+            // The log has failed, so this was the restart.
+            result = copying.catch_up().await;
+        }
+        result.unwrap_or_else(|e| panic!("{context}: does not recover: {e}"));
+        let last = &models[steps.len()];
+        let follower = copying.follower.take().unwrap();
+        assert_eq!(
+            read_all(follower.engine()).await.unwrap(),
+            *last,
+            "{context}"
+        );
+        drop((follower, disk));
+        check_left(dir.path(), &[last], &context).await;
+        runs += 1;
+        if failed == 0 {
+            break;
+        }
+    }
+    println!("copy, seed {seed}, {failures:?}: {runs} runs");
+    assert!(runs > 100, "only {runs} operations");
+}
+
+async fn lose_power_anywhere_in_a_copy(seed: u64, steps: usize) {
+    let (steps, models) = script(seed, steps, first_model());
+    let (store, dir) = (tempdir().unwrap(), tempdir().unwrap());
+    let _fast = Disk::watch(store.path());
+    let disk = Disk::watch(dir.path());
+    // How much had happened when the copy was up to date with this many steps.
+    let mut times = vec![(0, 0)];
+    let note = async |done: usize, _: &Copying, result: Result<()>| {
+        result.unwrap();
+        times.push((disk.events(), done));
+    };
+    let mut copying = run_with_copy(store.path(), dir.path(), &steps, note).await;
+    copying.follower = None;
+    let mut rng = StdRng::seed_from_u64(seed);
+    for events in 0..=disk.events() {
+        let before = times.iter().rfind(|(at, _)| *at <= events).unwrap().1;
+        let after = times.iter().find(|(at, _)| *at >= events);
+        let after = after.map_or(steps.len(), |(_, done)| *done);
+        let allowed: Vec<&Model> = models[before..=after.max(before)].iter().collect();
+        for damage in 0..3 {
+            let left = tempdir().unwrap();
+            let context = format!("copy, seed {seed}, power loss {damage} after {events}");
+            disk.lose_power(events, (damage > 0).then_some(&mut rng), left.path());
+            if (events + damage) % 2 > 0 {
+                // It takes over.
+                check_left(left.path(), &allowed, &context).await;
+                continue;
+            }
+            let _fast = Disk::watch(left.path());
+            let follower = Follower::open(left.path(), TINY)
+                .unwrap_or_else(|e| panic!("{context}: {e}\n{}", keep(left.path())));
+            let found = read_all(follower.engine()).await.unwrap();
+            assert!(allowed.contains(&&found), "{context}: {found:#?}");
+            let mut again = Copying {
+                dir: left.path(),
+                leader: copying.leader.clone(),
+                follower: Some(follower),
+                feed: None,
+            };
+            let caught_up = again.catch_up().await;
+            caught_up.unwrap_or_else(|e| panic!("{context}: {e}\n{}", keep(left.path())));
+            let found = read_all(again.follower.unwrap().engine()).await.unwrap();
+            assert_eq!(found, models[steps.len()], "{context}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_survives_one_failure_anywhere() {
+    fail_each_operation_of_a_copy(11, 30, Failures::Once).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_survives_a_disk_that_breaks_anywhere() {
+    fail_each_operation_of_a_copy(12, 30, Failures::FromThenOn).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_survives_a_disk_that_fills_up_anywhere() {
+    fail_each_operation_of_a_copy(21, 40, Failures::Full).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_survives_a_power_loss_anywhere() {
+    lose_power_anywhere_in_a_copy(14, 40).await;
+}
+
 /// The same with new scripts each time, for as long as `TORTOISE_SOAK_SECONDS` says.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes long, see docs/testing.md"]
 async fn soak_anomalies() {
     let setting = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().unwrap());
@@ -579,12 +779,18 @@ async fn soak_anomalies() {
     let mut seed = setting("TORTOISE_SOAK_SEED").unwrap_or(now % 1_000_000_000);
     let deadline = Instant::now() + length;
     while Instant::now() < deadline {
-        let start = [Start::Empty, Start::Empty, Start::Oldest][seed as usize % 3];
-        match seed % 4 {
+        let start = [Start::Empty, Start::Empty, Start::Oldest][seed as usize / 6 % 3];
+        match seed % 6 {
             0 => fail_each_operation(start, seed, 30, Failures::Once).await,
             1 => fail_each_operation(start, seed, 30, Failures::FromThenOn).await,
             2 => fail_each_operation(start, seed, 30, Failures::Full).await,
-            _ => lose_power_anywhere(start, seed, 60).await,
+            3 => lose_power_anywhere(start, seed, 60).await,
+            4 => {
+                let failures = [Failures::Once, Failures::FromThenOn, Failures::Full];
+                let failures = failures[seed as usize / 6 % 3];
+                fail_each_operation_of_a_copy(seed, 30, failures).await
+            }
+            _ => lose_power_anywhere_in_a_copy(seed, 40).await,
         }
         seed += 1;
     }

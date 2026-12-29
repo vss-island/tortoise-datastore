@@ -43,7 +43,7 @@ Not covered:
 ## When you change something
 
 - **Disk operations in the engine** must go through `super::disk`, not `std::fs`. Otherwise the failure tests don't see them. Tests that only look at files can use `std::fs`.
-- **A new kind of change** needs a step in `anomalies.rs` and one in `tests/stress`.
+- **A new kind of change** needs a step in `anomalies.rs` and one in `tests/stress`. The tests of copies in `follow.rs` and `anomalies.rs` run the same steps, so they cover it too.
 - **A new command** needs a line in `tests/redis.rs` if Redis has it too.
 - **A new shortcut**, which skips work that can't change the answer, needs to be switched off by `takes_shortcuts()`.
 - **A fixed bug** needs a test that fails without the fix. If a fuzzer found it, put the input in `tests/fuzz`.

@@ -13,7 +13,9 @@ use tracing::{error, info, warn};
 use super::backup::{self, Checked};
 use super::branches::{size, BranchData, BranchInfo, Branches, Change, Flushed, State};
 use super::disk::{self as fs, File};
-use super::folder::{Folder, OpenFiles};
+use super::folder::Folder;
+use super::follow::{self, Feed, FeedReceiver, FeedSender, Held, SavedBatch};
+use super::history::History;
 use super::ids::{BranchId, FileId};
 use super::key::Key;
 use super::merge::MergePlan;
@@ -22,8 +24,8 @@ use super::name::BranchName;
 use super::page::{first_page, Page, PageLimit};
 use super::table::Table;
 use super::tables::{
-    clear_unused_files, has_guard, is_stale, merge_files, open_unbranched, remove_temporary_files,
-    write_guard, write_table, DataFile,
+    clear_unused_files, has_data_files, has_guard, is_stale, merge_files, open_unbranched,
+    remove_temporary_files, write_guard, write_table, DataFile,
 };
 use super::update::{Edit, KeyVersion, Update, Updated};
 use super::vectors::{self, Definition, Hit, Nearest, SetName, VectorSet};
@@ -89,7 +91,9 @@ pub struct LsmEngine {
     writer: Arc<WriterHandle>,
     branches: Arc<RwLock<Branches>>,
     metrics: Arc<EngineMetrics>,
-    open_files: Arc<OpenFiles>,
+    folder: Folder,
+    /// All changes come from another server.
+    follows: bool,
 }
 
 /// One branch of the store, found by its name each time it is used.
@@ -238,6 +242,19 @@ enum Command {
         now: u64,
         answer: Answer<bool>,
     },
+    /// Sends all changes from here on, after what is answered.
+    Feed {
+        max_queued: u64,
+        answer: Answer<(History, Branches, FeedReceiver)>,
+    },
+    /// The next batch of the store that this one follows.
+    Apply {
+        batch: SavedBatch,
+        entries: Vec<Entry>,
+        answer: Answer<()>,
+    },
+    /// The state of the store that this one follows, which is not a few batches ahead but any.
+    Reset(Box<Branches>, Answer<()>),
     /// A merge of data files has ended.
     Compacted {
         branch: BranchId,
@@ -259,8 +276,19 @@ impl LsmEngine {
         LsmEngine::open_with(path, Options::default())
     }
 
+    /// If this was the copy of another store, it is a store of its own from here on.
     pub fn open_with(path: impl Into<PathBuf>, options: Options) -> Result<LsmEngine> {
-        let path = path.into();
+        LsmEngine::open_as(path.into(), options, false)
+    }
+
+    /// For `Follower`, which also needs the folder.
+    pub(super) fn open_follower(path: &Path, options: Options) -> Result<(LsmEngine, Folder)> {
+        let engine = LsmEngine::open_as(path.to_path_buf(), options, true)?;
+        let folder = engine.folder.clone();
+        Ok((engine, folder))
+    }
+
+    fn open_as(path: PathBuf, options: Options, follows: bool) -> Result<LsmEngine> {
         let dir = path.join("sst");
         fs::create_dir_all(&dir)?;
         sync_parent_dir(&dir)?;
@@ -271,8 +299,26 @@ impl LsmEngine {
         // Takes the lock above first, because this can repair the log, and another engine may
         // still be appending to it.
         let log = path.join("wal.log");
+        let mut history = History::read(&path)?;
+        if follows && !history.as_ref().is_some_and(|history| history.follows) {
+            if history.is_some() || log.exists() || has_data_files(&dir)? {
+                return Err(DatastoreError::OwnData);
+            }
+            // Before the log, so that this start can be tried again if it is interrupted.
+            let new = History {
+                name: None,
+                follows: true,
+            };
+            new.save(&path)?;
+            history = Some(new);
+        }
         let folder = Folder::new(&dir, options.max_open_files, options.max_vector_bytes);
         let replay = |contents: Contents, entries: Entries| {
+            if contents.damaged {
+                // Its copies may still have the changes that are missing here, so they must not
+                // take over what is left.
+                History::forget(&path)?;
+            }
             if !contents.without_branches {
                 let branches = Branches::load(&folder, entries, contents.damaged)?;
                 branches.open_files()?;
@@ -291,7 +337,8 @@ impl LsmEngine {
             }
             Ok(branches)
         };
-        let (mut wal, contents, mut branches) = Wal::open(&log, options.recover, replay)?;
+        let (mut wal, contents, mut branches) =
+            Wal::open(&log, options.recover && !follows, replay)?;
         if !contents.without_branches {
             let highest = clear_unused_files(&dir, |id| branches.uses_file(id), contents.damaged)?;
             if let Some(highest) = highest {
@@ -306,7 +353,15 @@ impl LsmEngine {
         }
         info!("Opened {} branches", branches.ids().count());
         branches.take_unused();
-        LsmEngine::start(folder, wal, branches, options, Some(lock))
+        if contents.damaged {
+            history = None;
+        }
+        if history.as_ref().is_some_and(|history| history.follows) && !follows {
+            info!("{} is not a copy of another store any more", path.display());
+            History::forget(&path)?;
+            history = None;
+        }
+        LsmEngine::start(folder, wal, branches, options, Some(lock), history)
     }
 
     fn start(
@@ -315,13 +370,15 @@ impl LsmEngine {
         branches: Branches,
         options: Options,
         lock: Option<File>,
+        history: Option<History>,
     ) -> Result<LsmEngine> {
         let (commands, queue) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(RwLock::new(branches.clone()));
         let metrics = Arc::new(EngineMetrics::default());
         metrics.log_changed(&wal);
-        let open_files = folder.open_files.clone();
+        let follows = history.as_ref().is_some_and(|history| history.follows);
+        let engine_folder = folder.clone();
         let writer = Writer {
             metrics: metrics.clone(),
             folder,
@@ -344,6 +401,9 @@ impl LsmEngine {
             waiting: VecDeque::new(),
             commands: commands.clone(),
             stop: stop.clone(),
+            follows,
+            history,
+            feeds: Vec::new(),
             #[cfg(test)]
             settling: Vec::new(),
         };
@@ -359,7 +419,8 @@ impl LsmEngine {
             }),
             branches: shared,
             metrics,
-            open_files,
+            folder: engine_folder,
+            follows,
         })
     }
 
@@ -386,6 +447,42 @@ impl LsmEngine {
         let branches = self.branches.read().unwrap();
         let expired = branches.expired(now).take(limit);
         expired.map(|branch| branch.name.clone()).collect()
+    }
+
+    /// Everything that a `Follower` with these files needs to become a copy of this store and to
+    /// stay one. Changes that it has not taken yet are kept in memory, up to about `max_queued`
+    /// bytes. If there are more, the feed ends.
+    pub async fn feed(&self, held: Held, max_queued: u64) -> Result<Feed> {
+        let feed = |answer| Command::Feed { max_queued, answer };
+        let (history, state, receiver) = self.send(feed).await?;
+        let name = history.name.ok_or(DatastoreError::OtherHistory)?;
+        Feed::new(name, state, receiver, held)
+    }
+
+    pub(super) fn state(&self) -> Branches {
+        self.branches.read().unwrap().clone()
+    }
+
+    /// Makes this the state of the store. Waits for it, so not for async code.
+    pub(super) fn replace_state(&self, state: Branches) -> Result<()> {
+        self.send_blocking(|answer| Command::Reset(Box::new(state), answer))
+    }
+
+    /// The same for a batch of changes.
+    pub(super) fn apply_batch(&self, batch: SavedBatch, entries: Vec<Entry>) -> Result<()> {
+        self.send_blocking(|answer| Command::Apply {
+            batch,
+            entries,
+            answer,
+        })
+    }
+
+    fn send_blocking<T>(&self, command: impl FnOnce(Answer<T>) -> Command) -> Result<T> {
+        let stopped = || DatastoreError::WriteFailed("the log writer has stopped".to_string());
+        let (answer, result) = oneshot::channel();
+        let sent = self.writer.commands.send(command(answer));
+        sent.map_err(|_| stopped())?;
+        result.blocking_recv().map_err(|_| stopped())?
     }
 
     /// Copies the store as it is now, with all branches, to the new folder `to`. Reads and
@@ -422,7 +519,7 @@ impl LsmEngine {
     /// Numbers about the store, for Prometheus.
     pub fn metrics(&self) -> Vec<prometheus::proto::MetricFamily> {
         let branches = self.branches.read().unwrap().clone();
-        let vectors = &self.open_files.parts;
+        let vectors = &self.folder.open_files.parts;
         self.metrics.collect(&branches, vectors, self.is_writable())
     }
 
@@ -454,6 +551,9 @@ impl LsmEngine {
     }
 
     async fn send<T>(&self, command: impl FnOnce(Answer<T>) -> Command) -> Result<T> {
+        if self.follows {
+            return Err(DatastoreError::Follower);
+        }
         let stopped = || DatastoreError::WriteFailed("the log writer has stopped".to_string());
         let (answer, result) = oneshot::channel();
         self.writer
@@ -473,7 +573,7 @@ impl LsmEngine {
         let options = Options::default();
         let folder = Folder::new(&dir, options.max_open_files, options.max_vector_bytes);
         let branches = Branches::new(&folder);
-        LsmEngine::start(folder, wal, branches, options, None).unwrap()
+        LsmEngine::start(folder, wal, branches, options, None, None).unwrap()
     }
 
     #[cfg(test)]
@@ -705,6 +805,8 @@ struct Batch {
     refreshed: Vec<BranchId>,
     /// Parents of branches that let go of files. Only these branches may have kept them apart.
     released: Vec<BranchId>,
+    /// Data files that the lines name for the first time.
+    new_files: Vec<Arc<DataFile>>,
 }
 
 impl Batch {
@@ -719,6 +821,26 @@ impl Batch {
         }) {
             self.released.push(branch.parent);
         }
+    }
+
+    /// Announces a new file, before the entry that puts it in a branch is added.
+    fn add_file(&mut self, file: Arc<DataFile>) {
+        self.branches.add_file(file.clone());
+        self.new_files.push(file);
+    }
+
+    /// Adds a batch of the store that this one follows, or nothing of it.
+    fn add_batch(&mut self, saved: SavedBatch, entries: Vec<Entry>) -> Result<()> {
+        let mut branches = self.branches.clone();
+        for file in &saved.files {
+            branches.add_file(file.clone());
+        }
+        for entry in entries {
+            branches.apply(entry)?;
+        }
+        self.branches = branches;
+        self.lines.extend(saved.lines);
+        Ok(())
     }
 
     fn add(&mut self, entry: Entry) -> Result<()> {
@@ -793,6 +915,11 @@ struct Writer {
     not_worth_merging: HashSet<Vec<FileId>>,
     commands: mpsc::UnboundedSender<Command>,
     stop: Arc<AtomicBool>,
+    /// All changes come from another server, data files included.
+    follows: bool,
+    history: Option<History>,
+    /// The servers that follow this one.
+    feeds: Vec<FeedSender>,
     #[cfg(test)]
     settling: Vec<oneshot::Sender<()>>,
 }
@@ -893,10 +1020,14 @@ impl Writer {
         let mut batch = self.new_batch();
         let mut flushed = None;
         let mut rewritten = false;
+        let mut feeds = Vec::new();
+        let mut reset = None;
         for command in commands {
             match command {
                 Command::Flushed(file) => flushed = Some(file),
                 Command::Rewritten => rewritten = true,
+                Command::Feed { max_queued, answer } => feeds.push((max_queued, answer)),
+                Command::Reset(state, answer) => reset = Some((state, answer)),
                 command => self.run_command(command, &mut batch),
             }
         }
@@ -916,6 +1047,12 @@ impl Writer {
             if let Some(flushing) = &mut self.flushing {
                 flushing.is_obsolete |= refreshed.contains(&flushing.branch);
             }
+        }
+        if let Some((state, answer)) = reset {
+            let _ = answer.send(self.reset(*state));
+        }
+        for (max_queued, answer) in feeds {
+            let _ = answer.send(self.start_feed(max_queued));
         }
         // It may be done already, if writes had to wait for it.
         if self.flushing.as_ref().map(|flushing| flushing.file) == flushed {
@@ -952,6 +1089,33 @@ impl Writer {
         }
     }
 
+    /// What is committed from here on goes to the feed, too.
+    fn start_feed(&mut self, max_queued: u64) -> Result<(History, Branches, FeedReceiver)> {
+        let history = match &self.history {
+            Some(history) => history.clone(),
+            None => {
+                let new = History::random()?;
+                new.save(self.folder.path.parent().unwrap_or(Path::new(".")))?;
+                self.history.insert(new).clone()
+            }
+        };
+        let (sender, receiver) = FeedSender::new(max_queued);
+        self.feeds.push(sender);
+        Ok((history, self.branches.clone(), receiver))
+    }
+
+    /// Takes over another state of the store that this one follows.
+    fn reset(&mut self, state: Branches) -> Result<()> {
+        // Else its log, with the state from before, would replace the one written here.
+        self.finish_rewrite();
+        self.wal.replace(state.save(u64::MAX)?)?;
+        self.saved_len = self.wal.len();
+        let old = std::mem::replace(&mut self.branches, state);
+        *self.shared.write().unwrap() = self.branches.clone();
+        follow::delete_unused(&old, &self.branches);
+        Ok(())
+    }
+
     fn new_batch(&self) -> Batch {
         Batch {
             branches: self.branches.clone(),
@@ -966,6 +1130,7 @@ impl Writer {
             touched: Vec::new(),
             refreshed: Vec::new(),
             released: Vec::new(),
+            new_files: Vec::new(),
         }
     }
 
@@ -1059,7 +1224,7 @@ impl Writer {
                     Ok(Some(file)) if !batch.branches.has_run(&inputs) => file.delete(),
                     Ok(Some(file)) => {
                         let with = file.id;
-                        batch.branches.add_file(Arc::new(file));
+                        batch.add_file(Arc::new(file));
                         let entry = Entry::Replace {
                             files: inputs,
                             with,
@@ -1083,7 +1248,19 @@ impl Writer {
                     }
                 }
             }
-            Command::Flushed(_) | Command::Rewritten | Command::Stop => {}
+            Command::Apply {
+                batch: saved,
+                entries,
+                answer,
+            } => {
+                let outcome = batch.add_batch(saved, entries);
+                batch.answer(answer, outcome.map(|_| ((), None)));
+            }
+            Command::Flushed(_)
+            | Command::Rewritten
+            | Command::Feed { .. }
+            | Command::Reset(..)
+            | Command::Stop => {}
             #[cfg(test)]
             Command::Settle(answer) => self.settling.push(answer),
         }
@@ -1114,6 +1291,13 @@ impl Writer {
             self.branches = batch.branches;
             let old = std::mem::replace(&mut *self.shared.write().unwrap(), self.branches.clone());
             drop(old);
+            if !self.feeds.is_empty() {
+                let saved = Arc::new(SavedBatch {
+                    lines: batch.lines,
+                    files: batch.new_files,
+                });
+                self.feeds.retain(|feed| feed.send(&saved));
+            }
             // The log no longer mentions these, and it is synced.
             for file in unused {
                 file.delete();
@@ -1284,7 +1468,7 @@ impl Writer {
     /// Starts writing recent records of a branch to a data file, if that is due and no other
     /// file is being written. Changes go on meanwhile.
     fn start_flush(&mut self) {
-        while self.flushing.is_none() && self.flush_pause == 0 {
+        while !self.follows && self.flushing.is_none() && self.flush_pause == 0 {
             let Some((id, what)) = self.next_flush() else {
                 return;
             };
@@ -1358,7 +1542,7 @@ impl Writer {
             file: file.id,
             newer: branch.state.written_since(&flushing.state),
         };
-        batch.branches.add_file(Arc::new(file));
+        batch.add_file(Arc::new(file));
         if let Err(e) = batch.add(entry).and_then(|_| self.commit(batch)) {
             return self.flush_failed(id, e);
         }
@@ -1395,7 +1579,7 @@ impl Writer {
             file: file.id,
             differences: after.map_or(0, |after| after.differences),
         };
-        batch.branches.add_file(Arc::new(file));
+        batch.add_file(Arc::new(file));
         if let Err(e) = batch.add(entry).and_then(|_| self.commit(batch)) {
             return self.flush_failed(id, e);
         }
@@ -1421,7 +1605,7 @@ impl Writer {
 
     /// Starts merging data files if that is due and no merge is running.
     fn start_merge(&mut self) {
-        while self.merging.is_none() && !self.stop.load(SeqCst) {
+        while !self.follows && self.merging.is_none() && !self.stop.load(SeqCst) {
             let Some(branch) = self.check_for_merges.pop_first() else {
                 return;
             };
@@ -1710,7 +1894,7 @@ fn next_timestamp(current: Option<&Record>) -> u128 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::datastore::{Expected, Version};
     use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
@@ -2284,7 +2468,7 @@ mod tests {
         assert_eq!(read(&engine, "deleted").await.as_deref(), Some("back"));
     }
 
-    const SMALL: Options = Options {
+    pub const SMALL: Options = Options {
         max_recent_records: 20,
         max_recent_bytes: 2_000,
         max_recent_memory: 20_000,
@@ -2296,10 +2480,10 @@ mod tests {
         recover: false,
     };
 
-    type Values = BTreeMap<String, Value>;
+    pub type Values = BTreeMap<String, Value>;
 
     #[derive(Clone, Debug, PartialEq)]
-    struct ModelBranch {
+    pub struct ModelBranch {
         parent: Option<u64>,
         values: Values,
         base: Values,
@@ -2309,7 +2493,7 @@ mod tests {
     }
 
     /// What the store should hold, by the name of the branch.
-    type Model = BTreeMap<BranchName, ModelBranch>;
+    pub type Model = BTreeMap<BranchName, ModelBranch>;
 
     fn changed(from: &Values, to: &Values) -> Vec<Change> {
         let keys: std::collections::BTreeSet<&String> = from.keys().chain(to.keys()).collect();
@@ -2323,7 +2507,7 @@ mod tests {
             .collect()
     }
 
-    async fn check(engine: &LsmEngine, model: &Model) {
+    pub async fn check(engine: &LsmEngine, model: &Model) {
         let infos = engine.branches();
         assert_eq!(infos.len(), model.len());
         for (info, (name, expected)) in infos.iter().zip(model) {
@@ -2361,7 +2545,7 @@ mod tests {
         [&b""[..], b"v", b"vv", b"\xff\0\t\n"][rng.gen_range(0..4)].into()
     }
 
-    async fn random_step(engine: &LsmEngine, model: &mut Model, rng: &mut StdRng, step: u64) {
+    pub async fn random_step(engine: &LsmEngine, model: &mut Model, rng: &mut StdRng, step: u64) {
         let names: Vec<BranchName> = model.keys().cloned().collect();
         let name = names[rng.gen_range(0..names.len())].clone();
         let branch = engine.branch(name.clone());
@@ -2537,7 +2721,7 @@ mod tests {
         }
     }
 
-    fn empty_model() -> Model {
+    pub fn empty_model() -> Model {
         let main = ModelBranch {
             parent: None,
             values: Values::new(),
@@ -2548,7 +2732,7 @@ mod tests {
         Model::from([(BranchName::main(), main)])
     }
 
-    fn data_files(dir: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+    pub fn data_files(dir: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
         files_ending_in(dir, "sst")
     }
 
@@ -2573,7 +2757,7 @@ mod tests {
     }
 
     /// Only files that a branch needs are left once merging is done.
-    async fn check_files(engine: &LsmEngine, dir: &std::path::Path) {
+    pub async fn check_files(engine: &LsmEngine, dir: &std::path::Path) {
         engine.settle().await;
         let mut ids = engine.branches.read().unwrap().file_ids();
         ids.sort_by_key(|id| format!("{}.sst", id));

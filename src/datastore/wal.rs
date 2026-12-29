@@ -185,6 +185,35 @@ pub struct SavedState {
     pub last_flush: Option<FileId>,
 }
 
+impl Entry {
+    /// The data file that this entry is the first to name.
+    pub fn new_file(&self) -> Option<FileId> {
+        match self {
+            Entry::Flush { file, .. }
+            | Entry::FlushOlder { file, .. }
+            | Entry::FlushBase { file, .. } => Some(*file),
+            Entry::Replace { with, .. } => Some(*with),
+            _ => None,
+        }
+    }
+}
+
+/// The entries of a batch from another server.
+pub fn parse_lines(lines: &[u8]) -> Result<Vec<Entry>> {
+    let lines = lines.split_inclusive(|b| *b == b'\n');
+    lines
+        .map(|line| {
+            serde_json::from_slice(line)
+                .map_err(|e| DatastoreError::Corrupt(format!("unknown entry: {}", e)))
+        })
+        .collect()
+}
+
+/// Whether a saved state can start with this entry, and is of the current version.
+pub fn is_known_start(entry: &Entry) -> bool {
+    is_version(Some(entry), VERSION..=VERSION)
+}
+
 /// What `Wal::open` found in the file.
 #[derive(Debug, Clone, Copy)]
 pub struct Contents {

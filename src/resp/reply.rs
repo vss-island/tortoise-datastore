@@ -74,6 +74,7 @@ impl From<DatastoreError> for Failure {
             DatastoreError::BranchExists(_) => "BRANCHEXISTS",
             DatastoreError::NoParent(_) => "NOPARENT",
             DatastoreError::BackupRunning => "BUSY",
+            DatastoreError::Follower => "READONLY",
             DatastoreError::MainBranch
             | DatastoreError::BranchName
             | DatastoreError::KeyLength
@@ -95,6 +96,8 @@ impl From<DatastoreError> for Failure {
             | DatastoreError::Join(_)
             | DatastoreError::Corrupt(_)
             | DatastoreError::WriteFailed(_)
+            | DatastoreError::OwnData
+            | DatastoreError::OtherHistory
             | DatastoreError::Random(_)
             | DatastoreError::Stopped => {
                 error!("Datastore error: {}", e);

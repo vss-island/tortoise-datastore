@@ -1,0 +1,645 @@
+//! Copying a running store to another server, and keeping the copy up to date.
+//!
+//! The copy, or follower, gets the same log entries as the store that it follows, the leader, in
+//! the same batches. Data files never change and keep their numbers, so it gets each file before
+//! the entry that names it, and an entry means the same in both stores. For that, a follower
+//! never writes or merges data files by itself. It only shortens its own log.
+//!
+//! Each time it connects, it gets the whole saved state, as in a backup, but only the data files
+//! that it doesn't have. From then on it gets each batch once the leader has saved it. The leader
+//! doesn't wait for that, so a follower can miss the last moments before the leader fails.
+//!
+//! What is sent keeps the data files that it needs, even if no branch of the leader uses them
+//! any more.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use super::branches::{Branches, Loader, SavedLog};
+use super::disk::File;
+use super::folder::{Folder, Temporary};
+use super::history::History;
+use super::ids::FileId;
+use super::lsm::{LsmEngine, Options};
+use super::table::{sync_dir, Table};
+use super::tables::DataFile;
+use super::wal::{is_known_start, parse_lines, SYNC_EVERY};
+use crate::error::DatastoreError;
+use crate::Result;
+
+/// Tells data files with the same number apart, in case two stores have one history and still
+/// went different ways. That happens if somebody copies a data folder, or puts back an old one.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    number: FileId,
+    pub size: u64,
+    /// The checksum of its index, which has the keys and sizes of its blocks.
+    index: u32,
+}
+
+impl FileStamp {
+    fn of(table: &Table) -> FileStamp {
+        FileStamp {
+            number: table.id,
+            size: table.size(),
+            index: table.index_crc(),
+        }
+    }
+}
+
+/// What a follower has already.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Held {
+    /// The history that it follows, if it has got anything yet.
+    pub history: Option<String>,
+    pub files: Vec<FileStamp>,
+}
+
+/// A batch that the leader has saved.
+pub struct SavedBatch {
+    pub lines: Vec<u8>,
+    /// The data files that it names for the first time.
+    pub files: Vec<Arc<DataFile>>,
+}
+
+/// Where the writer thread puts the batches for one follower.
+pub struct FeedSender {
+    batches: mpsc::UnboundedSender<Arc<SavedBatch>>,
+    queued: Arc<AtomicU64>,
+    max_queued: u64,
+}
+
+impl FeedSender {
+    pub fn new(max_queued: u64) -> (FeedSender, FeedReceiver) {
+        let (sender, batches) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicU64::new(0));
+        let sender = FeedSender {
+            batches: sender,
+            queued: queued.clone(),
+            max_queued,
+        };
+        (sender, FeedReceiver { batches, queued })
+    }
+
+    /// Returns false if the follower is gone, or too far behind. Then it has to start over.
+    pub fn send(&self, batch: &Arc<SavedBatch>) -> bool {
+        let len = batch.lines.len() as u64;
+        // One batch can be larger than the limit, and starting over wouldn't change that.
+        let queued = self.queued.fetch_add(len, SeqCst);
+        (queued == 0 || queued + len <= self.max_queued) && self.batches.send(batch.clone()).is_ok()
+    }
+}
+
+pub struct FeedReceiver {
+    batches: mpsc::UnboundedReceiver<Arc<SavedBatch>>,
+    queued: Arc<AtomicU64>,
+}
+
+/// All that a follower needs, in the order in which it needs it.
+pub struct Feed {
+    history: String,
+    /// The files of the state that the follower doesn't have.
+    files: std::vec::IntoIter<Arc<DataFile>>,
+    state: Option<Branches>,
+    saved: Option<SavedLog>,
+    receiver: FeedReceiver,
+    /// The batch that is being sent, and how many of its files have been.
+    current: Option<(Arc<SavedBatch>, usize)>,
+}
+
+pub enum Part {
+    /// A data file for the state, or for the next batch.
+    File(FileToSend),
+    /// A part of the saved state.
+    State(Vec<u8>),
+    /// That was all of the state.
+    Complete,
+    /// Changes since then.
+    Batch(Arc<SavedBatch>),
+}
+
+/// The file stays there until this is dropped.
+pub struct FileToSend(Arc<DataFile>);
+
+impl FileToSend {
+    pub fn stamp(&self) -> FileStamp {
+        FileStamp::of(self.0.table())
+    }
+
+    pub fn open(&self) -> io::Result<impl Read> {
+        File::open(self.0.table().path())
+    }
+}
+
+impl Feed {
+    pub(super) fn new(
+        history: String,
+        state: Branches,
+        receiver: FeedReceiver,
+        held: Held,
+    ) -> Result<Feed> {
+        if held.history.is_some_and(|held| held != history) {
+            return Err(DatastoreError::OtherHistory);
+        }
+        let held: HashMap<FileId, FileStamp> =
+            held.files.into_iter().map(|f| (f.number, f)).collect();
+        let mut missing = Vec::new();
+        for file in state.files() {
+            match held.get(&file.id) {
+                None => missing.push(file.clone()),
+                Some(held) if *held == FileStamp::of(file.table()) => {}
+                Some(_) => return Err(DatastoreError::OtherHistory),
+            }
+        }
+        Ok(Feed {
+            history,
+            files: missing.into_iter(),
+            state: Some(state),
+            saved: None,
+            receiver,
+            current: None,
+        })
+    }
+
+    pub fn history(&self) -> &str {
+        &self.history
+    }
+
+    /// Waits for the next part. `None` means that the leader has stopped, or that the follower was
+    /// too slow and has to start over. A call that is cancelled loses nothing.
+    pub async fn next(&mut self) -> Result<Option<Part>> {
+        if let Some(file) = self.files.next() {
+            return Ok(Some(Part::File(FileToSend(file))));
+        }
+        if let Some(state) = self.state.clone() {
+            self.saved = Some(tokio::task::spawn_blocking(move || state.save(u64::MAX)).await??);
+            self.state = None;
+        }
+        if let Some(saved) = &mut self.saved {
+            if let Some(lines) = saved.next() {
+                return Ok(Some(Part::State(lines?)));
+            }
+            self.saved = None;
+            return Ok(Some(Part::Complete));
+        }
+        if self.current.is_none() {
+            let Some(batch) = self.receiver.batches.recv().await else {
+                return Ok(None);
+            };
+            self.receiver
+                .queued
+                .fetch_sub(batch.lines.len() as u64, SeqCst);
+            self.current = Some((batch, 0));
+        }
+        let Some((batch, sent)) = &mut self.current else {
+            return Ok(None);
+        };
+        if let Some(file) = batch.files.get(*sent) {
+            *sent += 1;
+            return Ok(Some(Part::File(FileToSend(file.clone()))));
+        }
+        let batch = batch.clone();
+        self.current = None;
+        Ok(Some(Part::Batch(batch)))
+    }
+}
+
+/// A store that is a copy of another one. Its methods read and write files and wait for that, so
+/// async code should call them on a thread for blocking work.
+///
+/// After an error, the follower has to start over with `reconnect`. It still has a state that the
+/// leader had, and reads go on.
+pub struct Follower {
+    engine: LsmEngine,
+    dir: PathBuf,
+    folder: Folder,
+    history: Option<String>,
+    /// Files that no entry has named yet.
+    received: HashMap<FileId, Arc<DataFile>>,
+    /// The state that is being received.
+    loading: Option<Loader>,
+}
+
+impl Follower {
+    /// Opens the copy, or starts one in an empty folder. A folder with data of its own is refused,
+    /// because that would be lost. To make the copy a store of its own, open it as such.
+    pub fn open(path: impl Into<PathBuf>, options: Options) -> Result<Follower> {
+        let dir = path.into();
+        let (engine, folder) = LsmEngine::open_follower(&dir, options)?;
+        let history = History::read(&dir)?.and_then(|history| history.name);
+        Ok(Follower {
+            engine,
+            dir,
+            folder,
+            history,
+            received: HashMap::new(),
+            loading: None,
+        })
+    }
+
+    /// The store, to read from it.
+    pub fn engine(&self) -> &LsmEngine {
+        &self.engine
+    }
+
+    /// Prepares for a new `Feed`, and returns what the leader needs to know for that.
+    pub fn reconnect(&mut self) -> Held {
+        self.loading = None;
+        let state = self.engine.state();
+        let files = state.files().chain(self.received.values());
+        Held {
+            history: self.history.clone(),
+            files: files.map(|file| FileStamp::of(file.table())).collect(),
+        }
+    }
+
+    /// Takes in the name of the leader's history, which comes first.
+    pub fn begin(&mut self, history: &str) -> Result<()> {
+        match &self.history {
+            Some(own) if own != history => return Err(DatastoreError::OtherHistory),
+            Some(_) => {}
+            None => {
+                let name = Some(history.to_string());
+                History {
+                    name: name.clone(),
+                    follows: true,
+                }
+                .save(&self.dir)?;
+                self.history = name;
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves a data file, and checks all of it.
+    pub fn receive_file(&mut self, stamp: FileStamp, from: impl Read) -> Result<()> {
+        let id = stamp.number;
+        // One from an earlier attempt.
+        self.received.remove(&id);
+        if self.engine.state().uses_file(id) {
+            return Err(DatastoreError::OtherHistory);
+        }
+        let path = self.folder.path_of(id);
+        let temporary = self.folder.path.join(format!("{}.sst.tmp", id));
+        let mut file = File::create(&temporary)?;
+        // Removes it if anything fails.
+        let renamed = Temporary::new(temporary.clone());
+        let mut from = from.take(stamp.size);
+        loop {
+            let copied = io::copy(&mut (&mut from).take(SYNC_EVERY as u64), &mut file)?;
+            file.sync_data()?;
+            if copied == 0 {
+                break;
+            }
+        }
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        let received = Table::open(id, &temporary, &self.folder.open_files)
+            .and_then(|table| table.check().map(|_| FileStamp::of(&table)));
+        // It would still be found by its number, also after an error.
+        self.folder.open_files.close(id);
+        if received? != stamp {
+            return Err(DatastoreError::Corrupt(format!(
+                "data file {} has changed on its way here",
+                id
+            )));
+        }
+        renamed.rename(&path)?;
+        sync_dir(&self.folder.path)?;
+        let table = Table::open(id, &path, &self.folder.open_files)?;
+        self.received.insert(id, Arc::new(DataFile::from(table)));
+        Ok(())
+    }
+
+    /// Takes in a part of the leader's saved state. Reads see it once it is complete.
+    pub fn receive_state(&mut self, lines: &[u8]) -> Result<()> {
+        let entries = parse_lines(lines)?;
+        let loader = match &mut self.loading {
+            Some(loader) => loader,
+            none => {
+                if !entries.first().is_some_and(is_known_start) {
+                    return Err(DatastoreError::Corrupt(
+                        "the other server has another version of Tortoise".to_string(),
+                    ));
+                }
+                let state = self.engine.state();
+                let files = state.files().chain(self.received.values()).cloned();
+                none.insert(Loader::new(&self.folder, files, false))
+            }
+        };
+        entries.into_iter().try_for_each(|entry| loader.add(entry))
+    }
+
+    /// The state is complete, so it takes the place of what was there.
+    pub fn complete(&mut self) -> Result<()> {
+        let loader = self.loading.take();
+        let missing = || DatastoreError::Corrupt("the saved state is missing".to_string());
+        let state = loader.ok_or_else(missing)?.finish()?;
+        if let Some(file) = state.files().find(|file| !file.is_open()) {
+            return Err(not_received(file.id));
+        }
+        self.engine.replace_state(state)?;
+        let state = self.engine.state();
+        for (id, file) in self.received.drain() {
+            if !state.uses_file(id) {
+                file.delete();
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves a batch of changes, and then shows it to reads.
+    pub fn apply(&mut self, lines: Vec<u8>) -> Result<()> {
+        let entries = parse_lines(&lines)?;
+        let mut files = Vec::new();
+        for id in entries.iter().filter_map(|entry| entry.new_file()) {
+            files.push(self.received.remove(&id).ok_or_else(|| not_received(id))?);
+        }
+        // Batches don't come with files that they don't name.
+        debug_assert!(self.received.is_empty());
+        self.engine
+            .apply_batch(SavedBatch { lines, files }, entries)
+    }
+}
+
+fn not_received(id: FileId) -> DatastoreError {
+    DatastoreError::Corrupt(format!("data file {} was not sent", id))
+}
+
+/// Deletes the files that only the state before had, once nothing reads them any more.
+pub(super) fn delete_unused(before: &Branches, now: &Branches) {
+    let kept: HashSet<FileId> = now.files().map(|file| file.id).collect();
+    for file in before.files().filter(|file| !kept.contains(&file.id)) {
+        file.delete();
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use futures_util::FutureExt;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use tempfile::tempdir;
+    use tokio::task::block_in_place;
+
+    use super::super::lsm::tests::{
+        check, check_files, data_files, empty_model, random_step, SMALL,
+    };
+    use super::*;
+
+    pub const MANY: u64 = u64::MAX / 2;
+
+    /// Does what a connection between two servers does.
+    pub fn take(follower: &mut Follower, part: Part) -> Result<()> {
+        block_in_place(|| match part {
+            Part::File(file) => follower.receive_file(file.stamp(), file.open()?),
+            Part::State(lines) => follower.receive_state(&lines),
+            Part::Complete => follower.complete(),
+            Part::Batch(batch) => follower.apply(batch.lines.clone()),
+        })
+    }
+
+    pub async fn connect(leader: &LsmEngine, follower: &mut Follower, max: u64) -> Result<Feed> {
+        let feed = leader.feed(follower.reconnect(), max).await?;
+        follower.begin(feed.history())?;
+        Ok(feed)
+    }
+
+    /// Takes in the state of the leader. Returns how many files that took.
+    pub async fn take_state(feed: &mut Feed, follower: &mut Follower) -> Result<usize> {
+        let mut files = 0;
+        loop {
+            let part = feed.next().await?.expect("the leader is there");
+            let is_last = matches!(part, Part::Complete);
+            files += usize::from(matches!(part, Part::File(_)));
+            take(follower, part)?;
+            if is_last {
+                return Ok(files);
+            }
+        }
+    }
+
+    /// Takes in what the leader has sent so far. Returns false if the feed has ended.
+    async fn catch_up(feed: &mut Feed, follower: &mut Follower) -> bool {
+        while let Some(part) = feed.next().now_or_never() {
+            let Some(part) = part.unwrap() else {
+                return false;
+            };
+            take(follower, part).unwrap();
+        }
+        true
+    }
+
+    /// The files are deleted by whichever thread was the last to read them.
+    async fn check_same_files(leader: &Path, follower: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while data_files(leader) != data_files(follower) {
+            assert!(Instant::now() < deadline, "the files differ");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_follower_matches_the_model_however_often_it_reconnects() {
+        let (mut skipped, mut ended, mut cut) = (0, 0, 0);
+        for seed in 0..10 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (dir, copy) = (tempdir().unwrap(), tempdir().unwrap());
+            let mut model = empty_model();
+            let mut leader = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+            let mut follower = Follower::open(copy.path(), SMALL).unwrap();
+            for round in 0..12 {
+                if rng.gen_bool(0.3) {
+                    drop(leader);
+                    leader = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+                }
+                if rng.gen_bool(0.3) {
+                    drop(follower);
+                    follower = Follower::open(copy.path(), SMALL).unwrap();
+                }
+                let max = [2_000, MANY][rng.gen_range(0..2)];
+                let mut feed = connect(&leader, &mut follower, max).await.unwrap();
+                if rng.gen_bool(0.3) {
+                    // The connection breaks somewhere on the way.
+                    for _ in 0..rng.gen_range(0..8) {
+                        // Until there are changes, there is always a next part.
+                        random_step(&leader, &mut model, &mut rng, round * 1000 + 900).await;
+                        let Some(Ok(Some(part))) = feed.next().now_or_never() else {
+                            continue;
+                        };
+                        take(&mut follower, part).unwrap();
+                    }
+                    cut += 1;
+                    continue;
+                }
+                for step in 0..rng.gen_range(0..20) {
+                    random_step(&leader, &mut model, &mut rng, round * 1000 + step).await;
+                }
+                let files = take_state(&mut feed, &mut follower).await.unwrap();
+                let all = leader.state().files().count();
+                skipped += all.saturating_sub(files);
+                let mut is_up_to_date = true;
+                for step in 100..400 {
+                    random_step(&leader, &mut model, &mut rng, round * 1000 + step).await;
+                    if rng.gen_bool(0.2) && !catch_up(&mut feed, &mut follower).await {
+                        is_up_to_date = false;
+                        break;
+                    }
+                }
+                leader.settle().await;
+                if !is_up_to_date || !catch_up(&mut feed, &mut follower).await {
+                    ended += 1;
+                    continue;
+                }
+                check(follower.engine(), &model).await;
+                check_files(follower.engine(), copy.path()).await;
+                check_same_files(dir.path(), copy.path()).await;
+            }
+
+            // The follower takes over.
+            let mut feed = connect(&leader, &mut follower, MANY).await.unwrap();
+            take_state(&mut feed, &mut follower).await.unwrap();
+            drop(follower);
+            let engine = LsmEngine::open_with(copy.path(), SMALL).unwrap();
+            check(&engine, &model).await;
+            for step in 0..300 {
+                random_step(&engine, &mut model, &mut rng, 100_000 + step).await;
+            }
+            check(&engine, &model).await;
+            check_files(&engine, copy.path()).await;
+        }
+        println!("{skipped} files not sent again, {ended} feeds ended early, {cut} cut");
+        assert!(skipped > 20 && ended > 5 && cut > 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refuses_changes_and_stores_with_another_history() {
+        let (dir, copy) = (tempdir().unwrap(), tempdir().unwrap());
+        let leader = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        for i in 0..100 {
+            let key = format!("k{:02}", i % 60).parse().unwrap();
+            leader.put(key, "v".into()).await.unwrap();
+        }
+        // It has data of its own.
+        drop(LsmEngine::open_with(copy.path(), SMALL).unwrap());
+        let refused = Follower::open(copy.path(), SMALL);
+        assert!(matches!(refused, Err(DatastoreError::OwnData)));
+        // Also once others have followed it.
+        let nothing = Held {
+            history: None,
+            files: Vec::new(),
+        };
+        drop(leader.feed(nothing, MANY).await.unwrap());
+        drop(leader);
+        let refused = Follower::open(dir.path(), SMALL);
+        assert!(matches!(refused, Err(DatastoreError::OwnData)));
+
+        let copy = tempdir().unwrap();
+        let leader = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        let mut follower = Follower::open(copy.path(), SMALL).unwrap();
+        let mut feed = connect(&leader, &mut follower, MANY).await.unwrap();
+        assert!(take_state(&mut feed, &mut follower).await.unwrap() > 0);
+        let main = follower.engine().main();
+        let results = [
+            main.put("k".parse().unwrap(), "v".into()).await,
+            main.create_branch("new".parse().unwrap()).await.map(|_| ()),
+            main.delete("k00".into()).await.map(|_| ()),
+        ];
+        for result in results {
+            assert!(matches!(result, Err(DatastoreError::Follower)));
+        }
+        let held = follower.reconnect();
+        let feed_of_copy = follower.engine().feed(held, MANY).await;
+        assert!(matches!(feed_of_copy, Err(DatastoreError::Follower)));
+
+        // Another store can't take over the copy.
+        let other = tempdir().unwrap();
+        let other = LsmEngine::open_with(other.path(), SMALL).unwrap();
+        let refused = connect(&other, &mut follower, MANY).await;
+        assert!(matches!(refused, Err(DatastoreError::OtherHistory)));
+
+        // Once it has been a store of its own, it can't go back.
+        drop((main, follower));
+        drop(LsmEngine::open_with(copy.path(), SMALL).unwrap());
+        let refused = Follower::open(copy.path(), SMALL);
+        assert!(matches!(refused, Err(DatastoreError::OwnData)));
+    }
+
+    /// The copy may have the only good version of what the leader has lost.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leader_that_lost_changes_leaves_its_copy_alone() {
+        let (dir, copy) = (tempdir().unwrap(), tempdir().unwrap());
+        let options = Options::default();
+        let leader = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
+        leader.put("a".parse().unwrap(), "v".into()).await.unwrap();
+        leader.put("b".parse().unwrap(), "v".into()).await.unwrap();
+        let mut follower = Follower::open(copy.path(), options.clone()).unwrap();
+        let mut feed = connect(&leader, &mut follower, MANY).await.unwrap();
+        take_state(&mut feed, &mut follower).await.unwrap();
+        drop((feed, leader));
+
+        // The same history after an ordinary restart.
+        let leader = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
+        drop(connect(&leader, &mut follower, MANY).await.unwrap());
+        drop(leader);
+
+        let log = dir.path().join("wal.log");
+        let mut bytes = std::fs::read(&log).unwrap();
+        let at = bytes.windows(9).position(|part| part == b"\"key\":\"a\"");
+        bytes[at.unwrap() + 7] = b'c';
+        std::fs::write(&log, bytes).unwrap();
+        let recover = Options {
+            recover: true,
+            ..options
+        };
+        let leader = LsmEngine::open_with(dir.path(), recover).unwrap();
+        assert!(leader.get("a".into()).await.unwrap().is_none());
+        let refused = connect(&leader, &mut follower, MANY).await;
+        assert!(matches!(refused, Err(DatastoreError::OtherHistory)));
+        let kept = follower.engine().get("a".into()).await.unwrap();
+        assert!(kept.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn notices_files_that_differ_or_are_damaged() {
+        let (dir, copy) = (tempdir().unwrap(), tempdir().unwrap());
+        let leader = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        for i in 0..30 {
+            let key = format!("k{i}").parse().unwrap();
+            leader.put(key, "v".into()).await.unwrap();
+        }
+        leader.settle().await;
+        let mut follower = Follower::open(copy.path(), SMALL).unwrap();
+        let mut feed = connect(&leader, &mut follower, MANY).await.unwrap();
+        let Some(Part::File(file)) = feed.next().await.unwrap() else {
+            panic!("a file is first");
+        };
+        let mut bytes = Vec::new();
+        file.open().unwrap().read_to_end(&mut bytes).unwrap();
+        for at in [0, 20, bytes.len() / 2, bytes.len() - 1] {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 1;
+            let received = block_in_place(|| follower.receive_file(file.stamp(), &damaged[..]));
+            assert!(received.is_err(), "byte {at}");
+        }
+        let short = &bytes[..bytes.len() - 1];
+        assert!(block_in_place(|| follower.receive_file(file.stamp(), short)).is_err());
+        assert!(data_files(copy.path()).is_empty());
+        block_in_place(|| follower.receive_file(file.stamp(), &bytes[..])).unwrap();
+
+        let mut held = follower.reconnect();
+        assert_eq!(held.files, [file.stamp()]);
+        held.files[0].index ^= 1;
+        let refused = leader.feed(held, MANY).await;
+        assert!(matches!(refused, Err(DatastoreError::OtherHistory)));
+    }
+}
