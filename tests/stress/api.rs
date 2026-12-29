@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Write};
 
 use crate::model::{Bytes, Change, Conflict, OnConflict, Text};
-use crate::vectors::{Added, Query};
+use crate::vectors::{Added, Query, Shape};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
@@ -79,6 +79,14 @@ pub enum Ask {
     },
     Branches,
     Backup,
+    /// Makes an empty set.
+    CreateSet {
+        branch: String,
+        set: String,
+        shape: Shape,
+        /// Not for the server. See `vectors`.
+        unknown: u64,
+    },
     /// Adds vectors to a set, or replaces them, all at once.
     AddVectors {
         branch: String,
@@ -185,6 +193,10 @@ pub enum Answer {
     Hits(Vec<Hit>),
     Count(usize),
     Names(Vec<Text>),
+    /// There is a set with this name, but of another shape.
+    OtherShape,
+    /// A dot product has no highest value to be near to.
+    NoEpsilon,
     /// The vector has more or fewer numbers than those of the set.
     WrongDimensions,
     NoElement,

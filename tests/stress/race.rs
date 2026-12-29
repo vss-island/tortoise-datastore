@@ -38,6 +38,7 @@ pub fn apply(ask: &Ask, model: &mut Model) -> Answer {
             Answer::Updated(Vec::new())
         }
         Ask::AddVectors { branch, .. }
+        | Ask::CreateSet { branch, .. }
         | Ask::RemoveVector { branch, .. }
         | Ask::SetAttributes { branch, .. }
         | Ask::DropSet { branch, .. }
@@ -52,12 +53,22 @@ pub fn apply(ask: &Ask, model: &mut Model) -> Answer {
             unknown,
         } => {
             let values = &mut model.branches[branch].values;
-            let is_random =
-                vectors::was_defined(values, set) && vectors::find(values, set).is_none();
-            if is_random {
+            if vectors::gets_random(values, set) {
                 model.unknown.push(*unknown);
             }
             vectors::add(values, set, added, *unknown)
+        }
+        Ask::CreateSet {
+            branch,
+            set,
+            shape,
+            unknown,
+        } => {
+            let values = &mut model.branches[branch].values;
+            if vectors::gets_random(values, set) {
+                model.unknown.push(*unknown);
+            }
+            vectors::create(values, set, *shape, *unknown)
         }
         Ask::RemoveVector {
             branch,

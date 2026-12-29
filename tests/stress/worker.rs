@@ -15,7 +15,7 @@ use crate::model::{
 };
 use crate::race;
 use crate::resp::Client;
-use crate::vectors::{self, shown_change, Added, Query, Target};
+use crate::vectors::{self, shown_change, Added, Query, Shape, Target, DISTANCES};
 use crate::{Config, Shared};
 
 /// The limit of the server.
@@ -198,7 +198,11 @@ impl Worker {
             98..=99 => self.transfer_in_a_branch(),
             100..=106 => self.add_vectors(),
             107..=109 => self.change_vector(),
-            110..=112 => self.drop_set(),
+            110..=111 => self.drop_set(),
+            112 => {
+                let (branch, set) = (self.branch(), self.set());
+                self.create_set(branch, set)
+            }
             113..=119 => self.search(),
             125 => self.expire(),
             126..=127 => self.use_expiring(),
@@ -423,7 +427,7 @@ impl Worker {
         let held = self.model.branches.get(branch);
         let found = held.and_then(|branch| vectors::find(&branch.values, set));
         match found {
-            Some(set) if self.rng.gen_bool(0.97) => set.dimensions,
+            Some(set) if self.rng.gen_bool(0.97) => set.shape.dimensions,
             // The server keeps those with more than 128 in another form.
             _ => [2, 16, 150][self.rng.gen_range(0..3)],
         }
@@ -454,11 +458,44 @@ impl Worker {
 
     fn add_vectors(&mut self) -> Checked {
         let branch = self.branch();
+        let set = self.set();
+        let held = self.model.branches.get(&branch);
+        let is_missing = held.is_some_and(|held| vectors::find(&held.values, &set).is_none());
+        if is_missing && self.rng.gen_bool(0.6) {
+            // Else nearly all of them would compare by cosine.
+            return self.create_set(branch, set);
+        }
         let most = [1, 5, 100][self.rng.gen_range(0..3)];
         let ask = self.vectors_to_add(branch.clone(), most);
         let Ask::AddVectors { unknown, .. } = ask else {
             unreachable!()
         };
+        self.change_and_learn(ask, branch, unknown)
+    }
+
+    fn set_to_create(&mut self, branch: String, set: String) -> Ask {
+        let shape = Shape {
+            dimensions: self.dimensions(&branch, &set),
+            distance: *DISTANCES.choose(&mut self.rng).unwrap(),
+        };
+        self.written += 1;
+        Ask::CreateSet {
+            branch,
+            set,
+            shape,
+            unknown: self.written + 1,
+        }
+    }
+
+    fn create_set(&mut self, branch: String, set: String) -> Checked {
+        let ask = self.set_to_create(branch.clone(), set);
+        let Ask::CreateSet { unknown, .. } = ask else {
+            unreachable!()
+        };
+        self.change_and_learn(ask, branch, unknown)
+    }
+
+    fn change_and_learn(&mut self, ask: Ask, branch: String, unknown: u64) -> Checked {
         self.change_vectors(ask, &branch)?;
         if self.model.unknown.is_empty() {
             return Ok(());
@@ -548,7 +585,10 @@ impl Worker {
             target,
             count: [1, 10, 1000][self.rng.gen_range(0..3)],
             below: self.rng.gen_bool(0.3).then(|| self.rng.gen_range(0..100)),
-            min_score: self.rng.gen_bool(0.2).then_some(0.5),
+            epsilon: self
+                .rng
+                .gen_bool(0.2)
+                .then(|| [0.5, 3.0][self.rng.gen_range(0..2)]),
         };
         let ask = Ask::Search {
             branch: branch.clone(),
@@ -1020,7 +1060,11 @@ impl Worker {
                             });
                         }
                     }
-                    22..=25 => steps.push(self.vectors_to_add(branch.clone(), 5)),
+                    22 => {
+                        let set = self.set();
+                        steps.push(self.set_to_create(branch.clone(), set));
+                    }
+                    23..=25 => steps.push(self.vectors_to_add(branch.clone(), 5)),
                     _ => {
                         let missing = self.rng.gen_bool(0.3).then(|| (self.key(), None));
                         let mut keys: Vec<_> = (0..5).map(|_| self.key()).collect();
