@@ -12,7 +12,8 @@
 //! ```
 //!
 //! Keys and the bloom filter inside `meta` are prefixed with a u32 length.
-//! Only `meta` is held in memory. Records are read from disk on demand.
+//! Only `meta` is always held in memory. Records are read from disk on demand, and blocks that were
+//! read for a single key stay in memory for a while, see `blocks`.
 
 use std::io::{BufWriter, Write};
 use std::ops::{Bound, Range};
@@ -22,6 +23,7 @@ use std::sync::Arc;
 
 use tracing::warn;
 
+use super::blocks::{Block, BlockCache};
 use super::disk::{self as fs, read_exact_at, File};
 use super::folder::{OpenFiles, Temporary};
 use super::ids::FileId;
@@ -431,6 +433,8 @@ pub struct Table {
     bloom: Bloom,
     blocks: Vec<BlockHandle>,
     index_crc: u32,
+    /// The number of this table in the cache of blocks.
+    in_cache: u64,
 }
 
 impl Table {
@@ -496,6 +500,7 @@ impl Table {
                 bloom: Bloom { hashes, bits },
                 blocks,
                 index_crc,
+                in_cache: open_files.blocks.new_table(),
             })
         };
         parse(meta).ok_or_else(|| corrupt(path, "index is damaged"))
@@ -537,25 +542,47 @@ impl Table {
             .checked_sub(1)
     }
 
-    /// Reads a block and hands over its records as they are in the file.
-    fn with_block<T>(&self, index: usize, decode: impl Fn(Cursor) -> Option<T>) -> Result<T> {
+    /// Reads a block from the file, with its checksum at the end, which is right.
+    fn load_block(&self, index: usize) -> Result<Vec<u8>> {
         let block = &self.blocks[index];
         let mut bytes = vec![0; block.len as usize];
         let file = self.open_files.get(self.id, &self.path)?;
         read_exact_at(&file, &mut bytes, block.offset)?;
-        let body = checked(&bytes).ok_or_else(|| corrupt(&self.path, "block checksum mismatch"))?;
-        decode(Cursor(body)).ok_or_else(|| corrupt(&self.path, "block holds an unreadable record"))
+        checked(&bytes).ok_or_else(|| corrupt(&self.path, "block checksum mismatch"))?;
+        Ok(bytes)
+    }
+
+    fn unreadable(&self) -> DatastoreError {
+        corrupt(&self.path, "block holds an unreadable record")
+    }
+
+    fn block_cache(&self) -> &BlockCache {
+        &self.open_files.blocks
+    }
+
+    /// The records of a block as they are in the file, for a read that needs few of them.
+    fn cached_block(&self, index: usize) -> Result<Block> {
+        let id = (self.in_cache, index);
+        if takes_shortcuts() {
+            if let Some(block) = self.block_cache().find(id) {
+                return Ok(block);
+            }
+        }
+        let mut block = Block::from(self.load_block(index)?);
+        block.truncate(block.len() - CRC_SIZE);
+        self.block_cache().offer(id, &block);
+        Ok(block)
     }
 
     /// The records of a block, in key order.
     pub fn read_block(&self, index: usize) -> Result<Vec<Record>> {
-        self.with_block(index, |mut cursor| {
-            let mut records = Vec::new();
-            while !cursor.0.is_empty() {
-                records.push(cursor.record()?);
-            }
-            Some(records)
-        })
+        let bytes = self.load_block(index)?;
+        let mut cursor = Cursor(&bytes[..bytes.len() - CRC_SIZE]);
+        let mut records = Vec::new();
+        while !cursor.0.is_empty() {
+            records.push(cursor.record().ok_or_else(|| self.unreadable())?);
+        }
+        Ok(records)
     }
 
     /// Reads the whole file, to find any damage.
@@ -571,19 +598,38 @@ impl Table {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
+        match self.block_with(key) {
+            Some(block) => self.find_in(&self.cached_block(block)?, key),
+            None => Ok(None),
+        }
+    }
+
+    /// Like `get`, or `None` if that has to read from disk.
+    pub fn get_in_memory(&self, key: &str) -> Option<Option<Record>> {
+        let Some(block) = self.block_with(key) else {
+            return Some(None);
+        };
+        let block = self.block_cache().find((self.in_cache, block))?;
+        // `get` reports the error, if there is one.
+        self.find_in(&block, key).ok()
+    }
+
+    /// The only block that can hold `key`, or `None` if the file doesn't have it.
+    fn block_with(&self, key: &str) -> Option<usize> {
         if takes_shortcuts() && (key > self.last_key.as_str() || !self.bloom.may_contain(key)) {
+            return None;
+        }
+        self.block_for(key)
+    }
+
+    fn find_in(&self, block: &Block, key: &str) -> Result<Option<Record>> {
+        let mut cursor = Cursor(block);
+        cursor.find(key).ok_or_else(|| self.unreadable())?;
+        if cursor.0.is_empty() {
             return Ok(None);
         }
-        let Some(block) = self.block_for(key) else {
-            return Ok(None);
-        };
-        self.with_block(block, |mut cursor| {
-            cursor.find(key)?;
-            match cursor.0.is_empty() {
-                true => Some(None),
-                false => cursor.record().map(Some),
-            }
-        })
+        let record = cursor.record().ok_or_else(|| self.unreadable())?;
+        Ok(Some(record))
     }
 
     pub fn part_cache(&self) -> &PartCache {
@@ -676,6 +722,8 @@ impl Table {
 impl Drop for Table {
     fn drop(&mut self) {
         self.open_files.close(self.id);
+        self.block_cache()
+            .forget(self.in_cache, 0..self.blocks.len());
         if !self.unused.load(SeqCst) {
             return;
         }
@@ -728,7 +776,7 @@ impl Iterator for TableIter {
 mod tests {
     use super::*;
     use crate::datastore::disk::Disk;
-    use crate::datastore::folder::Folder;
+    use crate::datastore::folder::{CacheSizes, Folder};
     use crate::datastore::tables::write_table;
 
     fn record(key: String, value: Option<Vec<u8>>) -> Record {
@@ -744,7 +792,7 @@ mod tests {
     fn records_of_all_sizes_around_the_limits_come_back() {
         let dir = tempfile::tempdir().unwrap();
         let _disk = Disk::watch(dir.path());
-        let folder = Folder::new(dir.path(), 2, 0);
+        let folder = Folder::new(dir.path(), 2, CacheSizes::default());
         // What a record with a key of one byte takes up besides its value.
         let overhead = 4 + 4 + 16 + 1 + 1;
         let block = BLOCK_SIZE - overhead;
@@ -784,7 +832,7 @@ mod tests {
         let _in_use = SHORTCUTS_IN_USE.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let disk = Disk::watch(dir.path());
-        let folder = Folder::new(dir.path(), 2, 0);
+        let folder = Folder::new(dir.path(), 2, CacheSizes::default());
         let records: Vec<Record> = (0..2000)
             .map(|i| record(format!("k{i:05}"), Some(vec![b'v'; 20])))
             .collect();
@@ -800,6 +848,51 @@ mod tests {
         }
         let reads = disk.operations() - before - reads;
         assert_eq!(reads, 2000, "one block for each key");
+    }
+
+    #[test]
+    fn reads_a_block_once_and_forgets_it_with_the_file() {
+        let _in_use = SHORTCUTS_IN_USE.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Disk::watch(dir.path());
+        let sizes = CacheSizes {
+            blocks: 1024 * 1024,
+            ..CacheSizes::default()
+        };
+        let folder = Folder::new(dir.path(), 2, sizes);
+        let records: Vec<Record> = (0..1000)
+            .map(|i| {
+                let value = (i % 3 > 0).then(|| vec![b'v'; i % 50]);
+                record(format!("k{i:05}"), value)
+            })
+            .collect();
+        let table = Arc::new(write_table(&folder, FileId::FIRST, &records).unwrap());
+        assert!(table.blocks.len() > 3);
+        let cache = &folder.open_files.blocks;
+
+        assert_eq!(table.iter_from(Bound::Unbounded).count(), 1000);
+        table.check().unwrap();
+        assert_eq!(cache.bytes(), 0, "reading everything keeps nothing");
+        assert!(table.get_in_memory("k00000").is_none());
+
+        let before = disk.operations();
+        for record in records.iter().chain(&records) {
+            assert_eq!(table.get(&record.key).unwrap().as_ref(), Some(record));
+            let in_memory = table.get_in_memory(&record.key);
+            assert_eq!(in_memory, Some(Some(record.clone())));
+        }
+        let reads = disk.operations() - before;
+        assert_eq!(reads, table.blocks.len());
+        // These are not in the file, whether the filter lets them through or not.
+        for i in 0..1000 {
+            assert_eq!(table.get_in_memory(&format!("k{i:05}x")), Some(None));
+        }
+        assert_eq!(table.get_in_memory("a"), Some(None));
+        assert_eq!(table.get_in_memory("z"), Some(None));
+
+        assert!(cache.bytes() > 0);
+        drop(table);
+        assert_eq!(cache.bytes(), 0);
     }
 
     /// The filter is stored, so other bits would hide the keys of existing files.

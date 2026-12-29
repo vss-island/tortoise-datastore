@@ -34,6 +34,7 @@ where
 #[cfg(test)]
 mod anomalies;
 mod backup;
+mod blocks;
 mod branches;
 mod disk;
 mod folder;
