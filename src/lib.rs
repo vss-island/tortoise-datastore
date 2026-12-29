@@ -1,5 +1,6 @@
 mod auth;
 mod backups;
+mod copying;
 mod datastore;
 mod error;
 #[cfg(any(test, fuzzing))]
@@ -12,6 +13,7 @@ mod routes;
 
 pub use auth::{Access, AccessControl, AccessError, Caller, Scope};
 pub use backups::BackupFolder;
+pub use copying::{follow, Leader};
 pub use datastore::{
     check_store, first_page, Attributes, Branch, BranchInfo, BranchName, Change, Checked, Conflict,
     Definition, Distance, Edit, Element, Expected, Feed, FileStamp, FileToSend, Filter, Follower,

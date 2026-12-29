@@ -11,12 +11,16 @@ use tokio::net::TcpStream;
 use tokio::sync::{watch, SemaphorePermit};
 use tokio::time::timeout;
 use tokio_openssl::SslStream;
+use tracing::{info, warn};
 
 use super::keys::KeyCommand;
 use super::parser::{Command, Invalid, Parser, Reason};
 use super::reply::{Failure, Reply};
 use super::session::{Request, Session, Step, Task};
 use super::Shared;
+use crate::auth::TokenFeed;
+use crate::copying;
+use crate::metrics::InProgress;
 
 /// How much is read at once.
 const READ_SIZE: usize = 16 * 1024;
@@ -145,6 +149,10 @@ impl<'a, S: ClientStream> Connection<'a, S> {
             if let Err(Invalid(reason)) = self.answer(request).await? {
                 break Some(Failure::new(format!("Protocol error: {reason}")));
             }
+            if let Some(tokens) = self.session.copy.take() {
+                self.flush().await?;
+                return self.send_copy(tokens).await;
+            }
             if self.session.quit {
                 break None;
             }
@@ -167,6 +175,21 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                 io::Result::Ok(())
             })
             .await;
+        }
+        Ok(())
+    }
+
+    /// From here on, the client is a copy of this server.
+    async fn send_copy(self, tokens: TokenFeed) -> io::Result<()> {
+        let metrics = &self.shared.metrics;
+        let _copying = InProgress::new(&metrics.copies);
+        info!("Another server is becoming a copy of this one");
+        let is_last = || metrics.connections.get() <= metrics.copies.get();
+        let engine = &self.shared.engine;
+        let ended = copying::send(self.stream, engine, tokens, self.stop, is_last).await;
+        match &ended {
+            Ok(()) => info!("A copy of this server has everything"),
+            Err(e) => warn!("Lost the connection to a copy of this server: {}", e),
         }
         Ok(())
     }

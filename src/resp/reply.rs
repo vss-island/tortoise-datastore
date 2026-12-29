@@ -98,6 +98,7 @@ impl From<DatastoreError> for Failure {
             | DatastoreError::WriteFailed(_)
             | DatastoreError::OwnData
             | DatastoreError::OtherHistory
+            | DatastoreError::CopyIsAhead
             | DatastoreError::Random(_)
             | DatastoreError::Stopped => {
                 error!("Datastore error: {}", e);

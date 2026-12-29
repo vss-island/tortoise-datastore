@@ -267,7 +267,10 @@ Settings are environment variables, and all of them are optional.
 | `TORTOISE_MAX_REQUESTS` | `1024` | Commands to work on at once. Any more get `BUSY`. |
 | `TORTOISE_VECTOR_MEMORY_MB` | `1024` | How much memory to use for [vectors](#speed-and-memory) that were searched. |
 | `TORTOISE_RECENT_MEMORY_MB` | `256` | Memory for changes that are not in a data file yet, over all branches together. Above it, Tortoise moves some to data files early, so less memory means more and smaller files. Writes only wait at twice as much. The whole server needs more than this, up to about twice as much when it starts. |
-| `RUST_LOG` | `warn,server=info` | Log filter. For example, `info` also logs how data files are merged. |
+| `TORTOISE_FOLLOW` | not set | Address of the server to be [a live copy](#keep-a-live-copy-on-another-server) of, like `rediss://first.example:8089`, or `redis://` if it has no TLS. |
+| `TORTOISE_FOLLOW_TOKEN` | `TORTOISE_ADMIN_TOKEN` | Admin token of that server, if it has another one. |
+| `TORTOISE_FOLLOW_CA` | not set | Certificate authority to trust for that server, in PEM format, besides those of the system. |
+| `RUST_LOG` | `warn,server=info,`<br>`tortoise_datastore::copying=info` | Log filter. For example, `info` also logs how data files are merged. |
 
 For example:
 
@@ -364,6 +367,29 @@ A backup is a data folder of its own. To restore one:
 `check` also works on the data folder of a stopped server.
 
 Access tokens are not part of a backup, because restoring them could bring back a token that you have revoked since. To keep the current ones, copy `tokens.json` from the old data folder.
+
+## Keep a live copy on another server
+
+A second server can hold a copy that is at most moments behind, to take over if the first one fails. Start it with an empty data folder, the same admin token, and the address of the first server:
+
+```sh
+TORTOISE_ADDR=127.0.0.1:9088 TORTOISE_RESP_ADDR=127.0.0.1:9089 TORTOISE_DATA_DIR=copy \
+  TORTOISE_FOLLOW=redis://127.0.0.1:8089 cargo run --bin server
+```
+
+It logs `Now a copy of` once it has everything. Until then, it answers with what it has so far. After a restart of either server it connects again by itself, and only gets the data files that it lacks.
+
+- **Reads work on the copy, and changes get `READONLY`.** It has the same branches and tokens. Backups can also be made there, to spare the first server.
+- **The first server doesn't wait for its copy.** If it fails, the copy can lack the last changes that were confirmed. If you stop it, it first passes on all of them, unless that takes longer than 8 seconds.
+- **A copy is no backup.** It also gets every mistake, such as a dropped branch.
+
+To let the copy take over:
+
+1. Make sure that the first server is stopped and won't be started again by itself. Tortoise doesn't check that, and two servers that both take changes can't be brought together again.
+2. Restart the copy without `TORTOISE_FOLLOW`, and point the clients to it.
+3. To use the first server again, let it follow the new one, with an empty data folder. Keep the old one until you know that nothing in it is missing.
+
+A server never overwrites data of its own to become a copy, and a copy never follows a server that has lost changes. Both say so in the log and leave the data alone. When you upgrade Tortoise, upgrade the copy first.
 
 ## Damaged files
 

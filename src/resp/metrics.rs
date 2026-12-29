@@ -12,6 +12,7 @@ pub struct RespMetrics {
     commands: IntCounterVec,
     seconds: HistogramVec,
     pub(super) connections: IntGauge,
+    pub(super) copies: IntGauge,
 }
 
 impl Default for RespMetrics {
@@ -31,6 +32,11 @@ impl Default for RespMetrics {
             seconds: HistogramVec::new(seconds, &["command"]).expect(valid),
             connections: IntGauge::new("tortoise_resp_connections", "Connected clients.")
                 .expect(valid),
+            copies: IntGauge::new(
+                "tortoise_copies",
+                "Servers that are connected to be a copy of this one.",
+            )
+            .expect(valid),
         }
     }
 }
@@ -41,6 +47,7 @@ impl RespMetrics {
             self.commands.collect(),
             self.seconds.collect(),
             self.connections.collect(),
+            self.copies.collect(),
         ]
         .concat()
     }

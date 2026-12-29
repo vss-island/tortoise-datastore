@@ -14,7 +14,7 @@ use super::backup::{self, Checked};
 use super::branches::{size, BranchData, BranchInfo, Branches, Change, Flushed, State};
 use super::disk::{self as fs, File};
 use super::folder::Folder;
-use super::follow::{self, Feed, FeedReceiver, FeedSender, Held, SavedBatch};
+use super::follow::{self, Feed, FeedSender, FeedStart, Held, SavedBatch};
 use super::history::History;
 use super::ids::{BranchId, FileId};
 use super::key::Key;
@@ -245,7 +245,7 @@ enum Command {
     /// Sends all changes from here on, after what is answered.
     Feed {
         max_queued: u64,
-        answer: Answer<(History, Branches, FeedReceiver)>,
+        answer: Answer<FeedStart>,
     },
     /// The next batch of the store that this one follows.
     Apply {
@@ -254,7 +254,7 @@ enum Command {
         answer: Answer<()>,
     },
     /// The state of the store that this one follows, which is not a few batches ahead but any.
-    Reset(Box<Branches>, Answer<()>),
+    Reset(Box<Branches>, u64, Answer<()>),
     /// A merge of data files has ended.
     Compacted {
         branch: BranchId,
@@ -308,12 +308,19 @@ impl LsmEngine {
             let new = History {
                 name: None,
                 follows: true,
+                earlier: Vec::new(),
             };
             new.save(&path)?;
             history = Some(new);
         }
         let folder = Folder::new(&dir, options.max_open_files, options.max_vector_bytes);
         let replay = |contents: Contents, entries: Entries| {
+            if let (Some(batch), Some(known), false) = (contents.dropped, &history, follows) {
+                // Before it is dropped, else nobody would know about it after a crash.
+                let new = known.clone().after_loss(batch)?;
+                new.save(&path)?;
+                history = Some(new);
+            }
             if contents.damaged {
                 // Its copies may still have the changes that are missing here, so they must not
                 // take over what is left.
@@ -454,18 +461,22 @@ impl LsmEngine {
     /// bytes. If there are more, the feed ends.
     pub async fn feed(&self, held: Held, max_queued: u64) -> Result<Feed> {
         let feed = |answer| Command::Feed { max_queued, answer };
-        let (history, state, receiver) = self.send(feed).await?;
-        let name = history.name.ok_or(DatastoreError::OtherHistory)?;
-        Feed::new(name, state, receiver, held)
+        Feed::new(self.send(feed).await?, held)
     }
 
     pub(super) fn state(&self) -> Branches {
         self.branches.read().unwrap().clone()
     }
 
-    /// Makes this the state of the store. Waits for it, so not for async code.
-    pub(super) fn replace_state(&self, state: Branches) -> Result<()> {
-        self.send_blocking(|answer| Command::Reset(Box::new(state), answer))
+    /// The number that the next batch of changes gets.
+    pub(super) fn next_batch(&self) -> u64 {
+        self.metrics.next_batch()
+    }
+
+    /// Makes this the state of the store, before the batch with this number. Waits for it, so not
+    /// for async code.
+    pub(super) fn replace_state(&self, state: Branches, next_batch: u64) -> Result<()> {
+        self.send_blocking(|answer| Command::Reset(Box::new(state), next_batch, answer))
     }
 
     /// The same for a batch of changes.
@@ -508,6 +519,11 @@ impl LsmEngine {
     ) -> Result<(Checked, u64)> {
         let branches = self.branches.read().unwrap().clone();
         backup::write(&branches, to, before, cancelled)
+    }
+
+    /// Whether this is a copy that another server makes all changes to.
+    pub fn is_copy(&self) -> bool {
+        self.follows
     }
 
     /// Whether changes can be saved. If not, only opening the store again can help.
@@ -1027,7 +1043,7 @@ impl Writer {
                 Command::Flushed(file) => flushed = Some(file),
                 Command::Rewritten => rewritten = true,
                 Command::Feed { max_queued, answer } => feeds.push((max_queued, answer)),
-                Command::Reset(state, answer) => reset = Some((state, answer)),
+                Command::Reset(state, next, answer) => reset = Some((state, next, answer)),
                 command => self.run_command(command, &mut batch),
             }
         }
@@ -1048,8 +1064,8 @@ impl Writer {
                 flushing.is_obsolete |= refreshed.contains(&flushing.branch);
             }
         }
-        if let Some((state, answer)) = reset {
-            let _ = answer.send(self.reset(*state));
+        if let Some((state, next_batch, answer)) = reset {
+            let _ = answer.send(self.reset(*state, next_batch));
         }
         for (max_queued, answer) in feeds {
             let _ = answer.send(self.start_feed(max_queued));
@@ -1090,7 +1106,7 @@ impl Writer {
     }
 
     /// What is committed from here on goes to the feed, too.
-    fn start_feed(&mut self, max_queued: u64) -> Result<(History, Branches, FeedReceiver)> {
+    fn start_feed(&mut self, max_queued: u64) -> Result<FeedStart> {
         let history = match &self.history {
             Some(history) => history.clone(),
             None => {
@@ -1101,15 +1117,22 @@ impl Writer {
         };
         let (sender, receiver) = FeedSender::new(max_queued);
         self.feeds.push(sender);
-        Ok((history, self.branches.clone(), receiver))
+        Ok(FeedStart {
+            history,
+            state: self.branches.clone(),
+            next_batch: self.wal.next_batch(),
+            receiver,
+        })
     }
 
     /// Takes over another state of the store that this one follows.
-    fn reset(&mut self, state: Branches) -> Result<()> {
+    fn reset(&mut self, state: Branches, next_batch: u64) -> Result<()> {
         // Else its log, with the state from before, would replace the one written here.
         self.finish_rewrite();
-        self.wal.replace(state.save(u64::MAX)?)?;
+        self.wal
+            .replace_before(next_batch, state.save(next_batch.max(1))?)?;
         self.saved_len = self.wal.len();
+        self.metrics.log_changed(&self.wal);
         let old = std::mem::replace(&mut self.branches, state);
         *self.shared.write().unwrap() = self.branches.clone();
         follow::delete_unused(&old, &self.branches);
@@ -1293,6 +1316,7 @@ impl Writer {
             drop(old);
             if !self.feeds.is_empty() {
                 let saved = Arc::new(SavedBatch {
+                    number: self.wal.next_batch() - 1,
                     lines: batch.lines,
                     files: batch.new_files,
                 });

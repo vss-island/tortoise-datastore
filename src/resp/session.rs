@@ -11,7 +11,8 @@ use super::parser::{Command, Reason, MAX_COMMAND_BYTES};
 use super::reply::{Failure, Protocol, Reply};
 use super::vectors::{self, VectorCommand};
 use super::Shared;
-use crate::auth::{expiry, Access, AccessError, Caller, NewToken, TokenInfo};
+use crate::auth::{expiry, Access, AccessError, Caller, NewToken, TokenFeed, TokenInfo};
+use crate::copying::PROTOCOL;
 use crate::error::DatastoreError;
 use crate::limits::MAX_KEYS;
 use crate::{first_page, BranchName, Checked, Key, Merged, OnConflict, PageLimit, SetName};
@@ -22,7 +23,7 @@ type Answer = Result<Reply, Failure>;
 const UNKNOWN: &str = "unknown";
 
 /// Every command except for those about the connection, and so all that count as work.
-const DATA_COMMANDS: [&str; 41] = [
+const DATA_COMMANDS: [&str; 42] = [
     "BACKUP.CREATE",
     "BACKUP.LIST",
     "BRANCH.CHANGES",
@@ -33,6 +34,7 @@ const DATA_COMMANDS: [&str; 41] = [
     "BRANCH.MERGE",
     "BRANCH.REFRESH",
     "BRANCH.USE",
+    "COPY.FOLLOW",
     "DEL",
     "EXEC",
     "EXISTS",
@@ -123,6 +125,8 @@ pub struct Session<'a> {
     bytes: usize,
     reserved: Option<SemaphorePermit<'a>>,
     pub quit: bool,
+    /// The client is a server that wants to be a copy of this one.
+    pub copy: Option<TokenFeed>,
 }
 
 impl<'a> Session<'a> {
@@ -140,6 +144,7 @@ impl<'a> Session<'a> {
             bytes: 0,
             reserved: None,
             quit: false,
+            copy: None,
         }
     }
 
@@ -448,8 +453,13 @@ impl<'a> Session<'a> {
             "INFO" => Ok(format!(
                 "# Server\r\nserver_name:tortoise\r\ntortoise_version:{}\r\n\
                  redis_mode:standalone\r\n# Persistence\r\nloading:0\r\n\
-                 # Replication\r\nrole:master\r\n",
-                env!("CARGO_PKG_VERSION")
+                 # Replication\r\nrole:{}\r\n",
+                env!("CARGO_PKG_VERSION"),
+                if self.shared.engine.is_copy() {
+                    "slave"
+                } else {
+                    "master"
+                },
             )
             .into()),
             "AUTH" => {
@@ -557,6 +567,21 @@ impl<'a> Session<'a> {
                 // This shows what is in the parent, so access to the branch isn't enough.
                 let engine = self.caller()?.store(Access::Write)?;
                 merged("REFRESHED", engine.branch(name).refresh(on_conflict).await?)
+            }
+            "COPY.FOLLOW" => {
+                let protocol: u64 = arguments.number()?;
+                arguments.end()?;
+                let tokens = self.caller()?.copy_tokens()?;
+                if self.shared.engine.is_copy() {
+                    return Err(DatastoreError::Follower.into());
+                }
+                if protocol != PROTOCOL {
+                    return Err(Failure::new(
+                        "The servers have versions of Tortoise that don't fit together",
+                    ));
+                }
+                self.copy = Some(tokens);
+                Ok(Reply::Status("OK"))
             }
             "VEC.LIST" => {
                 let (mut start, mut items) = (String::new(), None);
@@ -684,6 +709,10 @@ impl<'a> Session<'a> {
         }
         self.caller()?;
         self.protocol = protocol;
+        let role = match self.shared.engine.is_copy() {
+            true => "replica",
+            false => "master",
+        };
         Ok(Reply::Map(vec![
             ("server", "tortoise".to_string().into()),
             ("version", env!("CARGO_PKG_VERSION").to_string().into()),
@@ -696,7 +725,7 @@ impl<'a> Session<'a> {
             ),
             ("id", Reply::Number(self.id)),
             ("mode", "standalone".to_string().into()),
-            ("role", "master".to_string().into()),
+            ("role", role.to_string().into()),
             ("modules", Reply::List(Vec::new())),
         ]))
     }

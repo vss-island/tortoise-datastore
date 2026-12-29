@@ -224,6 +224,9 @@ pub struct Contents {
     pub must_replace: bool,
     /// Some of it was unreadable and has been skipped.
     pub damaged: bool,
+    /// The last batch can't be read and is dropped. This is the number that the next one gets
+    /// instead. Mostly nobody was told that it was saved, but that isn't certain.
+    pub dropped: Option<u64>,
 }
 
 /// The write-ahead log. An entry is safe once `append` has returned `Ok`.
@@ -274,6 +277,8 @@ impl Wal {
             without_branches: found.without_branches,
             must_replace: !found.has_batches || damaged,
             damaged,
+            dropped: (found.has_batches && !damaged && found.complete_len < found.len)
+                .then_some(found.next_batch),
         };
         let replayed = replay(contents, entries)?;
 
@@ -379,6 +384,29 @@ impl Wal {
         let first = self.next_batch.max(FIRST_BATCH);
         let next_batch = first + state.len() as u64;
         let (temporary, mut file) = create_temporary(&self.path)?;
+        let len = write_batches(&mut file, first, state)?;
+        file.sync_all()?;
+        self.swap(temporary, file, folder, len)?;
+        self.next_batch = next_batch;
+        Ok(())
+    }
+
+    /// The number of the next batch. Goes up by one with each, also across restarts.
+    pub fn next_batch(&self) -> u64 {
+        self.next_batch
+    }
+
+    /// Like `replace`, but the batch after the state gets this number, which must be at least
+    /// that of the length of the state.
+    pub fn replace_before(
+        &mut self,
+        next_batch: u64,
+        state: impl ExactSizeIterator<Item = Result<Vec<u8>>>,
+    ) -> Result<()> {
+        self.check_usable()?;
+        let folder = open_parent_dir(&self.path)?;
+        let (temporary, mut file) = create_temporary(&self.path)?;
+        let first = next_batch.saturating_sub(state.len() as u64);
         let len = write_batches(&mut file, first, state)?;
         file.sync_all()?;
         self.swap(temporary, file, folder, len)?;

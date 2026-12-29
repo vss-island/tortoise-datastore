@@ -405,3 +405,154 @@ fn backups_need_a_folder() {
         assert!(answer.starts_with("-ERR") && answer.contains("TORTOISE_BACKUP_DIR"));
     }
 }
+
+/// Waits until the commands get an answer that fits.
+fn wait_for(server: &Server, commands: &[&[&str]], fits: impl Fn(&str) -> bool) {
+    let start = Instant::now();
+    loop {
+        let answer = server.commands(commands);
+        if fits(&answer) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{answer}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+const ADMIN: &str = "an-admin-token-for-tests";
+
+#[test]
+fn a_copy_follows_and_takes_over() {
+    let certificates = tempfile::tempdir().unwrap();
+    let (cert, key) = certificate(certificates.path());
+    let settings = [
+        ("TORTOISE_ADMIN_TOKEN", ADMIN),
+        ("TORTOISE_TLS_CERT", &cert),
+        ("TORTOISE_TLS_KEY", &key),
+    ];
+    // The copy itself is without TLS, so that the test can talk to it.
+    let leader = Server::start(&settings);
+    let port = leader.resp_address.rsplit_once(':').unwrap().1;
+    let address = format!("rediss://localhost:{port}");
+    let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+    connector.set_ca_file(&cert).unwrap();
+    let connector = connector.build();
+    let ask = |commands: &[&[&str]]| {
+        let stream = TcpStream::connect(&leader.resp_address).unwrap();
+        let mut stream = connector.connect("localhost", stream).unwrap();
+        for parts in [&[&["AUTH", ADMIN][..]], commands, &[&["QUIT"]]].concat() {
+            stream.write_all(command(parts).as_bytes()).unwrap();
+        }
+        let mut answers = String::new();
+        let _ = stream.read_to_string(&mut answers);
+        answers
+    };
+    let made = ask(&[
+        &["SET", "a", "one"],
+        &["BRANCH.CREATE", "b"],
+        &["TOKEN.CREATE", "b", "WRITE"],
+    ]);
+    let token = made
+        .split("\r\n")
+        .find(|line| line.starts_with("tortoise_"));
+    let token = token.unwrap();
+    let id = token.split('_').nth(1).unwrap();
+
+    let following = [
+        ("TORTOISE_ADMIN_TOKEN", ADMIN),
+        ("TORTOISE_FOLLOW", &address),
+        ("TORTOISE_FOLLOW_CA", &cert),
+    ];
+    let mut copy = Server::start(&following);
+    let get: &[&[&str]] = &[&["AUTH", ADMIN], &["GET", "a"]];
+    wait_for(&copy, get, |answer| answer.contains("one"));
+    ask(&[&["SET", "a", "two"]]);
+    wait_for(&copy, get, |answer| answer.contains("two"));
+
+    // The token works here too, but nobody can change anything.
+    let refused = copy.commands(&[
+        &["AUTH", token],
+        &["GET", "a"],
+        &["SET", "a", "x"],
+        &["AUTH", ADMIN],
+        &["BRANCH.DROP", "b"],
+        &["TOKEN.REVOKE", id],
+        &["TOKEN.CREATE", "b", "READ"],
+        &["COPY.FOLLOW", "1"],
+        &["INFO"],
+    ]);
+    assert!(
+        refused.starts_with("+OK\r\n$3\r\none\r\n-READONLY"),
+        "{refused}"
+    );
+    assert_eq!(refused.matches("-READONLY").count(), 5, "{refused}");
+    assert!(refused.contains("role:slave"));
+    let log_in: &[&[&str]] = &[&["AUTH", token]];
+    assert!(copy.commands(log_in).starts_with("+OK"));
+    ask(&[&["TOKEN.REVOKE", id]]);
+    wait_for(&copy, log_in, |answer| answer.starts_with("-WRONGPASS"));
+
+    // It catches up after a crash.
+    copy.signal("-KILL");
+    assert!(!copy.wait());
+    ask(&[&["SET", "a", "three"]]);
+    let dir = std::mem::replace(&mut copy.dir, tempfile::tempdir().unwrap());
+    let mut copy = Server::start_in(dir, &following);
+    wait_for(&copy, get, |answer| answer.contains("three"));
+
+    // It takes over.
+    drop(leader);
+    copy.signal("-TERM");
+    assert!(copy.wait());
+    let dir = std::mem::replace(&mut copy.dir, tempfile::tempdir().unwrap());
+    let copy = Server::start_in(dir, &following[..1]);
+    let answers = copy.commands(&[&["AUTH", ADMIN], &["GET", "a"], &["SET", "a", "four"]]);
+    assert_eq!(answers, "+OK\r\n$5\r\nthree\r\n+OK\r\n+OK\r\n");
+    // And can't become a copy again.
+    let refused = server_command(copy.dir.path()).envs(following).output();
+    assert!(!refused.unwrap().status.success());
+}
+
+/// So that a planned change to the other server loses nothing.
+#[test]
+fn a_server_that_is_stopped_passes_on_every_confirmed_write() {
+    for _ in 0..3 {
+        let mut leader = Server::start(&[]);
+        let address = format!("redis://{}", leader.resp_address);
+        let copy = Server::start(&[("TORTOISE_FOLLOW", &address)]);
+        leader.commands(&[&["SET", "ready", "yes"]]);
+        wait_for(&copy, &[&["GET", "ready"]], |answer| answer.contains("yes"));
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let mut stream = leader.send_resp("");
+                std::thread::spawn(move || {
+                    for i in 0.. {
+                        let set = command(&["SET", &format!("w{writer}"), &i.to_string()]);
+                        let sent = stream.write_all(set.as_bytes()).is_ok();
+                        let mut answer = [0; 5];
+                        if !sent || stream.read_exact(&mut answer).is_err() {
+                            return i;
+                        }
+                        assert_eq!(&answer, b"+OK\r\n");
+                    }
+                    unreachable!()
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        leader.signal("-TERM");
+        let confirmed: Vec<i32> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert!(leader.wait());
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "waits for its copy"
+        );
+        for (writer, confirmed) in confirmed.into_iter().enumerate() {
+            assert!(confirmed > 5);
+            let value = copy.commands(&[&["GET", &format!("w{writer}")]]);
+            let value: i32 = value.split("\r\n").nth(1).unwrap().parse().unwrap();
+            assert!(value >= confirmed - 1, "{value} of {confirmed}");
+        }
+    }
+}
