@@ -5,3 +5,4 @@ wal.log
 /data
 *.pem
 !/tests/formats/**/wal.log
+.DS_Store

@@ -324,6 +324,16 @@ fn check(folder: &Path) -> bool {
 }
 
 #[test]
+fn tells_its_version() {
+    let output = Command::new(env!("CARGO_BIN_EXE_server"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    let expected = format!("tortoise {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+}
+
+#[test]
 fn a_backup_can_be_checked_and_started() {
     let backups = tempfile::tempdir().unwrap();
     let setting = [("TORTOISE_BACKUP_DIR", backups.path().to_str().unwrap())];
