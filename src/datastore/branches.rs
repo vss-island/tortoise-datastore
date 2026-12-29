@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use imbl::ordmap::DiffItem;
-use imbl::OrdMap;
+use imbl::{OrdMap, OrdSet};
 use serde::Serialize;
 use tracing::error;
 
@@ -365,6 +365,8 @@ pub struct BranchInfo {
     pub name: BranchName,
     /// `None` for the main branch, and once the parent has been deleted.
     pub parent: Option<BranchName>,
+    /// When the branch is to be dropped, in seconds since 1970.
+    pub expires_at: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -374,6 +376,8 @@ pub struct BranchData {
     pub parent: BranchId,
     pub state: State,
     pub base: State,
+    /// In seconds since 1970. Until somebody drops it, an expired branch is like any other.
+    pub expires_at: Option<u64>,
 }
 
 /// All branches at one moment. Cloning it takes constant time.
@@ -382,6 +386,8 @@ pub struct Branches {
     folder: Folder,
     by_id: OrdMap<BranchId, Arc<BranchData>>,
     by_name: OrdMap<BranchName, BranchId>,
+    /// The branches that expire, by when they do.
+    expiring: OrdSet<(u64, BranchId)>,
     files: OrdMap<FileId, FileUse>,
     /// Files that no branch has used since the last call to `take_unused`.
     unused: Vec<Arc<DataFile>>,
@@ -406,9 +412,11 @@ impl Branches {
             parent: BranchId::MAIN,
             state: State::default(),
             base: State::default(),
+            expires_at: None,
         };
         Branches {
             folder: folder.clone(),
+            expiring: OrdSet::new(),
             by_name: OrdMap::unit(main.name.clone(), BranchId::MAIN),
             by_id: OrdMap::unit(BranchId::MAIN, Arc::new(main)),
             files: OrdMap::new(),
@@ -451,8 +459,15 @@ impl Branches {
             .map(|branch| BranchInfo {
                 name: branch.name.clone(),
                 parent: parent(branch),
+                expires_at: branch.expires_at,
             })
             .collect()
+    }
+
+    /// Branches that have expired at this time, the first to expire first.
+    pub fn expired(&self, now: u64) -> impl Iterator<Item = &Arc<BranchData>> {
+        let expired = self.expiring.iter().take_while(move |(at, _)| *at <= now);
+        expired.filter_map(|(_, id)| self.by_id.get(id))
     }
 
     pub fn ids(&self) -> impl Iterator<Item = BranchId> + '_ {
@@ -549,6 +564,7 @@ impl Branches {
                     parent,
                     base: state.clone(),
                     state,
+                    expires_at: None,
                 });
             }
             Entry::Write { branch, records } => {
@@ -585,8 +601,24 @@ impl Branches {
                     .remove(&branch)
                     .ok_or_else(|| inconsistent(format!("branch {} is missing", branch)))?;
                 self.by_name.remove(&dropped.name);
+                if let Some(at) = dropped.expires_at {
+                    self.expiring.remove(&(at, branch));
+                }
                 self.release(&dropped.state.files);
                 self.release(&dropped.base.files);
+            }
+            Entry::Expire { branch, .. } if branch == BranchId::MAIN => {
+                return Err(inconsistent("the main branch can't expire".to_string()))
+            }
+            Entry::Expire { branch, at } => {
+                let expiring = self.branch_mut(branch)?;
+                let before = std::mem::replace(&mut expiring.expires_at, at);
+                if let Some(before) = before {
+                    self.expiring.remove(&(before, branch));
+                }
+                if let Some(at) = at {
+                    self.expiring.insert((at, branch));
+                }
             }
             Entry::Flush { branch, file } => self.flush(branch, file, &[])?,
             Entry::FlushOlder {
@@ -874,6 +906,12 @@ impl Branches {
                 state,
                 base,
             })?;
+            if branch.expires_at.is_some() {
+                branches.add_entry(&Entry::Expire {
+                    branch: branch.id,
+                    at: branch.expires_at,
+                })?;
+            }
         }
         let mut rest = saver.records.batches;
         rest.append(&mut branches.batches);
@@ -987,6 +1025,7 @@ impl Branches {
                         parent,
                         state,
                         base,
+                        expires_at: None,
                     });
                 }
                 entry => match branches.apply(entry) {
