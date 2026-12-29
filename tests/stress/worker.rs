@@ -3,13 +3,16 @@
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 
 use crate::api::{short, Answer, Ask, Condition, Failure};
+use crate::check::expiring_branch;
 use crate::check::{branches_of, matching, prefix_of, transfer_branch, Accounts, Problem};
-use crate::model::{changes, first_page, Bytes, Held, Merge, Model, OnConflict, Text, MAIN};
+use crate::model::{
+    changes, expiry, first_page, Bytes, Held, Merge, Model, OnConflict, Text, MAIN,
+};
 use crate::race;
 use crate::resp::Client;
 use crate::vectors::{self, shown_change, Added, Query, Target};
@@ -17,6 +20,8 @@ use crate::{Config, Shared};
 
 /// The limit of the server.
 const MAX_CHANGES: usize = 1000;
+/// Far more than it takes until the server drops a branch that has expired.
+const EXPIRY_TAKES: Duration = Duration::from_secs(20);
 /// Names of sets that are only used once start with this, after the prefix.
 const NEW_SET: &str = "new";
 /// Far below the limit, so that this doesn't take too long.
@@ -61,6 +66,10 @@ pub struct Worker {
     old_versions: VecDeque<(String, Text, Text)>,
     written: u64,
     last_answer: Instant,
+    /// When this worker found the current server.
+    connected: Instant,
+    /// When the branch that expires soon was made, and for how many seconds.
+    expiring: Option<(Instant, u64)>,
     /// The last requests, to show when something is wrong.
     recent: VecDeque<String>,
 }
@@ -140,6 +149,8 @@ impl Worker {
             old_versions: VecDeque::new(),
             written: 0,
             last_answer: Instant::now(),
+            connected: Instant::now(),
+            expiring: None,
             recent: VecDeque::new(),
         }
     }
@@ -170,7 +181,7 @@ impl Worker {
         if self.rng.gen_ratio(self.config.races, 1000) {
             return self.race();
         }
-        match self.rng.gen_range(0..125) {
+        match self.rng.gen_range(0..128) {
             0..=24 => self.get(),
             25..=44 => self.put_or_delete(),
             45..=61 => self.update(),
@@ -189,6 +200,8 @@ impl Worker {
             107..=109 => self.change_vector(),
             110..=112 => self.drop_set(),
             113..=119 => self.search(),
+            125 => self.expire(),
+            126..=127 => self.use_expiring(),
             _ => self.list_vectors(),
         }
     }
@@ -767,9 +780,12 @@ impl Worker {
 
     fn create(&mut self) -> Checked {
         let (name, from) = (self.any_name(), self.branch());
+        let days = self.rng.gen_bool(0.3).then(|| self.rng.gen_range(1..100));
+        let expires_in = days.map(|days| days * 86_400);
         let ask = Ask::Create {
             name: name.clone(),
             from: from.clone(),
+            expires_in,
         };
         if !self.model.branches.contains_key(&from) {
             return self.expect(ask, Answer::NoBranch);
@@ -779,9 +795,82 @@ impl Worker {
         }
         let mut after = self.model.clone();
         after.create(&name, &from);
+        after.branches[&name].expires = expires_in.map(expiry);
         // Versions in the new branch have nothing to do with those of an earlier one.
         self.old_versions.retain(|(branch, _, _)| *branch != name);
         self.change(ask, after, Answer::Created)
+    }
+
+    /// Changes when a branch expires, but not to anything that comes during the test.
+    fn expire(&mut self) -> Checked {
+        let name = self.branch();
+        let days = self.rng.gen_bool(0.7).then(|| self.rng.gen_range(1..100));
+        let seconds = days.map(|days: u64| days * 86_400);
+        let ask = Ask::Expire {
+            name: name.clone(),
+            seconds,
+        };
+        if name == MAIN {
+            return self.expect(ask, Answer::IsMain);
+        }
+        let mut after = self.model.clone();
+        let Some(branch) = after.branches.get_mut(&name) else {
+            return self.expect(ask, Answer::NoBranch);
+        };
+        branch.expires = seconds.map(expiry);
+        self.change(ask, after, Answer::Expires)
+    }
+
+    /// Makes a branch that expires within seconds, or looks whether it is still there. It must be
+    /// there before that time, and gone soon after it, also if the server was killed.
+    fn use_expiring(&mut self) -> Checked {
+        let name = expiring_branch(self.number);
+        let Some((made, seconds)) = self.expiring else {
+            let seconds = self.rng.gen_range(2..10);
+            let ask = Ask::Create {
+                name,
+                from: MAIN.to_string(),
+                expires_in: Some(seconds),
+            };
+            let made = Instant::now();
+            let mut is_made = false;
+            self.read(ask, |_, answer| match answer {
+                Answer::Created => {
+                    is_made = true;
+                    Ok(())
+                }
+                // From an earlier request that got no answer.
+                Answer::BranchExists => Ok(()),
+                other => wrong(other),
+            })?;
+            self.expiring = is_made.then_some((made, seconds));
+            return Ok(());
+        };
+        let (key, generation) = (self.key(), self.generation);
+        let ask = Ask::Get { branch: name, key };
+        let asked = Instant::now();
+        let is_long_over = asked > made + Duration::from_secs(seconds) + EXPIRY_TAKES
+            && asked > self.connected + EXPIRY_TAKES;
+        let mut is_there = true;
+        self.read(ask, |_, answer| {
+            is_there = *answer != Answer::NoBranch;
+            // The server counts whole seconds.
+            let can_be_over =
+                made.elapsed() + Duration::from_secs(1) >= Duration::from_secs(seconds);
+            if is_there && is_long_over {
+                return Err(format!(
+                    "{seconds} s are over, but the branch is still there"
+                ));
+            }
+            if !is_there && !can_be_over {
+                return Err(format!("the branch is gone before its {seconds} s"));
+            }
+            Ok(())
+        })?;
+        if !is_there && self.generation == generation {
+            self.expiring = None;
+        }
+        Ok(())
     }
 
     fn merge(&mut self) -> Checked {
@@ -906,11 +995,13 @@ impl Worker {
                         steps.push(Ask::Create {
                             name: branch.clone(),
                             from: MAIN.to_string(),
+                            expires_in: None,
                         });
                     }
                     1 => steps.push(Ask::Create {
                         name: self.any_name(),
                         from: branch.clone(),
+                        expires_in: None,
                     }),
                     2 => steps.push(self.random_merge(from)),
                     3..=5 => {
@@ -1125,6 +1216,7 @@ impl Worker {
         let ask = Ask::Create {
             name: name.clone(),
             from: MAIN.to_string(),
+            expires_in: None,
         };
         self.expect(ask, Answer::Created)?;
         if self.generation != generation {
@@ -1282,6 +1374,7 @@ impl Worker {
     fn reconnect(&mut self) -> Checked {
         let (generation, address) = self.shared.wait_for_server(self.generation)?;
         self.generation = generation;
+        self.connected = Instant::now();
         self.client = Client::new(address.clone());
         self.address = address;
         Ok(())

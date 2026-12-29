@@ -54,6 +54,11 @@ pub fn branches_of(worker: usize) -> String {
     format!("w{worker:02}-")
 }
 
+/// One that expires soon, so that nobody can tell what is in it at a certain moment.
+pub fn expiring_branch(worker: usize) -> String {
+    format!("w{worker:02}-expiring")
+}
+
 pub fn transfer_branch(worker: usize) -> String {
     format!("w{worker:02}-transfer")
 }
@@ -173,15 +178,32 @@ pub fn matching(
         other => return Err(format!("the list of branches is {}", short(&other, 300)).into()),
     };
     branches.retain(|name, _| {
-        let mine = name.starts_with(&branches_of(worker)) && *name != transfer_branch(worker);
+        // Those are compared elsewhere.
+        let others = [transfer_branch(worker), expiring_branch(worker)];
+        let mine = name.starts_with(&branches_of(worker)) && !others.contains(name);
         mine || name == MAIN
     });
+    let parents = branches
+        .iter()
+        .map(|(name, (parent, _))| (name.clone(), parent.clone()));
+    let parents: BTreeMap<_, _> = parents.collect();
     keep(&mut possible, |model| {
         let expected = model.list();
-        if expected == branches {
-            return Ok(());
+        if expected != parents {
+            return Err(format!("branches are {parents:?}, expected {expected:?}"));
         }
-        Err(format!("branches are {branches:?}, expected {expected:?}"))
+        for (name, (_, found)) in &branches {
+            let expires = &mut model.branches[name].expires;
+            let fits = match (*expires, *found) {
+                (Some((first, last)), Some(at)) => (first..=last).contains(&at),
+                (expected, found) => expected.is_none() && found.is_none(),
+            };
+            if !fits {
+                return Err(format!("{name} expires at {found:?}, expected {expires:?}"));
+            }
+            *expires = found.map(|at| (at, at));
+        }
+        Ok(())
     })?;
 
     // Sets of vectors. The server alone chooses some of the numbers in these.

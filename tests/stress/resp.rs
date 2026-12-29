@@ -251,7 +251,20 @@ fn to_command(ask: &Ask) -> Vec<Bytes> {
                 command.extend(value.clone());
             }
         }
-        Ask::Create { name, from } => add(&["BRANCH.CREATE", name, "FROM", from]),
+        Ask::Create {
+            name,
+            from,
+            expires_in,
+        } => {
+            add(&["BRANCH.CREATE", name, "FROM", from]);
+            if let Some(seconds) = expires_in {
+                add(&["EXPIRESIN", &seconds.to_string()]);
+            }
+        }
+        Ask::Expire { name, seconds } => {
+            let seconds = seconds.map_or("NEVER".to_string(), |seconds| seconds.to_string());
+            add(&["BRANCH.EXPIRE", name, &seconds]);
+        }
         Ask::Merge {
             name,
             on_conflict,
@@ -405,8 +418,9 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
             }
         }
         Ask::Create { .. } if is_ok => Answer::Created,
+        Ask::Expire { .. } if is_ok => Answer::Expires,
         Ask::Drop { .. } if is_ok => Answer::Dropped,
-        Ask::Create { .. } | Ask::Drop { .. } => return None,
+        Ask::Create { .. } | Ask::Expire { .. } | Ask::Drop { .. } => return None,
         Ask::Merge { refresh, .. } => {
             let Reply::List(mut parts) = reply else {
                 return None;
@@ -436,9 +450,14 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
         }
         Ask::Branches => {
             let branches = reply.each(|branch| {
-                let [name, parent, _expires_at] = branch.items()?;
+                let [name, parent, expires] = branch.items()?;
                 let parent = parent.optional()?.map(|parent| parent.to_string());
-                Some((name.text()?.to_string(), parent))
+                let expires = match expires {
+                    Reply::Null => None,
+                    Reply::Number(at) => Some(at as u64),
+                    _ => return None,
+                };
+                Some((name.text()?.to_string(), (parent, expires)))
             });
             Answer::Branches(branches?.into_iter().collect())
         }
