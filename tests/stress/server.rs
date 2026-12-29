@@ -19,7 +19,7 @@ pub struct Server {
     pub problems: Arc<Mutex<Vec<String>>>,
 }
 
-fn command(data: &Path) -> Command {
+fn command(data: &Path, follow: Option<&str>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
     command
         .env("TORTOISE_ADDR", "127.0.0.1:0")
@@ -29,13 +29,25 @@ fn command(data: &Path) -> Command {
         .env_remove("RUST_LOG")
         .env_remove("TORTOISE_ADMIN_TOKEN")
         .env_remove("TORTOISE_RECOVER")
+        .env_remove("TORTOISE_FOLLOW")
         .stdout(Stdio::piped());
+    if let Some(leader) = follow {
+        command.env("TORTOISE_FOLLOW", leader);
+    }
     command
 }
 
 impl Server {
     pub fn start(data: &Path, backups: Option<&PathBuf>) -> Result<Server, String> {
-        let mut command = command(data);
+        Server::run(command(data, None), backups)
+    }
+
+    /// Starts one that is a copy of the server with that address.
+    pub fn follow(data: &Path, backups: &PathBuf, leader: &str) -> Result<Server, String> {
+        Server::run(command(data, Some(leader)), Some(backups))
+    }
+
+    fn run(mut command: Command, backups: Option<&PathBuf>) -> Result<Server, String> {
         if let Some(backups) = backups {
             command.env("TORTOISE_BACKUP_DIR", backups);
         }
@@ -74,9 +86,13 @@ impl Server {
     }
 
     /// Starts a server and kills it before it can be ready.
-    pub fn interrupt_start(data: &Path, after: Duration) -> Result<(), String> {
+    pub fn interrupt_start(
+        data: &Path,
+        after: Duration,
+        follow: Option<&str>,
+    ) -> Result<(), String> {
         let run = || {
-            let mut process = command(data).stdout(Stdio::null()).spawn()?;
+            let mut process = command(data, follow).stdout(Stdio::null()).spawn()?;
             std::thread::sleep(after);
             process.kill()?;
             process.wait()
