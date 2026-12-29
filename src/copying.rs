@@ -12,13 +12,14 @@
 //! changes it has saved, as a u64, after each of them and at least every `SIGN_OF_LIFE`. Whoever
 //! hears nothing for `SILENCE` closes the connection.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, ErrorKind, Read};
 use std::net::IpAddr;
 use std::path::Path;
 use std::pin::{pin, Pin};
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use openssl::ssl::{SslConnector, SslMethod};
 use socket2::SockRef;
@@ -34,6 +35,8 @@ use tracing::{error, info, warn};
 
 use crate::auth::TokenFeed;
 use crate::error::DatastoreError;
+use crate::metrics::InProgress;
+use crate::resp::RespMetrics;
 use crate::{AccessControl, Feed, FileStamp, Follower, Held, LsmEngine, Part, Result};
 
 /// Goes up when servers can't understand each other any more.
@@ -90,6 +93,70 @@ fn garbled() -> DatastoreError {
     DatastoreError::Corrupt("something was damaged on its way between the servers".to_string())
 }
 
+/// How far one copy is, as its leader sees it.
+pub struct Progress {
+    started: Instant,
+    state: Mutex<ProgressState>,
+}
+
+#[derive(Default)]
+struct ProgressState {
+    /// Whether the copy was sent everything that was there when it connected.
+    is_complete: bool,
+    /// When the batch was saved that is being sent, or whose data files are.
+    sending: Option<Instant>,
+    /// The same for each batch that was sent, but that the copy has not saved yet.
+    sent: VecDeque<Instant>,
+    /// How many batches the copy has saved.
+    saved: u64,
+}
+
+impl Progress {
+    pub fn new() -> Progress {
+        Progress {
+            started: Instant::now(),
+            state: Mutex::default(),
+        }
+    }
+
+    /// The age of the oldest change that the copy lacks.
+    pub fn behind(&self) -> Duration {
+        let state = self.state.lock().unwrap();
+        let since = match state.is_complete {
+            true => state.sent.front().or(state.sending.as_ref()),
+            false => Some(&self.started),
+        };
+        since.map_or(Duration::ZERO, Instant::elapsed)
+    }
+
+    fn complete(&self) {
+        self.state.lock().unwrap().is_complete = true;
+    }
+
+    fn sending(&self, batch: Option<Instant>) {
+        self.state.lock().unwrap().sending = batch;
+    }
+
+    /// Call it before the batch is sent, because the answer can come at once.
+    fn sent(&self, batch: Instant) {
+        let mut state = self.state.lock().unwrap();
+        state.sending = None;
+        state.sent.push_back(batch);
+    }
+
+    fn saved(&self, count: u64) {
+        let mut state = self.state.lock().unwrap();
+        let new = count.saturating_sub(state.saved);
+        let new = state.sent.len().min(new as usize);
+        state.sent.drain(..new);
+        state.saved = count;
+    }
+
+    fn has_all(&self) -> bool {
+        self.state.lock().unwrap().sent.is_empty()
+    }
+}
+
 /// Sends the store until the connection breaks or the server stops. When it stops, `is_last` says
 /// whether nobody else is connected any more. Then this only ends once the copy has everything.
 pub async fn send(
@@ -97,6 +164,7 @@ pub async fn send(
     engine: &LsmEngine,
     tokens: TokenFeed,
     stop: watch::Receiver<bool>,
+    progress: &Progress,
     is_last: impl Fn() -> bool,
 ) -> Result<()> {
     let (mut from, mut to) = split(stream);
@@ -109,18 +177,16 @@ pub async fn send(
             return Err(e);
         }
     };
-    // How many batches the copy has saved.
-    let saved = AtomicU64::new(0);
     let hear = async {
         loop {
             let mut count = [0; 8];
             timeout(SILENCE, from.read_exact(&mut count))
                 .await
                 .map_err(|_| silent())??;
-            saved.store(u64::from_le_bytes(count), SeqCst);
+            progress.saved(u64::from_le_bytes(count));
         }
     };
-    let send = send_parts(&mut to, feed, tokens, stop, &saved, is_last);
+    let send = send_parts(&mut to, feed, tokens, stop, progress, is_last);
     let ended = tokio::select! {
         ended = send => ended,
         ended = hear => ended,
@@ -146,10 +212,9 @@ async fn send_parts(
     mut feed: Feed,
     mut tokens: TokenFeed,
     stop: watch::Receiver<bool>,
-    saved: &AtomicU64,
+    progress: &Progress,
     is_last: impl Fn() -> bool,
 ) -> Result<()> {
-    let mut sent = 0;
     write(to, kind::HISTORY, feed.history().as_bytes()).await?;
     loop {
         // Always before the next batch. Else a branch could be there again under the same name
@@ -177,7 +242,7 @@ async fn send_parts(
                     () = sleep(tick) => {
                         // Whoever left had an answer only after the change was in the feed. So if
                         // there is still nothing in it by the next tick, that was all.
-                        if done && saved.load(SeqCst) == sent {
+                        if done && progress.has_all() {
                             return Ok(());
                         }
                         done = stopping && is_last();
@@ -193,6 +258,7 @@ async fn send_parts(
                 return Err(io::Error::new(ErrorKind::TimedOut, reason).into());
             }
             Some(Some(Part::File(file))) => {
+                progress.sending(feed.current());
                 write(to, kind::FILE, &serde_json::to_vec(&file.stamp())?).await?;
                 let mut reader = file.open()?;
                 loop {
@@ -213,15 +279,16 @@ async fn send_parts(
             Some(Some(Part::State(lines))) => write(to, kind::STATE, &lines).await?,
             Some(Some(Part::Complete(next_batch))) => {
                 write(to, kind::COMPLETE, &next_batch.to_le_bytes()).await?;
+                progress.complete();
             }
             Some(Some(Part::Batch(batch))) => {
                 // It may be about to revoke tokens.
                 if let Some(tokens) = tokens.changed()? {
                     write(to, kind::TOKENS, &tokens).await?;
                 }
+                progress.sent(batch.at);
                 write(to, kind::NUMBER, &batch.number.to_le_bytes()).await?;
                 write(to, kind::BATCH, &batch.lines).await?;
-                sent += 1;
             }
         }
     }
@@ -376,8 +443,10 @@ pub async fn follow(
     mut follower: Follower,
     access: AccessControl,
     leader: Leader,
+    metrics: Arc<RespMetrics>,
     mut stop: watch::Receiver<bool>,
 ) {
+    metrics.heard_leader();
     let mut wait = RETRY;
     // An error that repeats is only logged once.
     let mut last_error = String::new();
@@ -399,8 +468,9 @@ pub async fn follow(
             Err(e) => Err(e),
             Ok(stream) => {
                 let ended;
+                let (access, metrics) = (access.clone(), metrics.clone());
                 (follower, was_complete, ended) =
-                    receive(follower, access.clone(), &leader, stream, stop.clone()).await;
+                    receive(follower, access, metrics, &leader, stream, stop.clone()).await;
                 ended
             }
         };
@@ -449,6 +519,7 @@ fn is_lasting(e: &DatastoreError) -> bool {
 async fn receive(
     follower: Follower,
     access: AccessControl,
+    metrics: Arc<RespMetrics>,
     leader: &Leader,
     stream: Stream,
     stop: watch::Receiver<bool>,
@@ -472,11 +543,17 @@ async fn receive(
             access,
             leader: name,
             saved,
-            is_complete: false,
-            from: Input { from, handle, stop },
+            complete: None,
+            metrics: metrics.clone(),
+            from: Input {
+                from,
+                handle,
+                stop,
+                metrics,
+            },
         };
         let ended = receiver.run();
-        (receiver.follower, receiver.is_complete, ended)
+        (receiver.follower, receiver.complete.is_some(), ended)
     }));
     let ended = tokio::select! {
         ended = &mut work => ended,
@@ -495,7 +572,9 @@ struct Receiver<R> {
     access: AccessControl,
     leader: String,
     saved: watch::Sender<u64>,
-    is_complete: bool,
+    /// Counts this server as a complete copy, once it is.
+    complete: Option<InProgress>,
+    metrics: Arc<RespMetrics>,
     from: Input<R>,
 }
 
@@ -504,12 +583,13 @@ struct Input<R> {
     from: R,
     handle: Handle,
     stop: watch::Receiver<bool>,
+    metrics: Arc<RespMetrics>,
 }
 
 impl<R: AsyncRead + Unpin> Read for Input<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let (from, mut stop) = (&mut self.from, self.stop.clone());
-        self.handle.block_on(async {
+        let read = self.handle.block_on(async {
             tokio::select! {
                 biased;
                 () = stopped(&mut stop) => {
@@ -517,7 +597,9 @@ impl<R: AsyncRead + Unpin> Read for Input<R> {
                 }
                 read = timeout(SILENCE, from.read(buf)) => read.map_err(|_| silent())?,
             }
-        })
+        })?;
+        self.metrics.heard_leader();
+        Ok(read)
     }
 }
 
@@ -553,7 +635,7 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
                 kind::COMPLETE => {
                     let next_batch = payload[..].try_into().map_err(|_| garbled())?;
                     self.follower.complete(u64::from_le_bytes(next_batch))?;
-                    self.is_complete = true;
+                    self.complete = Some(InProgress::new(&self.metrics.following));
                     info!("Now a copy of {}, and following it", self.leader);
                 }
                 kind::NUMBER => {
@@ -578,6 +660,36 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_how_far_a_copy_is_behind() {
+        let ago = |seconds| Instant::now() - Duration::from_secs(seconds);
+        let progress = Progress {
+            started: ago(100),
+            state: Mutex::default(),
+        };
+        let behind = || progress.behind().as_secs();
+        assert_eq!(behind(), 100);
+        progress.complete();
+        assert_eq!(behind(), 0);
+
+        // It counts from when the change was saved, also while its files are on their way.
+        progress.sending(Some(ago(50)));
+        assert_eq!(behind(), 50);
+        progress.sent(ago(50));
+        progress.sending(Some(ago(20)));
+        progress.saved(0);
+        assert_eq!(behind(), 50);
+        progress.saved(1);
+        assert_eq!(behind(), 20);
+        progress.sent(ago(20));
+        assert!(!progress.has_all());
+        // The count comes from the other server, and may be anything.
+        progress.saved(u64::MAX);
+        progress.saved(1);
+        assert!(progress.has_all());
+        assert_eq!(behind(), 0);
+    }
 
     #[test]
     fn reads_addresses() {

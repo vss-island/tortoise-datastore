@@ -323,6 +323,7 @@ Worth an alert:
 - `tortoise_log_write_failures_total` or `tortoise_data_file_failures_total` goes up: often a full disk.
 - `tortoise_resp_commands_total` with result `BUSY` or `FAILED` goes up: more commands at once than the server allows, or a problem with the server or its disk.
 - `tortoise_resp_command_seconds`, `tortoise_log_write_seconds` and `tortoise_log_rewrite_seconds` show where time goes.
+- With a [live copy](#keep-a-live-copy-on-another-server), `tortoise_copies` is lower than it should be, or `tortoise_copy_behind_seconds` stays high: the copy lacks changes that are that old. On the copy, `tortoise_following` is 0 while it isn't connected or not complete yet, and `tortoise_following_silence_seconds` tells for how long it has heard nothing.
 - `tortoise_vector_reads_total` keeps going up while `tortoise_vector_memory_bytes` is near its limit: searches read vectors from disk each time. Raise `TORTOISE_VECTOR_MEMORY_MB`.
 
 ### Overload
@@ -385,9 +386,10 @@ It logs `Now a copy of` once it has everything. Until then, it answers with what
 
 To let the copy take over:
 
-1. Make sure that the first server is stopped and won't be started again by itself. Tortoise doesn't check that, and two servers that both take changes can't be brought together again.
-2. Restart the copy without `TORTOISE_FOLLOW`, and point the clients to it.
-3. To use the first server again, let it follow the new one, with an empty data folder. Keep the old one until you know that nothing in it is missing.
+1. If the first server still runs, stop it, and it passes on what is left. If it doesn't, `INFO` on the copy shows for how long it has heard nothing, as `master_last_io_seconds_ago`.
+2. Make sure that the first server won't be started again by itself. Tortoise doesn't check that, and two servers that both take changes can't be brought together again.
+3. Restart the copy without `TORTOISE_FOLLOW`, and point the clients to it.
+4. To use the first server again, let it follow the new one, with an empty data folder. Keep the old one until you know that nothing in it is missing.
 
 A server never overwrites data of its own to become a copy, and a copy never follows a server that has lost changes. Both say so in the log and leave the data alone. When you upgrade Tortoise, upgrade the copy first.
 

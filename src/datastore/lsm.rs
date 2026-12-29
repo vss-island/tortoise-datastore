@@ -1319,6 +1319,7 @@ impl Writer {
                     number: self.wal.next_batch() - 1,
                     lines: batch.lines,
                     files: batch.new_files,
+                    at: Instant::now(),
                 });
                 self.feeds.retain(|feed| feed.send(&saved));
             }

@@ -17,6 +17,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -69,6 +70,8 @@ pub struct SavedBatch {
     pub lines: Vec<u8>,
     /// The data files that it names for the first time.
     pub files: Vec<Arc<DataFile>>,
+    /// When it was saved.
+    pub at: Instant,
 }
 
 /// Where the writer thread puts the batches for one follower.
@@ -189,6 +192,11 @@ impl Feed {
 
     pub fn history(&self) -> &str {
         &self.history
+    }
+
+    /// When the batch was saved that the last file belongs to, if it isn't one for the state.
+    pub fn current(&self) -> Option<Instant> {
+        self.current.as_ref().map(|(batch, _)| batch.at)
     }
 
     /// Waits for the next part. `None` means that the leader has stopped, or that the follower was
@@ -398,6 +406,7 @@ impl Follower {
                 number,
                 lines,
                 files,
+                at: Instant::now(),
             },
             entries,
         )

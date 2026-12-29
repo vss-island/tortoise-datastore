@@ -453,13 +453,9 @@ impl<'a> Session<'a> {
             "INFO" => Ok(format!(
                 "# Server\r\nserver_name:tortoise\r\ntortoise_version:{}\r\n\
                  redis_mode:standalone\r\n# Persistence\r\nloading:0\r\n\
-                 # Replication\r\nrole:{}\r\n",
+                 # Replication\r\n{}",
                 env!("CARGO_PKG_VERSION"),
-                if self.shared.engine.is_copy() {
-                    "slave"
-                } else {
-                    "master"
-                },
+                self.replication(),
             )
             .into()),
             "AUTH" => {
@@ -680,6 +676,24 @@ impl<'a> Session<'a> {
             "SETNAME" | "SETINFO" => Ok(Reply::Status("OK")),
             _ => Err(arguments.unknown_option(&command)),
         }
+    }
+
+    /// In the words of Redis, which its tools look for.
+    fn replication(&self) -> String {
+        let metrics = &self.shared.metrics;
+        if !self.shared.engine.is_copy() {
+            let copies = metrics.copies.get();
+            return format!("role:master\r\nconnected_slaves:{copies}\r\n");
+        }
+        let link = match metrics.following.get() {
+            0 => "down",
+            _ => "up",
+        };
+        let silence = metrics.leader_silence().unwrap_or_default().as_secs();
+        format!(
+            "role:slave\r\nmaster_link_status:{link}\r\n\
+             master_last_io_seconds_ago:{silence}\r\n"
+        )
     }
 
     fn hello(&mut self, mut arguments: Arguments) -> Answer {
