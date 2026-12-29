@@ -723,6 +723,25 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     )
 }
 
+pub fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    change(
+        to,
+        Kind::Write,
+        "link",
+        || real::hard_link(from, to),
+        |state| {
+            let file = state.names[from];
+            state.names.insert(to.to_path_buf(), file);
+            state.events.push(Event::Name {
+                path: to.to_path_buf(),
+                file,
+                from: None,
+            });
+        },
+    )
+}
+
 pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     let path = path.as_ref();
     change(

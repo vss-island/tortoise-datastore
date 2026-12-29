@@ -386,15 +386,25 @@ impl LsmEngine {
     /// writes go on meanwhile. The copy can be opened like any store.
     pub async fn backup(&self, to: impl Into<PathBuf>) -> Result<Checked> {
         let (engine, to) = (self.clone(), to.into());
-        tokio::task::spawn_blocking(move || engine.backup_blocking(&to, &AtomicBool::new(false)))
-            .await?
+        tokio::task::spawn_blocking(move || {
+            let cancelled = AtomicBool::new(false);
+            let (checked, _) = engine.backup_blocking(&to, None, &cancelled)?;
+            Ok(checked)
+        })
+        .await?
     }
 
-    /// Like `backup`, but on this thread. Once `cancelled` is set, it stops after the current
-    /// file and removes what there is of the copy.
-    pub fn backup_blocking(&self, to: &Path, cancelled: &AtomicBool) -> Result<Checked> {
+    /// Like `backup`, but on this thread. Data files that the backup `before` has too are shared
+    /// with it, if the file system can do that. Also returns how many bytes are new. Once
+    /// `cancelled` is set, it stops after the current file and removes what there is of the copy.
+    pub fn backup_blocking(
+        &self,
+        to: &Path,
+        before: Option<&Path>,
+        cancelled: &AtomicBool,
+    ) -> Result<(Checked, u64)> {
         let branches = self.branches.read().unwrap().clone();
-        backup::write(&branches, to, cancelled)
+        backup::write(&branches, to, before, cancelled)
     }
 
     /// Whether changes can be saved. If not, only opening the store again can help.
@@ -3033,7 +3043,12 @@ mod tests {
                 random_step(&engine, &mut model, &mut rng, round * 200 + step).await;
             }
             let to = backups.path().join(round.to_string());
-            let written = engine.backup(&to).await.unwrap();
+            // The one before has been changed as a store of its own, so some of its files have
+            // the same number and another content.
+            let before = (round > 0).then(|| backups.path().join((round - 1).to_string()));
+            let cancelled = AtomicBool::new(false);
+            let made = engine.backup_blocking(&to, before.as_deref(), &cancelled);
+            let (written, _) = made.unwrap();
             assert_eq!(written.branches, model.len());
             assert_eq!(crate::check_store(&to).unwrap(), written);
             let copy = LsmEngine::open_with(&to, SMALL).unwrap();
@@ -3090,6 +3105,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backups_share_only_files_with_the_same_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        write_keys(&engine, 200).await;
+        engine.settle().await;
+        let at = |name: &str| backups.path().join(name);
+        let make = |name: &str, before: &str| {
+            let before = at(before);
+            let made = engine.backup_blocking(&at(name), Some(&before), &AtomicBool::new(false));
+            let (checked, new) = made.unwrap();
+            let log = fs::metadata(at(name).join("wal.log")).unwrap().len();
+            assert_eq!(crate::check_store(&at(name)).unwrap(), checked);
+            (checked.bytes - log, new - log)
+        };
+        let (all, new) = make("a", "none");
+        assert!(all > 0 && new == all);
+        assert_eq!(make("b", "a"), (all, 0));
+
+        // Each is complete without the others.
+        fs::remove_dir_all(at("a")).unwrap();
+        crate::check_store(&at("b")).unwrap();
+
+        // A damaged file isn't used again. This also damages the backups that share it.
+        let name = data_files(&at("b")).into_keys().next_back().unwrap();
+        let path = at("b").join("sst").join(name);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[30] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(make("c", "b"), (all, bytes.len() as u64));
+        bytes.pop();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(make("d", "b"), (all, bytes.len() as u64 + 1));
+        assert!(crate::check_store(&at("b")).is_err());
+    }
+
+    #[tokio::test]
     async fn a_failed_backup_leaves_nothing_and_never_replaces_a_folder() {
         let dir = tempfile::tempdir().unwrap();
         let backups = tempfile::tempdir().unwrap();
@@ -3103,7 +3155,7 @@ mod tests {
 
         // Nor does one that is given up.
         let cancelled = AtomicBool::new(true);
-        assert!(engine.backup_blocking(&to, &cancelled).is_err());
+        assert!(engine.backup_blocking(&to, None, &cancelled).is_err());
         assert_eq!(fs::read_dir(backups.path()).unwrap().count(), 0);
 
         // A damaged data file must not end up in a backup.

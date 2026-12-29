@@ -597,7 +597,7 @@ impl<'a> Session<'a> {
                 let engine = self.caller()?.store(Access::Write)?.clone();
                 let folder = self.shared.backups.as_ref();
                 let folder = folder.ok_or(DatastoreError::NoBackupFolder)?;
-                let (name, checked) = folder.create(engine).await?;
+                let (name, checked, new_bytes) = folder.create(engine).await?;
                 let Checked {
                     branches,
                     data_files,
@@ -608,6 +608,7 @@ impl<'a> Session<'a> {
                     ("branches", Reply::Number(branches as u64)),
                     ("data_files", Reply::Number(data_files as u64)),
                     ("bytes", Reply::Number(bytes)),
+                    ("new_bytes", Reply::Number(new_bytes)),
                 ]))
             }
             "BACKUP.LIST" => {
