@@ -139,6 +139,13 @@ pub enum Entry {
     Drop {
         branch: BranchId,
     },
+    /// The branch is to be dropped at this time, in seconds since 1970, or never. Follows the
+    /// `Branch` or `Create` of each branch that expires. Earlier versions refuse a log with this
+    /// entry.
+    Expire {
+        branch: BranchId,
+        at: Option<u64>,
+    },
     /// The branch's recent records are now in this data file. Only earlier versions write this.
     Flush {
         branch: BranchId,

@@ -41,6 +41,7 @@ type Values = BTreeMap<String, Value>;
 struct ModelBranch {
     values: Values,
     base: Values,
+    expires_at: Option<u64>,
 }
 
 /// Every branch other than main is made from main.
@@ -49,7 +50,8 @@ type Model = BTreeMap<String, ModelBranch>;
 #[derive(Clone, Debug)]
 enum Step {
     Update(String, Vec<(String, Option<Value>)>),
-    Create(String),
+    Create(String, Option<u64>),
+    Expire(String, Option<u64>),
     Merge(String),
     Refresh(String),
     Drop(String),
@@ -60,6 +62,7 @@ fn first_model() -> Model {
     let main = ModelBranch {
         values: Values::new(),
         base: Values::new(),
+        expires_at: None,
     };
     Model::from([("main".to_string(), main)])
 }
@@ -95,11 +98,15 @@ impl Step {
             0..=2 => Step::Reopen,
             3..=14 if branches.len() < 4 => {
                 let free = (0..).map(|i| format!("b{i}"));
-                Step::Create(free.into_iter().find(|n| !model.contains_key(n)).unwrap())
+                let name = free.into_iter().find(|n| !model.contains_key(n)).unwrap();
+                Step::Create(name, rng.gen_bool(0.3).then(|| rng.gen_range(0..100)))
             }
             15..=24 if !branches.is_empty() => Step::Merge(any(rng)),
             25..=31 if !branches.is_empty() => Step::Refresh(any(rng)),
             32..=37 if !branches.is_empty() => Step::Drop(any(rng)),
+            38..=40 if !branches.is_empty() => {
+                Step::Expire(any(rng), rng.gen_bool(0.7).then(|| rng.gen_range(0..100)))
+            }
             _ => {
                 let name = model.keys().nth(rng.gen_range(0..model.len())).unwrap();
                 let count = [1, 1, 1, 3, 6][rng.gen_range(0..5)];
@@ -127,11 +134,16 @@ impl Step {
                     }
                 }
             }
-            Step::Create(name) => {
+            Step::Create(name, expires_at) => {
                 let values = model["main"].values.clone();
-                let base = values.clone();
-                model.insert(name.clone(), ModelBranch { values, base });
+                let created = ModelBranch {
+                    base: values.clone(),
+                    values,
+                    expires_at: *expires_at,
+                };
+                model.insert(name.clone(), created);
             }
+            Step::Expire(name, at) => model.get_mut(name).unwrap().expires_at = *at,
             Step::Merge(name) => {
                 let branch = model.get_mut(name).unwrap();
                 let merged = branch.clone();
@@ -158,10 +170,11 @@ impl Step {
                 let updated = branch(name).update(update).await?;
                 assert!(matches!(updated, Updated::Done { .. }));
             }
-            Step::Create(name) => {
+            Step::Create(name, expires_at) => {
                 let name = name.parse().unwrap();
-                engine.main().create_branch(name).await?;
+                engine.main().create_branch_until(name, *expires_at).await?;
             }
+            Step::Expire(name, at) => branch(name).expire(*at).await?,
             Step::Merge(name) => {
                 let merged = branch(name).merge(OnConflict::UseBranch).await?;
                 assert!(matches!(merged, Merged::Done(_)));
@@ -209,7 +222,15 @@ async fn read_branch(engine: &LsmEngine, name: &str) -> Result<ModelBranch> {
             None => base.remove(&change.key),
         };
     }
-    Ok(ModelBranch { values, base })
+    let info = engine
+        .branches()
+        .into_iter()
+        .find(|b| b.name.to_string() == name);
+    Ok(ModelBranch {
+        values,
+        base,
+        expires_at: info.and_then(|info| info.expires_at),
+    })
 }
 
 /// Everything that the store holds, read in every way there is.
@@ -407,10 +428,12 @@ async fn run_on_failing_disk(
 /// Whether the branches that the step needs exist.
 fn can_run(step: &Step, model: &Model) -> bool {
     match step {
-        Step::Create(name) => !model.contains_key(name),
-        Step::Update(name, _) | Step::Merge(name) | Step::Refresh(name) | Step::Drop(name) => {
-            model.contains_key(name)
-        }
+        Step::Create(name, _) => !model.contains_key(name),
+        Step::Expire(name, _)
+        | Step::Update(name, _)
+        | Step::Merge(name)
+        | Step::Refresh(name)
+        | Step::Drop(name) => model.contains_key(name),
         Step::Reopen => true,
     }
 }
@@ -569,7 +592,7 @@ async fn soak_anomalies() {
 
 /// A store with a few branches and data files, and what it holds.
 async fn finished_store(dir: &Path, seed: u64) -> (LsmEngine, Model) {
-    let (steps, models) = script(seed, 60, first_model());
+    let (steps, models) = script(seed, 80, first_model());
     let mut engine = LsmEngine::open_with(dir, TINY).unwrap();
     for step in &steps {
         if let Step::Reopen = step {

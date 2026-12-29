@@ -49,10 +49,11 @@ async fn contents(engine: &LsmEngine) -> Value {
             .map(|r| json!([r.key, r.value, r.timestamp.to_string()]))
             .collect();
         let changes = branch.changes(Bound::Unbounded, usize::MAX).await.unwrap();
-        branches.insert(
-            info.name,
-            json!({ "parent": info.parent, "records": records, "changes": changes }),
-        );
+        let mut found = json!({ "parent": info.parent, "records": records, "changes": changes });
+        if let Some(at) = info.expires_at {
+            found["expires_at"] = json!(at);
+        }
+        branches.insert(info.name, found);
     }
     json!(branches)
 }
@@ -99,7 +100,7 @@ async fn reads_the_stores_of_earlier_versions() {
         check_vectors(&engine);
         stores += 1;
     }
-    assert!(stores >= 17 && with_vectors >= 2);
+    assert!(stores >= 20 && with_vectors >= 2);
 }
 
 #[tokio::test]
@@ -285,6 +286,12 @@ async fn write(store: &Path, options: Options) {
         let name = format!("kept{:02}", i).parse().unwrap();
         let kept = main.create_branch(name).await.unwrap();
         put(kept, "kept", (i..i + 3).collect()).await;
+    }
+    // Not for a long time, so that the store stays the same.
+    for (name, at) in [("expiring", Some(4_000_000_000)), ("lasting", None)] {
+        let name = name.parse().unwrap();
+        let branch = main.create_branch_until(name, Some(3_900_000_000)).await;
+        branch.unwrap().expire(at).await.unwrap();
     }
     // More than fits into one part of the saved state.
     for round in ["a", "b", "c"] {

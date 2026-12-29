@@ -406,8 +406,11 @@ async fn branches_can_be_compared_merged_refreshed_and_dropped() {
     agent.expect(&["BRANCH.USE", "try"], "OK").await;
     // A new branch is made from the one in use.
     agent.expect(&["BRANCH.CREATE", "deeper"], "OK").await;
-    main.expect(&["BRANCH.LIST"], "[[deeper try] [main nil] [try main]]")
-        .await;
+    main.expect(
+        &["BRANCH.LIST"],
+        "[[deeper try nil] [main nil nil] [try main nil]]",
+    )
+    .await;
 
     agent.expect(&["SET", "a", "2"], "OK").await;
     agent.expect(&["DEL", "b"], "1").await;
@@ -449,6 +452,45 @@ async fn branches_can_be_compared_merged_refreshed_and_dropped() {
     agent.expect_error(&["AUTH", "none", ""], "NOBRANCH").await;
     main.expect_error(&["TOKEN.LIST"], "ERR").await;
     main.expect_error(&["BACKUP.CREATE"], "ERR").await;
+}
+
+#[tokio::test]
+async fn branches_can_expire() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    let create = |name| ["BRANCH.CREATE", name, "EXPIRESIN", "3600", "FROM", "main"];
+    client.expect(&create("a"), "OK").await;
+    client.expect(&create("b"), "OK").await;
+    client.expect(&["BRANCH.EXPIRE", "b", "never"], "OK").await;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let list = client.call(&["BRANCH.LIST"]).await;
+    let at = list.strip_prefix("[[a main ").unwrap();
+    let (at, rest) = at.split_once(']').unwrap();
+    assert!((now + 3590..=now + 3600).contains(&at.parse().unwrap()));
+    assert_eq!(rest, " [b main nil] [main nil nil]]");
+
+    for time in [
+        "0",
+        "-1",
+        "soon",
+        "18446744073709551615",
+        "9223372036854775807",
+    ] {
+        for parts in [
+            &["BRANCH.EXPIRE", "a", time][..],
+            &["BRANCH.CREATE", "c", "EXPIRESIN", time],
+        ] {
+            client.expect_error(parts, "ERR").await;
+        }
+    }
+    client.expect_error(&["BRANCH.EXPIRE", "a"], "ERR").await;
+    client
+        .expect_error(&["BRANCH.EXPIRE", "main", "9"], "ERR")
+        .await;
+    client
+        .expect_error(&["BRANCH.EXPIRE", "c", "9"], "NOBRANCH")
+        .await;
+    assert_eq!(client.call(&["BRANCH.LIST"]).await, list);
 }
 
 #[tokio::test]
@@ -536,5 +578,5 @@ async fn invalid_branch_names_are_like_missing_branches() {
             client.expect_error(missing, "NOBRANCH").await;
         }
     }
-    client.expect(&["BRANCH.LIST"], "[[main nil]]").await;
+    client.expect(&["BRANCH.LIST"], "[[main nil nil]]").await;
 }

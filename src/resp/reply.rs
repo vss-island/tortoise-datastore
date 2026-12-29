@@ -88,7 +88,7 @@ impl From<DatastoreError> for Failure {
             | DatastoreError::RepeatedKey(_)
             | DatastoreError::NoAdminToken
             | DatastoreError::NoBackupFolder
-            | DatastoreError::TokenLifetime => "ERR",
+            | DatastoreError::Lifetime => "ERR",
             // Listed one by one, so that a new error has to be put on one side or the other.
             DatastoreError::Serde(_)
             | DatastoreError::IO(_)

@@ -9,7 +9,7 @@ To release a version, go through [the checklist](docs/testing.md#before-a-releas
 The first release.
 
 - **Redis protocol:** clients for Redis can read, write, scan and watch keys, and use transactions.
-- **Branches:** thousands of cheap branches, each with its own view of the data. Compare, merge, refresh or drop them.
+- **Branches:** thousands of cheap branches, each with its own view of the data. Compare, merge, refresh or drop them, or let them expire.
 - **Vectors:** sets of vectors with the commands of Redis, searched by similarity and by their attributes, also in branches.
 - **Safe updates:** change a key only if it still has the version that you read, or several keys at once.
 - **Durability:** a write is confirmed only once it is on disk. Checksums find damage in the log and in data files.
