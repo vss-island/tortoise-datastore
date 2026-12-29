@@ -42,6 +42,13 @@ pub trait ClientStream: AsyncRead + AsyncWrite + Unpin + Sync {
     fn left(&self) -> impl Future<Output = ()> + Send;
 }
 
+#[cfg(any(test, fuzzing))]
+impl ClientStream for tokio::io::DuplexStream {
+    async fn left(&self) {
+        std::future::pending().await
+    }
+}
+
 impl ClientStream for TcpStream {
     async fn left(&self) {
         // Commands that are waiting make the stream ready too, so this can't just wait for that.
@@ -341,12 +348,6 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::DuplexStream;
     use tokio::sync::Semaphore;
-
-    impl ClientStream for DuplexStream {
-        async fn left(&self) {
-            std::future::pending().await
-        }
-    }
 
     const ADMIN: &str = "an-admin-token-for-tests";
     const GET: &str = "*2\r\n$3\r\nGET\r\n$1\r\na\r\n";

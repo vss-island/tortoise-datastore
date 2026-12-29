@@ -29,6 +29,10 @@ jobs:
     - uses: Swatinem/rust-cache@v2
     - run: cargo fmt --check
     - run: cargo clippy --all-targets --locked -- -D warnings
+    # The code that is only there for the fuzzers, which are not built here.
+    - run: cargo check --lib --locked
+      env:
+        RUSTFLAGS: --cfg fuzzing -D warnings
 
   test:
     runs-on: ubuntu-latest
