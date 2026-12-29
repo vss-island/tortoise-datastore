@@ -494,6 +494,33 @@ pub async fn read(command: KeyCommand, branch: &Branch) -> std::result::Result<R
     run_blocking(move |stop| View::new(&snapshot, stop).run(&command)).await?
 }
 
+/// Answers of commands, and the commands that have none yet.
+type Answered = (Vec<std::result::Result<Reply, Failure>>, Vec<KeyCommand>);
+
+/// Answers commands that only read, like `read` for each of them but all at the same moment. Ends
+/// once the answers have `enough` bytes. At least one command is answered.
+pub async fn read_first(
+    mut commands: Vec<KeyCommand>,
+    enough: usize,
+    branch: &Branch,
+) -> std::result::Result<Answered, Failure> {
+    let snapshot = branch.snapshot()?;
+    let answered = run_blocking(move |stop| {
+        let (mut answers, mut bytes) = (Vec::with_capacity(commands.len()), 0);
+        for command in &commands {
+            let mut view = View::new(&snapshot, stop);
+            answers.push(view.run(command));
+            bytes += view.answer_bytes;
+            if bytes >= enough || stop.load(Relaxed) {
+                break;
+            }
+        }
+        let left = commands.split_off(answers.len());
+        (answers, left)
+    });
+    Ok(answered.await?)
+}
+
 /// Runs something that reads files or takes long. It is told to stop if the answer isn't awaited
 /// any more.
 pub async fn run_blocking<T: Send + 'static>(
