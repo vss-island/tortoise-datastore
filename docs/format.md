@@ -25,6 +25,8 @@ A key is UTF-8 text. New ones have 1 to 16 KiB and don't start with a NUL charac
 
 Keys that start with a NUL character belong to Tortoise, and clients can't use them. The [sets of vectors](../src/datastore/vectors/mod.rs) are such records, and each [vector](../src/datastore/vectors/vector.rs) has the version of its layout in its first bytes.
 
+Indexes for `KV.SCAN` with `WHERE` are only in memory, see [index.rs](../src/datastore/index.rs), and so are the codes of vectors. Nothing in the data folder depends on them.
+
 ## Versions
 
 The first entry of the log has its version, and each data file has one too. A version of Tortoise reads all versions up to its own.

@@ -27,6 +27,16 @@ const NEW_SET: &str = "new";
 /// Far below the limit, so that this doesn't take too long.
 const MAX_UPDATE_BYTES: usize = 256 * 1024;
 
+/// What the field `t` of some values has in its list.
+const TEXTS: [&str; 4] = ["a", "b", "c", "\u{0}\n\"é"];
+
+/// Whether a scan for this text finds the value.
+fn has_text(value: &[u8], text: &str) -> bool {
+    let json = serde_json::from_slice::<serde_json::Value>(value).unwrap_or_default();
+    let texts = json["t"].as_array().map_or(&[][..], Vec::as_slice);
+    texts.iter().any(|found| found == text)
+}
+
 /// A state that the store may have been in, from when it could first have been true until it
 /// was certainly over.
 #[derive(Clone)]
@@ -252,8 +262,17 @@ impl Worker {
         let fill = |len: usize| format!("{written} {}", "v".repeat(len)).into();
         match self.rng.gen_range(0..1000) {
             // The same few values again, for merges of equal changes.
-            0..=199 => ["", "same", "\u{0}\n\"é"][self.rng.gen_range(0..3)].into(),
-            200..=994 => fill(self.rng.gen_range(0..200)),
+            0..=99 => ["", "same", "\u{0}\n\"é"][self.rng.gen_range(0..3)].into(),
+            100..=299 => {
+                let mut texts = TEXTS.to_vec();
+                texts.shuffle(&mut self.rng);
+                texts.truncate(self.rng.gen_range(0..=2));
+                let written = self.rng.gen::<bool>().then_some(written);
+                serde_json::json!({ "n": written, "t": texts })
+                    .to_string()
+                    .into()
+            }
+            300..=994 => fill(self.rng.gen_range(0..200)),
             995..=998 => fill(self.rng.gen_range(0..50_000)),
             _ => fill(MAX_UPDATE_BYTES - 30),
         }
@@ -318,11 +337,14 @@ impl Worker {
         let start = self.rng.gen::<bool>().then_some(start);
         let end = self.rng.gen::<bool>().then_some(end);
         let limit = self.rng.gen_range(1..=1000);
+        let text = *TEXTS.choose(&mut self.rng).unwrap();
+        let text = self.rng.gen::<bool>().then_some(text);
         let ask = Ask::Scan {
             branch: branch.clone(),
             prefix: prefix_of(self.number),
             start: start.clone(),
             end: end.clone(),
+            text,
             limit,
         };
         self.read(ask, |model, answer| {
@@ -338,6 +360,7 @@ impl Worker {
                 .filter(|(key, _)| !key.starts_with('\0'))
                 .filter(|(key, _)| start.as_ref().is_none_or(|start| *key >= start))
                 .filter(|(key, _)| end.as_ref().is_none_or(|end| *key < end))
+                .filter(|(_, held)| text.is_none_or(|text| has_text(&held.value, text)))
                 .map(|(key, held)| (key, &held.value, key.len() + held.value.len()));
             let (count, next) = first_page(expected.clone().map(|(k, _, len)| (k, len)), limit);
             same(items.len(), count)?;
@@ -506,6 +529,7 @@ impl Worker {
             prefix: format!("\0s{}", prefix_of(self.number)),
             start: None,
             end: None,
+            text: None,
             limit: 1000,
         };
         self.read(ask, |model, answer| {

@@ -68,7 +68,7 @@ Any other command or option is an error, never ignored. Keys must be UTF-8 text 
 | `KV.SET key value [NX \| XX \| IFVERSION version]` | The new version. Null if the key didn't exist, did, or has another version, and then nothing changes. |
 | `KV.DEL key [IFVERSION version]` | 1, or 0 if there was no such key. Null if it has another version. |
 | `KV.UPDATE [IFVERSION key version \| IFMISSING key \| IFEXISTS key ...] SET key value \| DEL key ...` | Makes all changes, or none if a condition doesn't hold. `UPDATED` and the new version of each changed key in order, or `REFUSED` and the keys that are in the way with their versions. |
-| `KV.SCAN [PREFIX text] [START key] [END key] [LIMIT count]` | The key to pass as `START` for the next page, which is null on the last one, and a list of keys with their values and versions, in key order. |
+| `KV.SCAN [PREFIX text] [START key] [END key] [WHERE field value] [LIMIT count]` | The key to pass as `START` for the next page, which is null on the last one, and a list of keys with their values and versions, in key order. `WHERE` only lists some of them, see [below](#find-keys-by-what-is-in-their-values). |
 | `VEC.LIST [START name] [LIMIT count]` | A page of the sets of [vectors](#vectors): the name to pass as `START` for the next page, or null, and a list of names. |
 | `VEC.CREATE set numbers [DISTANCE COSINE \| DOT \| EUCLIDEAN]` | Makes an empty set for vectors with that many numbers, and says how to [compare them](#vectors). 1, or 0 if there is such a set already. An error if there is one that is different. |
 | `VEC.DROP set` | 1, or 0 if there was no such set. Deletes the set with all its vectors. |
@@ -87,6 +87,19 @@ Any other command or option is an error, never ignored. Keys must be UTF-8 text 
 A page ends once its keys and values reach 4 MiB, so it can hold fewer items than `LIMIT`, which is 100 by default and at most 1,000, even if more follow. The key for the next page is null only on the last one.
 
 A merge with conflicts and a refused update are answers and not errors, so check the first word.
+
+### Find keys by what is in their values
+
+`KV.SCAN` with `WHERE` only lists keys whose value is a JSON object with a certain text in a field, or in the list that the field holds:
+
+```sh
+redis-cli -p 8089 SET note:1 '{"title":"Soup","tags":["food","winter"]}'
+redis-cli -p 8089 KV.SCAN PREFIX note: WHERE tags food
+```
+
+It combines with the other options, and works the same in branches. Nothing has to be set up: Tortoise makes an index the first time that it needs one, and keeps it in memory, up to 64 MB for all of them. Writes don't get slower. The first scan for a field reads all values in its range, about half a second for a million small ones, and so does the first one after a restart. Later scans take a few milliseconds, and only have to read what is new.
+
+The text must be the same, with the same case. Whole numbers, `true` and `false` match as they are written in JSON, such as `WHERE size 12`. Other numbers, `null` and what is inside of nested objects or lists never match. A scan can have one `WHERE`.
 
 ### Errors
 
