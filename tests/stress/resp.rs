@@ -436,7 +436,7 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
         }
         Ask::Branches => {
             let branches = reply.each(|branch| {
-                let [name, parent] = branch.items()?;
+                let [name, parent, _expires_at] = branch.items()?;
                 let parent = parent.optional()?.map(|parent| parent.to_string());
                 Some((name.text()?.to_string(), parent))
             });

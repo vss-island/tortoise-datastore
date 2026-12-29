@@ -72,8 +72,9 @@ Any other command or option is an error, never ignored. Keys must be UTF-8 text 
 | `VEC.LIST [START name] [LIMIT count]` | A page of the sets of [vectors](#vectors): the name to pass as `START` for the next page, or null, and a list of names. |
 | `VEC.DROP set` | 1, or 0 if there was no such set. Deletes the set with all its vectors. |
 | `BRANCH.USE name` | `OK`. Commands on this connection now work on that branch. |
-| `BRANCH.CREATE name [FROM branch]` | `OK`. Without `FROM`, the new branch is made from the one in use. |
-| `BRANCH.LIST` | Each branch and what it was made from. |
+| `BRANCH.CREATE name [FROM branch] [EXPIRESIN seconds]` | `OK`. Without `FROM`, the new branch is made from the one in use. |
+| `BRANCH.EXPIRE name seconds \| NEVER` | `OK`. The branch is dropped that many seconds from now, or not any more. |
+| `BRANCH.LIST` | Each branch, what it was made from, and when it expires, in seconds since 1970, or null. |
 | `BRANCH.CHANGES name [START key] [LIMIT count]` | Like `KV.SCAN`, a page of keys that the branch changed, with their values before and after. |
 | `BRANCH.MERGE name [ONCONFLICT FAIL \| BRANCH \| PARENT]` | `MERGED` and how many keys changed, or `CONFLICTS`, how many there are, and the first ones: key, value before, in the branch and in its parent. |
 | `BRANCH.REFRESH name [ONCONFLICT FAIL \| BRANCH \| PARENT]` | `REFRESHED` and how many changes the branch still has of its own, or conflicts as above. |
@@ -195,6 +196,15 @@ redis-cli -p 8089 BRANCH.DROP try-1
 
 To keep an agent away from `main`, give it `redis://try-1@127.0.0.1:8089` as the address of its store. On its own this prevents mistakes, not attacks, because the agent can switch to another branch. To enforce it, also give the agent [a token for that branch](#limit-access).
 
+Agents can crash or forget to clean up, and each branch that they leave behind keeps [old data on disk](#disk-space). So give a branch a time to live, such as a day:
+
+```sh
+redis-cli -p 8089 BRANCH.CREATE try-2 EXPIRESIN 86400
+redis-cli -p 8089 BRANCH.EXPIRE try-2 86400
+```
+
+The second command gives it another day from now. Using or merging the branch doesn't. Once the time is over, the server drops the branch within a few seconds, with its unmerged changes and [its tokens](#limit-access), just like `BRANCH.DROP`. That goes by the clock of the server, and if the server was stopped at that time, by when it starts again. This is also true for a [backup](#back-up-and-restore) that you start later.
+
 If both sides set a key to different values, a merge or a refresh changes nothing. It answers `CONFLICTS`, how many there are, and up to 1,000 of them or 4 MiB, each with the key, its value before, in the branch, and in its parent.
 
 Add `ONCONFLICT BRANCH` or `ONCONFLICT PARENT` to pick a side for all of them. A refresh is a good time to do that for a branch that is in use for long, because it changes nothing in the parent, and you can check the result before you merge.
@@ -231,7 +241,7 @@ The answer has the token, which starts with `tortoise_`, its id, and what it all
 | A token for | allows |
 | --- | --- |
 | One branch, `READ` | Reading that branch's keys and its changes. |
-| One branch, `WRITE` | Also storing and deleting keys in that branch. Not merging it, since that changes the parent, not refreshing it, since that shows what is in the parent now, and not making or deleting branches. |
+| One branch, `WRITE` | Also storing and deleting keys in that branch. Not merging it, since that changes the parent, not refreshing it, since that shows what is in the parent now, and not making or deleting branches, or changing when they expire. |
 | `*`, `READ` | Reading every branch, and listing them. |
 | `*`, `WRITE` | Everything except managing tokens. |
 
@@ -324,7 +334,7 @@ On SIGTERM or Ctrl+C the server accepts no new connections, finishes the command
 
 ## Disk space
 
-Deleting keys or overwriting them with much smaller values frees their space in the background, once that is worth rewriting the older files for, which is at about a quarter of their size. Until then the old values stay on disk. They also stay as long as a branch still has them, so delete branches that you no longer need.
+Deleting keys or overwriting them with much smaller values frees their space in the background, once that is worth rewriting the older files for, which is at about a quarter of their size. Until then the old values stay on disk. They also stay as long as a branch still has them, so delete branches that you no longer need, or let them [expire](#branches).
 
 ## Back up and restore
 
@@ -385,6 +395,8 @@ If you start an earlier version on the data folder by mistake, it refuses to run
 cargo test
 ```
 
+With a `redis-server` installed, this also compares Tortoise's answers with Redis.
+
 Pull requests must also pass these checks:
 
 ```sh
@@ -393,6 +405,8 @@ cargo clippy --all-targets -- -D warnings
 cargo deny check advisories sources  # Known vulnerabilities. Needs `cargo install cargo-deny`.
 docker build -t tortoise . && scripts/test-container.sh tortoise
 ```
+
+[docs/testing.md](docs/testing.md) describes what the tests cover, how to run them for longer, and what to check before a release.
 
 `tests/formats` has stores that earlier versions wrote, which every version must be able to read. If you change what is stored, follow [the rules for that](docs/format.md#changing-the-format).
 

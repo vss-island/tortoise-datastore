@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
-use std::fs::{self, File};
 use std::ops::Bound;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -13,6 +12,7 @@ use tracing::{error, info, warn};
 
 use super::backup::{self, Checked};
 use super::branches::{size, BranchData, BranchInfo, Branches, Change, Flushed, State};
+use super::disk::{self as fs, File};
 use super::folder::{Folder, OpenFiles};
 use super::ids::{BranchId, FileId};
 use super::key::Key;
@@ -211,6 +211,12 @@ enum Command {
     Create {
         name: BranchName,
         parent: BranchName,
+        expires_at: Option<u64>,
+        answer: Answer<()>,
+    },
+    Expire {
+        name: BranchName,
+        at: Option<u64>,
         answer: Answer<()>,
     },
     Merge(MergeRequest),
@@ -219,6 +225,12 @@ enum Command {
     Drop {
         name: BranchName,
         answer: Answer<()>,
+    },
+    /// Drops the branch if it has expired at this time, and answers whether it had.
+    DropExpired {
+        name: BranchName,
+        now: u64,
+        answer: Answer<bool>,
     },
     /// A merge of data files has ended.
     Compacted {
@@ -363,6 +375,13 @@ impl LsmEngine {
         branches.list()
     }
 
+    /// The names of up to `limit` branches that have expired at this time.
+    pub(crate) fn expired(&self, now: u64, limit: usize) -> Vec<BranchName> {
+        let branches = self.branches.read().unwrap();
+        let expired = branches.expired(now).take(limit);
+        expired.map(|branch| branch.name.clone()).collect()
+    }
+
     /// Copies the store as it is now, with all branches, to the new folder `to`. Reads and
     /// writes go on meanwhile. The copy can be opened like any store.
     pub async fn backup(&self, to: impl Into<PathBuf>) -> Result<Checked> {
@@ -442,7 +461,7 @@ impl LsmEngine {
     }
 
     #[cfg(test)]
-    async fn settle(&self) {
+    pub(super) async fn settle(&self) {
         let (answer, settled) = oneshot::channel();
         assert!(self.writer.commands.send(Command::Settle(answer)).is_ok());
         settled.await.unwrap();
@@ -533,16 +552,44 @@ impl Branch {
 
     /// Makes a new branch that starts out equal to this one.
     pub async fn create_branch(&self, name: BranchName) -> Result<Branch> {
+        self.create_branch_until(name, None).await
+    }
+
+    /// The same, but the new branch expires at this time, in seconds since 1970.
+    pub async fn create_branch_until(
+        &self,
+        name: BranchName,
+        expires_at: Option<u64>,
+    ) -> Result<Branch> {
         let parent = self.name.clone();
         let created = self.engine.branch(name.clone());
         self.engine
             .send(|answer| Command::Create {
                 name,
                 parent,
+                expires_at,
                 answer,
             })
             .await?;
         Ok(created)
+    }
+
+    /// Lets the branch expire at this time, in seconds since 1970, or never. The engine doesn't
+    /// drop expired branches by itself, see `AccessControl::drop_expired_branches`.
+    pub async fn expire(&self, at: Option<u64>) -> Result<()> {
+        let name = self.name.clone();
+        self.engine
+            .send(|answer| Command::Expire { name, at, answer })
+            .await
+    }
+
+    /// Drops the branch if it has expired at this time, and returns whether it had. If there
+    /// is no such branch, it hadn't.
+    pub async fn drop_if_expired(&self, now: u64) -> Result<bool> {
+        let name = self.name.clone();
+        self.engine
+            .send(|answer| Command::DropExpired { name, now, answer })
+            .await
     }
 
     /// Up to `limit` keys that this branch changed since it was made or last merged.
@@ -920,9 +967,21 @@ impl Writer {
             Command::Create {
                 name,
                 parent,
+                expires_at,
                 answer,
             } => {
-                let outcome = create(batch, name, &parent);
+                let outcome = create(batch, name, &parent, expires_at);
+                batch.answer(answer, outcome);
+            }
+            Command::Expire { name, at, answer } => {
+                let outcome = match batch.branches.find(&name) {
+                    Ok(branch) if branch.id == BranchId::MAIN => Err(DatastoreError::MainBranch),
+                    Ok(branch) => {
+                        let branch = branch.id;
+                        Ok(((), Some(Entry::Expire { branch, at })))
+                    }
+                    Err(e) => Err(e),
+                };
                 batch.answer(answer, outcome);
             }
             Command::Merge(request) => {
@@ -959,13 +1018,19 @@ impl Writer {
             Command::Drop { name, answer } => {
                 let outcome = match batch.branches.find(&name).cloned() {
                     Ok(branch) if branch.id == BranchId::MAIN => Err(DatastoreError::MainBranch),
-                    Ok(branch) => {
-                        batch.note_released(&branch, &[&branch.state, &branch.base]);
-                        Ok(((), Some(Entry::Drop { branch: branch.id })))
-                    }
+                    Ok(branch) => Ok(((), Some(drop_branch(batch, &branch)))),
                     Err(e) => Err(e),
                 };
                 batch.answer(answer, outcome);
+            }
+            Command::DropExpired { name, now, answer } => {
+                let found = batch.branches.find(&name).ok().cloned();
+                let expired = found.filter(|branch| branch.expires_at.is_some_and(|at| at <= now));
+                let outcome = match expired {
+                    Some(branch) => (true, Some(drop_branch(batch, &branch))),
+                    None => (false, None),
+                };
+                batch.answer(answer, Ok(outcome));
             }
             Command::Compacted {
                 branch,
@@ -1010,7 +1075,9 @@ impl Writer {
 
     /// Logs the batch, then shows it to reads and confirms it.
     fn commit(&mut self, mut batch: Batch) -> Result<()> {
-        if !batch.lines.is_empty() {
+        // Also if there is nothing to log, once the log has failed. What failed can be there
+        // after a restart, so even "there was nothing to delete" could turn out wrong.
+        if !batch.lines.is_empty() || self.wal.failed() {
             let started = Instant::now();
             let appended = self.wal.append(&batch.lines);
             // Before the answers, so that a client that sees a failure can see it here too.
@@ -1485,13 +1552,33 @@ fn apply_update(batch: &mut Batch, branch: &BranchName, update: Update) -> Outco
     Ok((Updated::Done { versions, written }, entry))
 }
 
-fn create(batch: &Batch, name: BranchName, parent: &BranchName) -> Outcome<()> {
+fn create(
+    batch: &mut Batch,
+    name: BranchName,
+    parent: &BranchName,
+    expires_at: Option<u64>,
+) -> Outcome<()> {
     let parent = batch.branches.find(parent)?.id;
     if batch.branches.find(&name).is_ok() {
         return Err(DatastoreError::BranchExists(name.to_string()));
     }
     let id = batch.branches.next_branch;
-    Ok(((), Some(Entry::Create { id, name, parent })))
+    let create = Entry::Create { id, name, parent };
+    if expires_at.is_none() {
+        return Ok(((), Some(create)));
+    }
+    // Both are saved or neither, because they are in the same batch.
+    batch.add(create)?;
+    let expire = Entry::Expire {
+        branch: id,
+        at: expires_at,
+    };
+    Ok(((), Some(expire)))
+}
+
+fn drop_branch(batch: &mut Batch, branch: &BranchData) -> Entry {
+    batch.note_released(branch, &[&branch.state, &branch.base]);
+    Entry::Drop { branch: branch.id }
 }
 
 fn merge(batch: &mut Batch, id: BranchId, request: &MergeRequest) -> Outcome<Merged> {
@@ -1612,6 +1699,7 @@ mod tests {
     use crate::datastore::{Expected, Version};
     use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
     use std::collections::BTreeMap;
+    use std::fs;
 
     const RECOVER: Options = Options {
         max_recent_records: 1000,
@@ -1906,6 +1994,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refuses_a_log_in_which_a_saved_state_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        write_keys(&engine, 30).await;
+        for name in ["a", "b", "c"] {
+            engine.put(to_key(name), "main".into()).await.unwrap();
+            let branch = engine.main().create_branch(named(name)).await.unwrap();
+            branch.put(to_key(name), "own".into()).await.unwrap();
+        }
+        engine.settle().await;
+        let backups = tempfile::tempdir().unwrap();
+        let saved = backups.path().join("b");
+        engine.backup(&saved).await.unwrap();
+        let log = saved.join("wal.log");
+        let bytes = fs::read(&log).unwrap();
+        let lines: Vec<&[u8]> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
+        let mut removed = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if line.starts_with(b"{\"files\"") || line.starts_with(b"{\"recent\"") {
+                let rest = [&lines[..i], &lines[i + 1..]].concat().concat();
+                fs::write(&log, crate::datastore::wal::with_new_checksums(&rest)).unwrap();
+                let line = String::from_utf8_lossy(line);
+                assert!(crate::check_store(&saved).is_err(), "without {line}");
+                removed += 1;
+            }
+        }
+        assert!(removed > 4, "only {removed} lines");
+    }
+
+    #[tokio::test]
     async fn recovers_the_rest_when_the_line_that_made_a_branch_is_damaged() {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
@@ -2085,6 +2203,7 @@ mod tests {
         base: Values,
         /// Tells apart branches that had the same name one after the other.
         id: u64,
+        expires_at: Option<u64>,
     }
 
     /// What the store should hold, by the name of the branch.
@@ -2107,6 +2226,7 @@ mod tests {
         assert_eq!(infos.len(), model.len());
         for (info, (name, expected)) in infos.iter().zip(model) {
             assert_eq!(&info.name, name);
+            assert_eq!(info.expires_at, expected.expires_at);
             let parent = model.iter().find(|(_, b)| Some(b.id) == expected.parent);
             assert_eq!(info.parent.as_ref(), parent.map(|(name, _)| name));
 
@@ -2202,7 +2322,8 @@ mod tests {
             }
             70..=81 => {
                 let new = named(&format!("b{}", rng.gen_range(0..12)));
-                let created = branch.create_branch(new.clone()).await;
+                let expires_at = rng.gen_bool(0.3).then(|| rng.gen_range(0..100));
+                let created = branch.create_branch_until(new.clone(), expires_at).await;
                 if model.contains_key(&new) {
                     assert!(matches!(created, Err(DatastoreError::BranchExists(_))));
                     return;
@@ -2214,10 +2335,34 @@ mod tests {
                     values: parent.values.clone(),
                     base: parent.values.clone(),
                     id: step,
+                    expires_at,
                 };
                 model.insert(new, created);
             }
-            82..=93 => {
+            82..=84 => {
+                let at = rng.gen_bool(0.7).then(|| rng.gen_range(0..100));
+                let result = branch.expire(at).await;
+                if name == BranchName::main() {
+                    assert!(matches!(result, Err(DatastoreError::MainBranch)));
+                } else {
+                    result.unwrap();
+                    model.get_mut(&name).unwrap().expires_at = at;
+                }
+            }
+            85 => {
+                let now = rng.gen_range(0..60);
+                let expired = |branch: &ModelBranch| branch.expires_at.is_some_and(|at| at <= now);
+                let mut found = engine.expired(now, usize::MAX);
+                found.sort();
+                let expected = model.iter().filter(|(_, branch)| expired(branch));
+                assert!(found.iter().eq(expected.map(|(name, _)| name)));
+                let has_expired = expired(&model[&name]);
+                assert_eq!(branch.drop_if_expired(now).await.unwrap(), has_expired);
+                if has_expired {
+                    model.remove(&name);
+                }
+            }
+            86..=94 => {
                 let policy = [
                     OnConflict::Fail,
                     OnConflict::UseBranch,
@@ -2296,6 +2441,7 @@ mod tests {
             values: Values::new(),
             base: Values::new(),
             id: u64::MAX,
+            expires_at: None,
         };
         Model::from([(BranchName::main(), main)])
     }
@@ -2311,10 +2457,15 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|e| e == ending))
             .filter(|path| !path.ends_with("00.sst"))
-            .map(|path| {
+            .filter_map(|path| {
                 let name = path.with_extension("sst");
                 let name = name.file_name().unwrap().to_str().unwrap().to_string();
-                (name, fs::read(path).unwrap())
+                match fs::read(path) {
+                    Ok(bytes) => Some((name, bytes)),
+                    // Not needed any more, and deleted once the last thread was done with it.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => panic!("{name}: {e}"),
+                }
             })
             .collect()
     }
@@ -2361,6 +2512,7 @@ mod tests {
                 values: values.clone(),
                 base: values,
                 id: i,
+                expires_at: None,
             };
             model.insert(name.clone(), created);
             if i % 3 == 0 {
@@ -2629,6 +2781,58 @@ mod tests {
             parent: Some("main".into()),
         };
         assert_eq!(refreshed.unwrap(), Merged::Conflicts(vec![conflict]));
+    }
+
+    #[tokio::test]
+    async fn a_merge_waits_for_a_refresh_of_the_branch_it_goes_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        let main = engine.main();
+        main.put(to_key("k"), "old".into()).await.unwrap();
+        let child = main.create_branch(named("child")).await.unwrap();
+        let grandchild = child.create_branch(named("grandchild")).await.unwrap();
+        main.put(to_key("k"), "main".into()).await.unwrap();
+        put_many(&child, "y", 3_000).await;
+        grandchild.put(to_key("k"), "new".into()).await.unwrap();
+        // Takes longer to prepare than the refresh.
+        put_many(&grandchild, "x", 40_000).await;
+        let (refreshed, merged) = tokio::join!(
+            child.refresh(OnConflict::Fail),
+            grandchild.merge(OnConflict::Fail),
+        );
+        assert_eq!(refreshed.unwrap(), Merged::Done(3_000));
+        let conflict = Conflict {
+            key: "k".into(),
+            base: Some("old".into()),
+            branch: Some("new".into()),
+            parent: Some("main".into()),
+        };
+        assert_eq!(merged.unwrap(), Merged::Conflicts(vec![conflict]));
+    }
+
+    #[tokio::test]
+    async fn a_write_to_the_parent_during_a_merge_can_be_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        let main = engine.main();
+        main.put(to_key("k"), "old".into()).await.unwrap();
+        let child = main.create_branch(named("child")).await.unwrap();
+        child.put(to_key("k"), "new".into()).await.unwrap();
+        put_many(&child, "x", 40_000).await;
+        let write = async {
+            // Once this is done, the merge is being prepared.
+            main.put(to_key("other"), "v".into()).await.unwrap();
+            main.put(to_key("k"), "main".into()).await.unwrap();
+        };
+        let (merged, _) = tokio::join!(child.merge(OnConflict::Fail), write);
+        let conflict = Conflict {
+            key: "k".into(),
+            base: Some("old".into()),
+            branch: Some("new".into()),
+            parent: Some("main".into()),
+        };
+        assert_eq!(merged.unwrap(), Merged::Conflicts(vec![conflict]));
+        assert_eq!(read(&engine, "k").await, Some("main".to_string()));
     }
 
     /// Three generations are written to, merged and refreshed at once. Each writer has keys of

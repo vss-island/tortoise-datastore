@@ -319,6 +319,7 @@ async fn main() -> Result<()> {
         metrics: metrics.clone().into_inner(),
         backups: backups.clone(),
     };
+    tokio::spawn(access.clone().drop_expired_branches(engine.clone()));
     let app_access = access.clone();
     let server = HttpServer::new(move || {
         App::new()

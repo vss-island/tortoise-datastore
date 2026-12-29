@@ -6,6 +6,7 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+futures-util = "0.3"
 # Without HTTP/2, because the version of h2 that actix-web uses has a known memory problem.
 actix-web = { version = "4.9", default-features = false, features = ["macros", "openssl", "unicode"] }
 openssl = { version = "0.10", features = ["v110"] }
@@ -31,7 +32,6 @@ base64 = "0.22"
 libc = "0.2"
 
 [dev-dependencies]
-futures-util = "0.3"
 tempfile = "3"
 
 [[bench]]
@@ -41,3 +41,10 @@ harness = false
 [lints.clippy]
 # Handlers return a ready response as the error.
 result_large_err = "allow"
+
+[profile.test]
+# The tests of the storage engine take twice as long without it.
+opt-level = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

@@ -2,14 +2,14 @@
 
 Tortoise follows [semantic versioning](https://semver.org). From 1.0 on, a new major version is needed to change or remove a command, and every version reads the stores of all earlier ones.
 
-To release a version, set it in `Cargo.toml`, write its section here, merge that, and push a tag with the same version, such as `v1.0.0`. GitHub then tests it, and publishes the image and the release with the text of that section.
+To release a version, go through [the checklist](docs/testing.md#before-a-release). Then set the version in `Cargo.toml`, write its section here, merge that, and push a tag with the same version, such as `v1.0.0`. GitHub then tests it, and publishes the image and the release with the text of that section.
 
 ## 1.0.0
 
 The first release.
 
 - **Redis protocol:** clients for Redis can read, write, scan and watch keys, and use transactions.
-- **Branches:** thousands of cheap branches, each with its own view of the data. Compare, merge, refresh or drop them.
+- **Branches:** thousands of cheap branches, each with its own view of the data. Compare, merge, refresh or drop them, or let them expire.
 - **Vectors:** sets of vectors with the commands of Redis, searched by similarity and by their attributes, also in branches.
 - **Safe updates:** change a key only if it still has the version that you read, or several keys at once.
 - **Durability:** a write is confirmed only once it is on disk. Checksums find damage in the log and in data files.

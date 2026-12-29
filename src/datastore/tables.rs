@@ -13,7 +13,6 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::fs;
 use std::io::ErrorKind;
 use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
@@ -22,9 +21,10 @@ use std::sync::{Arc, OnceLock};
 
 use tracing::{error, info, warn};
 
+use super::disk as fs;
 use super::folder::Folder;
 use super::ids::FileId;
-use super::table::{sync_dir, Table, TableBuilder, TableIter};
+use super::table::{sync_dir, takes_shortcuts, Table, TableBuilder, TableIter};
 use super::Record;
 use crate::error::DatastoreError;
 use crate::Result;
@@ -106,9 +106,10 @@ pub fn get_from(
     let mut best = recent;
     for file in files.iter().rev() {
         let table = file.table();
-        if best
-            .as_ref()
-            .is_some_and(|best| best.timestamp >= table.max_timestamp())
+        if takes_shortcuts()
+            && best
+                .as_ref()
+                .is_some_and(|best| best.timestamp >= table.max_timestamp())
         {
             continue;
         }
@@ -433,7 +434,7 @@ fn numbered_files(dir: &Path, extension: &str) -> Result<Vec<(FileId, PathBuf)>>
         .into_iter()
         .filter_map(|path| {
             Some((
-                path.file_stem()?.to_str()?.parse().map(FileId::new).ok()?,
+                FileId::try_from(path.file_stem()?.to_str()?.parse::<u64>().ok()?).ok()?,
                 path,
             ))
         })
