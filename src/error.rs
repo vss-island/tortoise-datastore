@@ -87,8 +87,11 @@ pub enum DatastoreError {
     )]
     OwnData,
 
-    #[error("The two servers have different histories, so one can't become a copy of the other. Start the copy with an empty folder")]
+    #[error("The two servers have different histories, or the copy has changes that the other one has lost. Use the copy instead, or start it again with an empty folder")]
     OtherHistory,
+
+    #[error("The copy has changes that this server has lost. Use the copy instead, or start it again with an empty folder")]
+    CopyIsAhead,
 
     #[error("Could not get random bytes: {0}")]
     Random(String),

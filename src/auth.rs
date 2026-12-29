@@ -19,7 +19,7 @@ use actix_web::{
 use futures_util::future::join_all;
 use openssl::{memcmp, sha::sha256};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, MutexGuard, OwnedRwLockReadGuard};
+use tokio::sync::{watch, Mutex, MutexGuard, OwnedRwLockReadGuard};
 use tracing::{error, info};
 
 use crate::datastore::{hex, random_hex};
@@ -169,6 +169,8 @@ struct Tokens {
     grants: RwLock<Grants>,
     /// Held while the tokens change, so that changes to the file can't overtake each other.
     changing: Mutex<()>,
+    /// Tells copies of this server that the tokens have changed.
+    changed: watch::Sender<()>,
 }
 
 impl AccessControl {
@@ -208,6 +210,7 @@ impl AccessControl {
             admin_hash: sha256(admin_token.as_bytes()),
             grants: RwLock::new(grants),
             changing: Mutex::new(()),
+            changed: watch::Sender::new(()),
         }))))
     }
 
@@ -254,6 +257,38 @@ impl AccessControl {
                     info!("Dropped branch {}, because it has expired", branch.name());
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Accepts exactly the tokens of the server that this one is a copy of, as `TokenFeed` has
+    /// them. Waits until nobody uses the others any more.
+    pub(crate) async fn replace_tokens(&self, tokens: &[u8]) -> Result<()> {
+        let new: Grants = serde_json::from_slice(tokens)?;
+        let Some(tokens) = &self.0 else {
+            // Without them, everyone would have access here.
+            return match new.is_empty() {
+                true => Ok(()),
+                false => Err(DatastoreError::NoAdminToken),
+            };
+        };
+        let changing = tokens.changing.lock().await;
+        let mut gone = Vec::new();
+        let old = tokens.grants.read().unwrap().clone();
+        tokens
+            .update(&changing, |grants| {
+                *grants = new;
+                for (id, old) in old {
+                    match grants.get_mut(&id) {
+                        // The same token, which requests can be using.
+                        Some(grant) => grant.in_use = old.in_use,
+                        None => gone.push(old.in_use),
+                    }
+                }
+            })
+            .await?;
+        for in_use in gone {
+            let _ = in_use.write().await;
         }
         Ok(())
     }
@@ -310,6 +345,7 @@ impl Tokens {
         tokio::task::spawn_blocking(move || {
             save(&tokens.path, &grants)?;
             *tokens.grants.write().unwrap() = grants;
+            tokens.changed.send_replace(());
             Ok(())
         })
         .await?
@@ -488,6 +524,16 @@ impl Caller {
         }
     }
 
+    /// The tokens as they are stored, for a copy of the whole server.
+    pub(crate) fn copy_tokens(&self) -> std::result::Result<TokenFeed, AccessError> {
+        let tokens = self.tokens()?.tokens;
+        let mut changed = tokens.as_ref().map(|tokens| tokens.changed.subscribe());
+        if let Some(changed) = &mut changed {
+            changed.mark_changed();
+        }
+        Ok(TokenFeed { tokens, changed })
+    }
+
     /// Lets a branch expire this many seconds from now, or never.
     pub async fn expire_branch(
         &self,
@@ -519,6 +565,10 @@ impl Caller {
         name: &BranchName,
     ) -> std::result::Result<Result<()>, AccessError> {
         let engine = self.store(Access::Write)?;
+        if engine.is_copy() {
+            // Before any token is revoked.
+            return Ok(Err(DatastoreError::Follower));
+        }
         let branch = engine.branch(name.clone());
         let scope = Scope::Branch(name.clone());
         let Some(tokens) = self.access.0.clone() else {
@@ -557,6 +607,9 @@ impl TokenAdmin {
     /// Returns the token, which can't be read again later.
     pub async fn create(self, new: NewToken) -> Result<(String, TokenInfo)> {
         let tokens = self.tokens.ok_or(DatastoreError::NoAdminToken)?;
+        if self.engine.is_copy() {
+            return Err(DatastoreError::Follower);
+        }
         let created_at = now();
         let expires_at = new.expires_in.map(expiry).transpose()?;
         let no_branch = |_| DatastoreError::NoBranch(new.branch.clone());
@@ -610,6 +663,9 @@ impl TokenAdmin {
     /// Returns false if there is no such token.
     pub async fn revoke(self, id: String) -> Result<bool> {
         let tokens = self.tokens.ok_or(DatastoreError::NoAdminToken)?;
+        if self.engine.is_copy() {
+            return Err(DatastoreError::Follower);
+        }
         run_to_end(async move {
             let changing = tokens.changing.lock().await;
             let grant = tokens.grants.read().unwrap().get(&id).cloned();
@@ -628,6 +684,37 @@ impl TokenAdmin {
             Ok(true)
         })
         .await
+    }
+}
+
+/// All tokens, each time they change. They hold no secrets, only hashes of random ones.
+pub(crate) struct TokenFeed {
+    tokens: Option<Arc<Tokens>>,
+    changed: Option<watch::Receiver<()>>,
+}
+
+impl TokenFeed {
+    /// The tokens, if they have changed since the last call. The first one returns them, too.
+    pub fn changed(&mut self) -> Result<Option<Vec<u8>>> {
+        let (Some(tokens), Some(changed)) = (&self.tokens, &mut self.changed) else {
+            return Ok(None);
+        };
+        if !changed.has_changed().unwrap_or(false) {
+            return Ok(None);
+        }
+        changed.mark_unchanged();
+        let grants = tokens.grants.read().unwrap();
+        Ok(Some(serde_json::to_vec(&*grants)?))
+    }
+
+    /// Ends once `changed` has something.
+    pub async fn wait(&self) {
+        if let Some(mut changed) = self.changed.clone() {
+            if changed.changed().await.is_ok() {
+                return;
+            }
+        }
+        std::future::pending().await
     }
 }
 

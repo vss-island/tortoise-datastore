@@ -26,14 +26,53 @@ pub struct History {
     pub name: Option<String>,
     /// All changes come from another server.
     pub follows: bool,
+    /// Names that it had before it lost the end of its log.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Earlier>,
 }
+
+/// The store went on from before this batch, and gave its number to another one. So a copy that has
+/// it has changes that are lost here.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Earlier {
+    name: String,
+    until: u64,
+}
+
+/// Copies from before that many losses can't go on.
+const MAX_EARLIER: usize = 100;
 
 impl History {
     pub fn random() -> Result<History> {
         Ok(History {
             name: Some(random_hex(16)?),
             follows: false,
+            earlier: Vec::new(),
         })
+    }
+
+    /// The batch with this number is dropped, because it can't be read.
+    pub fn after_loss(mut self, batch: u64) -> Result<History> {
+        if let Some(name) = self.name.replace(random_hex(16)?) {
+            self.earlier.push(Earlier { name, until: batch });
+        }
+        let excess = self.earlier.len().saturating_sub(MAX_EARLIER);
+        self.earlier.drain(..excess);
+        Ok(self)
+    }
+
+    /// Whether a copy that follows this history, and expects this batch next, has nothing that
+    /// isn't here.
+    pub fn includes(&self, name: &str, next_batch: u64) -> bool {
+        // It may have been through several losses since.
+        let same = self.name.as_deref() == Some(name);
+        let from = self.earlier.iter().position(|earlier| earlier.name == name);
+        let losses = match (same, from) {
+            (true, _) => &[],
+            (false, Some(from)) => &self.earlier[from..],
+            (false, None) => return false,
+        };
+        losses.iter().all(|earlier| next_batch <= earlier.until)
     }
 
     pub fn read(dir: &Path) -> Result<Option<History>> {

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use prometheus::core::Collector;
 use prometheus::proto::MetricFamily;
@@ -11,6 +11,7 @@ use super::wal::Wal;
 /// What the writer thread counts, for `LsmEngine::metrics`.
 pub struct EngineMetrics {
     log_failed: AtomicBool,
+    next_batch: AtomicU64,
     log_bytes: IntGauge,
     pub log_write_seconds: Histogram,
     pub log_rewrite_seconds: Histogram,
@@ -23,6 +24,7 @@ impl Default for EngineMetrics {
     fn default() -> EngineMetrics {
         EngineMetrics {
             log_failed: AtomicBool::new(false),
+            next_batch: AtomicU64::new(0),
             log_bytes: gauge("tortoise_log_bytes", "Size of the write-ahead log."),
             log_write_seconds: histogram(
                 "tortoise_log_write_seconds",
@@ -51,11 +53,17 @@ impl Default for EngineMetrics {
 impl EngineMetrics {
     pub fn log_changed(&self, log: &Wal) {
         self.log_failed.store(log.failed(), SeqCst);
+        self.next_batch.store(log.next_batch(), SeqCst);
         self.log_bytes.set(log.len() as i64);
     }
 
     pub fn log_failed(&self) -> bool {
         self.log_failed.load(SeqCst)
+    }
+
+    /// The number of the next batch of changes.
+    pub fn next_batch(&self) -> u64 {
+        self.next_batch.load(SeqCst)
     }
 
     pub fn collect(

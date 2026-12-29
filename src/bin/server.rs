@@ -12,8 +12,8 @@ use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tortoise_datastore::{
-    check_store, configure, AccessControl, BackupFolder, Limits, LsmEngine, Options, RespMetrics,
-    RespServer, RespStore,
+    check_store, configure, follow, AccessControl, BackupFolder, Follower, Leader, Limits,
+    LsmEngine, Options, RespMetrics, RespServer, RespStore,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -21,7 +21,7 @@ use tracing_subscriber::EnvFilter;
 const DEFAULT_ADDR: &str = "127.0.0.1:8088";
 const DEFAULT_RESP_ADDR: &str = "127.0.0.1:8089";
 const DEFAULT_DATA_DIR: &str = "data";
-const DEFAULT_LOG_FILTER: &str = "warn,server=info";
+const DEFAULT_LOG_FILTER: &str = "warn,server=info,tortoise_datastore::copying=info";
 const DEFAULT_MAX_REQUESTS: usize = 1024;
 const MB: usize = 1024 * 1024;
 /// More clients wait until others disconnect. Fewer fit if the system allows few open files.
@@ -50,6 +50,10 @@ struct Config {
     admin_token: Option<String>,
     allow_no_auth: bool,
     recover: bool,
+    /// The address of the server to be a copy of.
+    follow: Option<String>,
+    follow_token: Option<String>,
+    follow_ca: Option<PathBuf>,
     max_requests: usize,
     max_vector_bytes: usize,
     /// In bytes, or `None` for the default.
@@ -115,6 +119,9 @@ impl Config {
                 Some("1") => true,
                 Some(other) => bail!("TORTOISE_RECOVER must be 0 or 1, not {other}"),
             },
+            follow: var("TORTOISE_FOLLOW"),
+            follow_token: var("TORTOISE_FOLLOW_TOKEN"),
+            follow_ca: var("TORTOISE_FOLLOW_CA").map(PathBuf::from),
             max_requests,
             max_vector_bytes,
             max_recent_memory,
@@ -154,9 +161,13 @@ fn check_exposure(addrs: &[SocketAddr], config: &Config, access: &AccessControl)
 }
 
 /// Creates the files and folders that the storage engine expects to find.
-fn prepare_data_dir(dir: &Path) -> Result<()> {
+fn prepare_data_dir(dir: &Path, is_copy: bool) -> Result<()> {
     fs::create_dir_all(dir.join("sst"))
         .with_context(|| format!("could not create data directory {}", dir.display()))?;
+    if is_copy {
+        // Only a folder that is still empty can become a copy.
+        return Ok(());
+    }
     let wal = dir.join("wal.log");
     OpenOptions::new()
         .create(true)
@@ -164,6 +175,26 @@ fn prepare_data_dir(dir: &Path) -> Result<()> {
         .open(&wal)
         .with_context(|| format!("could not open {}", wal.display()))?;
     Ok(())
+}
+
+/// The server to be a copy of, if the settings name one.
+fn leader(config: &Config) -> Result<Option<Leader>> {
+    let Some(address) = &config.follow else {
+        return Ok(None);
+    };
+    if config.recover {
+        bail!(
+            "TORTOISE_RECOVER is not for a server that follows another one. If its data is \
+             damaged, start it again with an empty folder"
+        );
+    }
+    let token = config.follow_token.as_ref().or(config.admin_token.as_ref());
+    let leader = Leader::new(address, config.follow_ca.as_deref(), token.cloned())
+        .context("TORTOISE_FOLLOW can't be used")?;
+    if leader.exposes_token() {
+        warn!("The access token is sent to {leader} unencrypted. Use rediss:// if it has TLS");
+    }
+    Ok(Some(leader))
 }
 
 /// `server check FOLDER` reads everything in a backup, or in a store that isn't running.
@@ -274,13 +305,15 @@ async fn main() -> Result<()> {
     let resp_tls = config.tls.as_ref().map(tls_acceptor).transpose()?;
     let resp_tls = resp_tls.map(SslAcceptorBuilder::build);
 
+    let leader = leader(&config)?;
+
     if config.data_dir == Path::new(DEFAULT_DATA_DIR) && has_old_data(Path::new(".")) {
         warn!(
             "Found data from an earlier version in the current directory. It is not being used. \
              Set TORTOISE_DATA_DIR=. to use it"
         );
     }
-    prepare_data_dir(&config.data_dir)?;
+    prepare_data_dir(&config.data_dir, leader.is_some())?;
     let data_dir = config.data_dir.canonicalize()?;
     let backups = match &config.backup_dir {
         None => None,
@@ -307,8 +340,17 @@ async fn main() -> Result<()> {
             .unwrap_or(Options::default().max_recent_memory),
         ..Options::default()
     };
-    let engine = LsmEngine::open_with(&data_dir, options)
-        .with_context(|| format!("could not open data in {}", data_dir.display()))?;
+    let could_not_open = || format!("could not open data in {}", data_dir.display());
+    let (engine, follower) = match &leader {
+        None => {
+            let engine = LsmEngine::open_with(&data_dir, options).with_context(could_not_open)?;
+            (engine, None)
+        }
+        Some(_) => {
+            let follower = Follower::open(&data_dir, options).with_context(could_not_open)?;
+            (follower.engine().clone(), Some(follower))
+        }
+    };
     let access = AccessControl::open(&data_dir, config.admin_token.as_deref())?;
 
     let metrics = Data::new(RespMetrics::default());
@@ -319,7 +361,9 @@ async fn main() -> Result<()> {
         metrics: metrics.clone().into_inner(),
         backups: backups.clone(),
     };
-    tokio::spawn(access.clone().drop_expired_branches(engine.clone()));
+    if leader.is_none() {
+        tokio::spawn(access.clone().drop_expired_branches(engine.clone()));
+    }
     let app_access = access.clone();
     let server = HttpServer::new(move || {
         App::new()
@@ -360,18 +404,25 @@ async fn main() -> Result<()> {
     let listening: Vec<_> = http_addrs.chain(resp_addrs).collect();
     let server = server.run();
     let (stop, stopped) = watch::channel(false);
-    let resp = tokio::spawn(resp.run(store, stopped, SHUTDOWN_TIMEOUT));
+    let resp = tokio::spawn(resp.run(store, stopped.clone(), SHUTDOWN_TIMEOUT));
     let signals = tokio::spawn(stop_on_signal(server.handle(), resp.abort_handle(), stop)?);
     // Whoever reads this may stop the server right away.
     for (scheme, addr) in listening {
         info!("Listening on {}://{}", scheme, addr);
     }
     info!("Storing data in {}", data_dir.display());
+    let following = leader.zip(follower).map(|(leader, follower)| {
+        info!("Following {}. This server only answers reads", leader);
+        tokio::spawn(follow(follower, access, leader, stopped.clone()))
+    });
 
     server.await?;
     match resp.await {
         Err(e) if !e.is_cancelled() => return Err(e.into()),
         _ => {}
+    }
+    if let Some(following) = following {
+        following.await?;
     }
     if let Some(backups) = backups {
         backups.stop().await;
@@ -404,6 +455,9 @@ mod tests {
             admin_token: None,
             allow_no_auth: false,
             recover: false,
+            follow: None,
+            follow_token: None,
+            follow_ca: None,
             max_requests: 1024,
             max_vector_bytes: 1024 * MB,
             max_recent_memory: None,
@@ -424,6 +478,9 @@ mod tests {
             ("TORTOISE_ADMIN_TOKEN", "secret"),
             ("TORTOISE_ALLOW_NO_AUTH", "1"),
             ("TORTOISE_RECOVER", "1"),
+            ("TORTOISE_FOLLOW", "rediss://first:8089"),
+            ("TORTOISE_FOLLOW_TOKEN", "its-token"),
+            ("TORTOISE_FOLLOW_CA", "ca.pem"),
             ("TORTOISE_MAX_REQUESTS", "50"),
             ("TORTOISE_VECTOR_MEMORY_MB", "0"),
             ("TORTOISE_RECENT_MEMORY_MB", "2"),
@@ -443,6 +500,9 @@ mod tests {
                 admin_token: Some("secret".to_string()),
                 allow_no_auth: true,
                 recover: true,
+                follow: Some("rediss://first:8089".to_string()),
+                follow_token: Some("its-token".to_string()),
+                follow_ca: Some("ca.pem".into()),
                 max_requests: 50,
                 max_vector_bytes: 0,
                 max_recent_memory: Some(2 * 1024 * 1024),

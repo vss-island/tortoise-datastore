@@ -17,7 +17,9 @@ This is for anyone who changes what is stored, or who needs to read a data folde
 
 The log is needed to make sense of the data files. On its own, a data file doesn't say which branch it belongs to, or whether its records are still current.
 
-A copy of a running store has the same log entries and the same data files under the same numbers, see [follow.rs](../src/datastore/follow.rs). So whatever a log entry means must follow from the entries before it alone, and never from the time, a setting or chance. Versions before `history.json` ignore that file. If one of them opens a copy and changes it, those changes are lost once the copy follows its source again.
+A copy of a running store has the same log entries and the same data files under the same numbers, see [follow.rs](../src/datastore/follow.rs). So whatever a log entry means must follow from the entries before it alone, and never from the time, a setting or chance. The batches of its log also have the same numbers, except those of the saved state at the start. So the number that comes next tells how far a copy is, and that it has changes that the other store has lost. If the last batch of a log can't be read and is dropped, the store gets a new name for its history, and keeps the old one with the number of that batch.
+
+Versions before `history.json` ignore that file. If one of them opens a copy and changes it, those changes are lost once the copy follows its source again.
 
 A key is UTF-8 text. New ones have 1 to 16 KiB and don't start with a NUL character, but a store can hold others from before that rule. A value is any bytes: as they are in a data file, and in the log as a JSON string, or as `{"base64": "..."}` if they aren't UTF-8 text.
 
