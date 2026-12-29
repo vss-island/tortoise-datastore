@@ -9,12 +9,13 @@ use std::thread;
 use std::time::Instant;
 
 use crate::api::{short, Answer, Ask, Failure};
-use crate::model::{Merge, Model, MAIN};
+use crate::model::{Conflict, Merge, Model, MAIN};
 use crate::resp::Client;
+use crate::vectors;
 use crate::worker::Moment;
 
 /// Makes the change in the model, and returns what the answer should be.
-fn apply(ask: &Ask, model: &mut Model) -> Answer {
+pub fn apply(ask: &Ask, model: &mut Model) -> Answer {
     match ask {
         Ask::Update {
             branch,
@@ -35,6 +36,46 @@ fn apply(ask: &Ask, model: &mut Model) -> Answer {
                 branch.values.set(key, value.clone());
             }
             Answer::Updated(Vec::new())
+        }
+        Ask::AddVectors { branch, .. }
+        | Ask::RemoveVector { branch, .. }
+        | Ask::SetAttributes { branch, .. }
+        | Ask::DropSet { branch, .. }
+            if !model.branches.contains_key(branch) =>
+        {
+            Answer::NoBranch
+        }
+        Ask::AddVectors {
+            branch,
+            set,
+            added,
+            unknown,
+        } => {
+            let values = &mut model.branches[branch].values;
+            let is_random =
+                vectors::was_defined(values, set) && vectors::find(values, set).is_none();
+            if is_random {
+                model.unknown.push(*unknown);
+            }
+            vectors::add(values, set, added, *unknown)
+        }
+        Ask::RemoveVector {
+            branch,
+            set,
+            element,
+        } => vectors::remove(&mut model.branches[branch].values, set, element),
+        Ask::SetAttributes {
+            branch,
+            set,
+            element,
+            attributes,
+        } => {
+            let values = &mut model.branches[branch].values;
+            vectors::set_attributes(values, set, element, attributes)
+        }
+        // Only the first of its steps.
+        Ask::DropSet { branch, set } => {
+            vectors::drop_definition(&mut model.branches[branch].values, set)
         }
         Ask::Merge { name, .. } | Ask::Drop { name } if name == MAIN => Answer::IsMain,
         Ask::Merge { name, .. } if !model.branches.contains_key(name) => Answer::NoBranch,
@@ -65,22 +106,74 @@ fn apply(ask: &Ask, model: &mut Model) -> Answer {
 fn fits(found: &Answer, expected: &Answer) -> bool {
     match (found, expected) {
         (Answer::Updated(_), Answer::Updated(_)) | (Answer::Refused(_), Answer::Refused(_)) => true,
+        (Answer::Conflicts(found, count), Answer::Conflicts(expected, total)) => {
+            // The order depends on generations that may not be known yet.
+            let sorted = |conflicts: &[Conflict]| {
+                let mut shown: Vec<_> = conflicts.iter().map(|c| format!("{c:?}")).collect();
+                shown.sort();
+                shown
+            };
+            count == total && (found == expected || sorted(found) == sorted(expected))
+        }
         (found, expected) => found == expected,
+    }
+}
+
+/// Part of a request that other requests can come before or after.
+enum Step {
+    /// All of it, or the first step of a drop of a set.
+    Ask(Ask),
+    /// Looks for the vectors that a drop of a set has left.
+    FindLeftOver { branch: String, set: String },
+    /// Deletes those.
+    DeleteLeftOver { branch: String, set: String },
+}
+
+impl Step {
+    /// Whether this step could come now and lead to that answer.
+    fn apply(&self, model: &mut Model, answer: Option<&Answer>) -> bool {
+        match self {
+            Step::Ask(ask) => {
+                let expected = apply(ask, model);
+                return answer.is_none_or(|answer| fits(answer, &expected));
+            }
+            Step::FindLeftOver { branch, set } => {
+                if let Some(branch) = model.branches.get(branch) {
+                    model.left_over = vectors::left_over(&branch.values, set);
+                }
+            }
+            Step::DeleteLeftOver { branch, set } => {
+                let keys = std::mem::take(&mut model.left_over);
+                if let Some(branch) = model.branches.get_mut(branch) {
+                    // A merge can have brought back the set since they were found.
+                    if vectors::are_in_set(&branch.values, set, &keys) {
+                        return false;
+                    }
+                    for key in keys {
+                        branch.values.set(&key, None);
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
 /// A step that was sent, unless that failed for sure.
 pub struct Sent {
-    ask: Ask,
+    step: Step,
     from: Instant,
     /// `None` if it is unknown whether the step had an effect.
     answer: Option<(Instant, Answer)>,
 }
 
 impl Sent {
-    fn describe(&self) -> String {
+    fn describe(&self) -> Option<String> {
+        let Step::Ask(ask) = &self.step else {
+            return None;
+        };
         let answer = self.answer.as_ref().map(|(_, answer)| answer);
-        format!("{} -> {}", short(&self.ask, 300), short(&answer, 100))
+        Some(format!("{} -> {}", short(ask, 300), short(&answer, 100)))
     }
 }
 
@@ -106,7 +199,21 @@ pub fn run(address: &str, lanes: Vec<Vec<Ask>>) -> Raced {
                         Err(Failure::Unknown) => None,
                     };
                     let lost = answer.is_none();
-                    all.push(Sent { ask, from, answer });
+                    let mut steps = Vec::new();
+                    if let Ask::DropSet { branch, set } = &ask {
+                        let (branch, set) = (branch.clone(), set.clone());
+                        steps.push(Step::FindLeftOver {
+                            branch: branch.clone(),
+                            set: set.clone(),
+                        });
+                        steps.push(Step::DeleteLeftOver { branch, set });
+                    }
+                    steps.insert(0, Step::Ask(ask));
+                    all.extend(steps.into_iter().map(|step| Sent {
+                        step,
+                        from,
+                        answer: answer.clone(),
+                    }));
                     if lost {
                         return (all, true);
                     }
@@ -140,7 +247,7 @@ impl Raced {
         lanes
             .flat_map(|(lane, sent)| {
                 let lines = sent.iter();
-                lines.map(move |sent| format!("at once, {lane}: {}", sent.describe()))
+                lines.filter_map(move |sent| Some(format!("at once, {lane}: {}", sent.describe()?)))
             })
             .collect()
     }
@@ -175,9 +282,8 @@ impl Raced {
                     continue;
                 }
                 let mut model = model.clone();
-                let expected = apply(&next.ask, &mut model);
-                let found = next.answer.as_ref();
-                if found.is_some_and(|(_, found)| !fits(found, &expected)) {
+                let answer = next.answer.as_ref().map(|(_, answer)| answer);
+                if !next.step.apply(&mut model, answer) {
                     continue;
                 }
                 let mut done = done.clone();
