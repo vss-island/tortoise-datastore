@@ -135,6 +135,7 @@ facts.vsim("facts", [0.2, 0.8, 0.1], with_scores=True, count=5,
 - Every search looks at all vectors of the set, so it finds the best ones ([almost certainly](#speed-and-memory)). Redis only finds most of them, but is faster in large sets. The options `EF`, `M`, `CAS`, `FILTER-EF`, `TRUTH` and `NOTHREAD` only matter for the way Redis searches, so they change nothing here.
 - Vectors are stored as they are, and Redis rounds them by default. Scores can therefore differ slightly. `NOQUANT` is accepted, and `Q8`, `BIN`, `REDUCE` and `VEMB` with `RAW` are errors.
 - Sets have names of their own, apart from the keys. `GET`, `SET`, `EXISTS`, `DEL` and `WATCH` don't work on them, so delete a set with `VEC.DROP`. A set stays when its last vector is removed.
+- `VEC.DROP` makes the set disappear at once and then deletes its vectors in steps. If a merge brings back the set before the last step, or after a crash in between, the vectors that weren't deleted yet are in it again.
 - Names of elements must be UTF-8 text, attributes a JSON object, and numbers finite.
 - `VLINKS` and `VRANDMEMBER` don't exist.
 
