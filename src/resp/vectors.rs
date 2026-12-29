@@ -8,8 +8,8 @@ use super::reply::{Failure, Reply};
 use crate::datastore::key_range;
 use crate::limits::MAX_VALUE_LEN;
 use crate::{
-    Attributes, Branch, Change, Conflict, Definition, Distance, Edit, Element, Filter, Nearest,
-    PageLimit, ReservedKey, SetName, Shape, Update, Value, Vector, VectorSet,
+    Attributes, Branch, Change, Conflict, Definition, Distance, Edit, Element, Expected, Filter,
+    Nearest, PageLimit, ReservedKey, SetName, Shape, Update, Updated, Value, Vector, VectorSet,
 };
 
 type Answer = Result<Reply, Failure>;
@@ -526,44 +526,56 @@ fn parse_range(arguments: &mut Arguments) -> Result<Action, Failure> {
 }
 
 /// Deletes some of what is left of sets with this name that were dropped, from the key `start` on.
-/// Nothing finds that any more, so it can be done in several steps. A set that is made meanwhile
-/// has a generation that no key had before, so nothing of it is deleted. Returns where to go on.
+/// Nothing finds that any more, so it can be done in several steps. Returns where to go on.
+///
+/// Nothing is deleted from a set that exists again meanwhile. If it was made anew, its generation
+/// is one that no key had before. If a merge brought back the dropped one, it keeps what wasn't
+/// deleted yet, because that can't be told apart from what the merge brought.
 pub async fn remove_dropped(
     set: &SetName,
     start: Option<String>,
     branch: &Branch,
 ) -> Result<Option<String>, Failure> {
-    let (snapshot, set) = (branch.snapshot()?, set.clone());
-    let page = run_blocking(move |_| {
-        let definition = snapshot
-            .get(set.key().as_str())?
-            .and_then(|record| record.value);
-        let Some(definition) = definition else {
+    loop {
+        let (snapshot, set, start) = (branch.snapshot()?, set.clone(), start.clone());
+        let page = run_blocking(move |_| {
+            let key = set.key();
+            let definition = snapshot.get(key.as_str())?;
+            let Some((version, value)) =
+                definition.and_then(|definition| Some((definition.version()?, definition.value?)))
+            else {
+                return Ok(None);
+            };
+            let Definition { generation, shape } = Definition::from_value(&value)?;
+            let is_left_over = |key: &str| match ReservedKey::parse(key) {
+                Some(ReservedKey::Vector { generation: of, .. }) => {
+                    of != generation || shape.is_none()
+                }
+                _ => false,
+            };
+            let (start, end) = key_range(Some(set.all_vectors()), start, None);
+            let mut page = snapshot.scan_page(start, end, PageLimit::MAX)?;
+            page.items.retain(|record| is_left_over(&record.key));
+            let unchanged = (String::from(key), Expected::Version(version));
+            crate::Result::Ok(Some((page, unchanged)))
+        });
+        let Some((page, unchanged)) = page.await?? else {
             return Ok(None);
         };
-        let Definition { generation, shape } = Definition::from_value(&definition)?;
-        let is_left_over = |key: &str| match ReservedKey::parse(key) {
-            Some(ReservedKey::Vector { generation: of, .. }) => of != generation || shape.is_none(),
-            _ => false,
-        };
-        let (start, end) = key_range(Some(set.all_vectors()), start, None);
-        let mut page = snapshot.scan_page(start, end, PageLimit::MAX)?;
-        page.items.retain(|record| is_left_over(&record.key));
-        crate::Result::Ok(Some(page))
-    });
-    let Some(page) = page.await?? else {
-        return Ok(None);
-    };
-    if !page.items.is_empty() {
-        let keys = page
+        if page.items.is_empty() {
+            return Ok(page.next);
+        }
+        let deletes = page
             .items
             .into_iter()
             .map(|record| Edit::Delete(record.key));
-        branch
-            .update(Update::new(Vec::new(), keys.collect())?)
-            .await?;
+        // A merge can have brought back the set since the snapshot, together with vectors that
+        // have the same keys. Then what is left over has to be looked up again.
+        let update = Update::new(vec![unchanged], deletes.collect())?;
+        if let Updated::Done { .. } = branch.update(update).await? {
+            return Ok(page.next);
+        }
     }
-    Ok(page.next)
 }
 
 /// The names of sets, and with which one to go on.

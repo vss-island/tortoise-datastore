@@ -283,6 +283,51 @@ async fn a_dropped_set_never_comes_back() {
     main.expect(&["KV.SCAN", "PREFIX", "\0v"], "[nil []]").await;
 }
 
+/// A merge can bring back a set while its vectors are still being deleted. Then none of those that
+/// it brings are deleted.
+#[tokio::test]
+async fn a_drop_deletes_nothing_from_a_set_that_a_merge_brings_back() {
+    const VECTORS: usize = 450;
+    let server = Server::start(None).await;
+    let mut main = server.connect().await;
+    let mut other = server.connect().await;
+    let mut brought_back = 0;
+    for round in 0..100 {
+        let (set, branch) = (format!("s{round}"), format!("b{round}"));
+        main.expect(&["BRANCH.CREATE", &branch], "OK").await;
+        let mut b = server.connect().await;
+        b.expect(&["BRANCH.USE", &branch], "OK").await;
+        for (client, number) in [(&mut main, "1"), (&mut b, "2")] {
+            let add = |i| {
+                let name = format!("{i:04}");
+                client::command(&["VADD", &set, "VALUES", "2", "1", number, &name])
+            };
+            client
+                .send(&(0..VECTORS).map(add).collect::<Vec<_>>().concat())
+                .await;
+            for _ in 0..VECTORS {
+                assert_eq!(client.read().await, "1");
+            }
+        }
+        let merge = async {
+            tokio::time::sleep(Duration::from_micros(round * 100)).await;
+            let merge = ["BRANCH.MERGE", &branch, "ONCONFLICT", "BRANCH"];
+            other.call(&merge).await
+        };
+        let drop = ["VEC.DROP", &set];
+        let (dropped, merged) = tokio::join!(main.call(&drop), merge);
+        assert_eq!(dropped, "1");
+        assert!(merged.starts_with("[MERGED "), "{merged}");
+        // Else the merge came first.
+        if main.call(&["VDIM", &set]).await == "2" {
+            brought_back += 1;
+            main.expect(&["VCARD", &set], &VECTORS.to_string()).await;
+            main.expect(&["VEMB", &set, "0000"], "[1 2]").await;
+        }
+    }
+    assert!(brought_back > 0);
+}
+
 /// Both branches drop the set, and one makes it again. Its vector gets into the other one, but not
 /// into the set that is made there.
 #[tokio::test]
