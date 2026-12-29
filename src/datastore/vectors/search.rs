@@ -2,12 +2,15 @@
 //!
 //! A search looks at all of them. Long vectors are compared by their codes first, which is much
 //! faster, and then the best ones exactly. The chance to miss one is below 1 in a million.
+//!
+//! In large sets, a search uses all cores that no other search uses.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
+use std::thread;
 
 use super::cache::{Entry, Numbers, Part, Stored};
 use super::code::{Fit, Query, Turn};
@@ -24,9 +27,19 @@ use crate::datastore::Record;
 use crate::error::DatastoreError;
 use crate::Result;
 
+/// The sets in tests are small, but should be searched on several threads too.
+const SMALL_STEPS: bool = cfg!(debug_assertions);
 /// How many parts of data files are in memory for a search, besides those that stay there anyway.
 /// Enough to keep all cores busy while they are read.
-const PARTS_AT_ONCE: usize = 64;
+const PARTS_AT_ONCE: usize = if SMALL_STEPS { 4 } else { 64 };
+/// How many recent records are decoded at once. Few enough to stay in the fastest memory.
+const RECENT_AT_ONCE: usize = if SMALL_STEPS { 3 } else { 32 };
+/// How many parts a thread takes at a time, so that all are done at about the same time.
+const PARTS_IN_TURN: usize = if SMALL_STEPS { 1 } else { 8 };
+/// Starting a thread takes about as long as going through a few parts, or a few chunks of recent
+/// records.
+const MIN_PARTS_PER_THREAD: usize = if SMALL_STEPS { 1 } else { 16 };
+const MIN_CHUNKS_PER_THREAD: usize = if SMALL_STEPS { 1 } else { 4 };
 
 /// What to look for.
 #[derive(Debug, Clone, PartialEq)]
@@ -173,10 +186,10 @@ pub fn search(
         return Ok(Vec::new());
     }
     let goal = Goal::new(set.shape.distance, &query.vector);
-    let mut best = Best::new(query);
-    let mut candidates = Candidates::default();
+    let shared = SharedLeast::default();
     let prefix = set.prefix();
-    sources.each_vector(&prefix, stop, |found| {
+    let start = || (Best::new(query, &shared), Candidates::default());
+    let results = sources.each_vector(&prefix, stop, start, |(best, candidates), found| {
         if found.vector.dimensions != dimensions {
             return Ok(());
         }
@@ -224,6 +237,11 @@ pub fn search(
         }
         Ok(())
     })?;
+    let (mut best, mut candidates) = start();
+    for (other, others) in results {
+        best.add_all(other);
+        candidates.all.extend(others.all);
+    }
     for candidate in candidates.best_first() {
         if stop.load(Relaxed) {
             return Err(DatastoreError::Stopped);
@@ -256,10 +274,33 @@ fn text(attributes: &[u8]) -> String {
     String::from_utf8_lossy(attributes).into_owned()
 }
 
-/// The best hits so far.
-struct Best {
+/// The highest score so far below which nothing is among the best, for all threads of a search.
+struct SharedLeast(AtomicU64);
+
+impl Default for SharedLeast {
+    fn default() -> SharedLeast {
+        SharedLeast(AtomicU64::new(f64::NEG_INFINITY.to_bits()))
+    }
+}
+
+impl SharedLeast {
+    fn get(&self) -> f64 {
+        f64::from_bits(self.0.load(Relaxed))
+    }
+
+    fn raise(&self, least: f64) {
+        let higher = |bits| (least > f64::from_bits(bits)).then_some(least.to_bits());
+        let _ = self.0.try_update(Relaxed, Relaxed, higher);
+    }
+}
+
+/// The best hits so far, of those that one thread has seen.
+struct Best<'a> {
+    shared: &'a SharedLeast,
     count: usize,
     min_score: f64,
+    /// See `least`, only for what this thread has seen.
+    least: f64,
     /// The worst one is on top.
     hits: BinaryHeap<Ranked>,
     /// Scores that different vectors have at least. Only the `count` highest, the lowest of them on
@@ -267,11 +308,14 @@ struct Best {
     leasts: BinaryHeap<Reverse<Score>>,
 }
 
-impl Best {
-    fn new(query: &Nearest) -> Best {
+impl Best<'_> {
+    fn new<'a>(query: &Nearest, shared: &'a SharedLeast) -> Best<'a> {
+        let min_score = query.min_score.unwrap_or(f64::NEG_INFINITY);
         Best {
+            shared,
             count: query.count,
-            min_score: query.min_score.unwrap_or(f64::NEG_INFINITY),
+            min_score,
+            least: min_score,
             hits: BinaryHeap::new(),
             leasts: BinaryHeap::new(),
         }
@@ -279,14 +323,22 @@ impl Best {
 
     /// What is below this is not among the best.
     fn least(&self) -> f64 {
-        let mut least = self.min_score;
+        self.least.max(self.shared.get())
+    }
+
+    /// Finds out what is not among the best any more, after something was added.
+    fn raise_least(&mut self) {
+        let mut least = self.least;
         if self.leasts.len() == self.count {
             least = least.max(self.leasts.peek().map_or(least, |last| last.0 .0));
         }
         if self.hits.len() == self.count {
             least = least.max(self.hits.peek().map_or(least, |worst| worst.0.score));
         }
-        least
+        if least > self.least {
+            self.least = least;
+            self.shared.raise(least);
+        }
     }
 
     fn has_place_for(&self, score: f64, element: &str) -> bool {
@@ -303,6 +355,19 @@ impl Best {
             self.hits.pop();
         }
         self.hits.push(Ranked(hit));
+        self.raise_least();
+    }
+
+    /// Adds what another thread has found among other vectors.
+    fn add_all(&mut self, other: Best) {
+        for Ranked(hit) in other.hits {
+            if self.has_place_for(hit.score, &hit.element) {
+                self.add(hit);
+            }
+        }
+        for Reverse(Score(least)) in other.leasts {
+            self.add_least(least);
+        }
     }
 
     /// Another vector has at least this score.
@@ -311,6 +376,7 @@ impl Best {
         if self.leasts.len() > self.count {
             self.leasts.pop();
         }
+        self.raise_least();
     }
 
     fn into_hits(self) -> Vec<Hit> {
@@ -375,13 +441,12 @@ impl Candidates {
 
 /// How many vectors are in the set.
 pub fn count(sources: &Sources, set: &VectorSet, stop: &AtomicBool) -> Result<u64> {
-    let mut count = 0;
-    sources.each_vector(&set.prefix(), stop, |found| {
+    let counts = sources.each_vector(&set.prefix(), stop, u64::default, |count, found| {
         let is_member = found.vector.dimensions == set.shape.dimensions;
-        count += u64::from(is_member && sources.is_current(found.entry, found.source)?);
+        *count += u64::from(is_member && sources.is_current(found.entry, found.source)?);
         Ok(())
     })?;
-    Ok(count)
+    Ok(counts.into_iter().sum())
 }
 
 /// A vector in one of the sources. It can be outdated.
@@ -393,61 +458,107 @@ struct Found<'a> {
 }
 
 impl Sources<'_> {
-    fn each_vector(
+    /// Goes through the vectors on one or more threads. Each has a result of its own, which begins
+    /// as `start` makes it. Returns them all.
+    fn each_vector<T: Send>(
         &self,
         prefix: &str,
         stop: &AtomicBool,
-        mut action: impl FnMut(Found) -> Result<()>,
-    ) -> Result<()> {
-        let mut each_in = |part: &Part, source| {
+        start: impl Fn() -> T + Sync,
+        action: impl Fn(&mut T, Found) -> Result<()> + Sync,
+    ) -> Result<Vec<T>> {
+        let each_in = |result: &mut T, part: &Part, source| {
             for entry in part.entries_with(prefix) {
                 // For each one, because a complex filter can take long.
                 if stop.load(Relaxed) {
                     return Err(DatastoreError::Stopped);
                 }
                 if let Some(vector) = part.vector(entry) {
-                    action(Found {
+                    let found = Found {
                         entry,
                         vector,
                         source,
-                    })?;
+                    };
+                    action(result, found)?;
                 }
             }
             Ok(())
         };
-        let in_range = self
+        let recent: Vec<_> = self
             .recent
             .range::<_, str>((Bound::Included(prefix), Bound::Unbounded))
-            .take_while(|(key, _)| key.starts_with(prefix));
-        for (_, record) in in_range {
-            let part = Part::exact(std::iter::once(Ok(Record::clone(record))))?;
-            each_in(&part, self.files.len())?;
-        }
-        let (start, end) = key_range(Some(prefix.to_string()), None, None);
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(_, record)| record)
+            .collect();
+        let recent: Vec<_> = recent.chunks(RECENT_AT_ONCE).collect();
+        let (first, end) = key_range(Some(prefix.to_string()), None, None);
         // The newest first, because fewer of those are outdated.
         let places: Vec<_> = (self.files.iter().enumerate().rev())
             .flat_map(|(source, file)| {
-                let places = file.table().parts(&start, &end).into_iter();
+                let places = file.table().parts(&first, &end).into_iter();
                 places.map(move |place| (source, file.table(), place))
             })
             .collect();
-        for places in places.chunks(PARTS_AT_ONCE) {
-            let Some((_, table, _)) = places.first() else {
-                break;
+        let ids: Vec<_> = (places.iter())
+            .map(|(_, table, place)| (table.id, place.part))
+            .collect();
+        // Without files there is little to go through.
+        let cache = self.files.first().map(|file| file.table().part_cache());
+        let wanted = places.len() / MIN_PARTS_PER_THREAD + recent.len() / MIN_CHUNKS_PER_THREAD;
+        let wanted = wanted.min(PARTS_AT_ONCE / PARTS_IN_TURN);
+        let cores = cache.map(|cache| cache.take_cores(wanted));
+        let threads = cores.as_ref().map_or(1, |cores| cores.count);
+        // One thread reads as many as possible at once, because that is faster on all cores.
+        let in_turn = PARTS_AT_ONCE / threads;
+        let (next_recent, next_part) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let has_failed = AtomicBool::new(false);
+        // Returns whether there may be more to do.
+        let work_once = |result: &mut T| {
+            if let Some(records) = recent.get(next_recent.fetch_add(1, Relaxed)) {
+                let records = records.iter().map(|record| Ok(Record::clone(record)));
+                each_in(result, &Part::exact(records)?, self.files.len())?;
+                return Ok(true);
+            }
+            let from = next_part.fetch_add(in_turn, Relaxed);
+            let (Some(cache), Some(_)) = (cache, places.get(from)) else {
+                return Ok(false);
             };
-            let ids: Vec<_> = (places.iter())
-                .map(|(_, table, place)| (table.id, place.part))
-                .collect();
+            let to = places.len().min(from + in_turn);
             let load = |index: usize, is_compact| {
-                let (_, table, place) = &places[index];
+                let (_, table, place) = &places[from + index];
                 table.read_part(place, is_compact)
             };
-            let parts = table.part_cache().get_all(&ids, load, stop)?;
-            for ((source, ..), part) in places.iter().zip(&parts) {
-                each_in(part, *source)?;
+            let parts = cache.get_all(&ids[from..to], load, stop)?;
+            for ((source, ..), part) in places[from..to].iter().zip(&parts) {
+                each_in(result, part, *source)?;
             }
-        }
-        Ok(())
+            Ok(true)
+        };
+        let work = || {
+            let mut result = start();
+            while !has_failed.load(Relaxed) {
+                match work_once(&mut result) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        has_failed.store(true, Relaxed);
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(result)
+        };
+        thread::scope(|scope| {
+            // If there can't be more threads, this one does it all.
+            let others: Vec<_> = (1..threads)
+                .map_while(|_| thread::Builder::new().spawn_scoped(scope, work).ok())
+                .collect();
+            let mut results = vec![work()];
+            for other in others {
+                results.push(other.join().expect("a search doesn't panic"));
+            }
+            results.into_iter().collect()
+        })
     }
 
     /// Whether this is the record that a read of its key returns. The rule is that of `get_from`:

@@ -585,7 +585,7 @@ impl Table {
             Bound::Excluded(end) => self.blocks.partition_point(|b| b.first_key < *end),
             Bound::Unbounded => self.blocks.len(),
         };
-        let mut places = Vec::new();
+        let mut places: Vec<PartPlace> = Vec::new();
         while block < end {
             let part = self.part_of(block);
             // All but the last block have at least BLOCK_SIZE bytes, so the part begins and ends
@@ -596,7 +596,11 @@ impl Table {
                 let before = |b: &BlockHandle| b.offset / PART_SIZE < part;
                 near.start + self.blocks[near.clone()].partition_point(before)
             };
-            let blocks = first(part)..first(part + 1);
+            // After another part it begins right there.
+            let begin = places
+                .last()
+                .map_or_else(|| first(part), |last| last.blocks.end);
+            let blocks = begin..first(part + 1);
             block = blocks.end;
             places.push(PartPlace { part, blocks });
         }
