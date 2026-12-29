@@ -37,7 +37,7 @@ A log keeps its version until Tortoise writes it anew, which it does whenever th
 
 ## Version 1.0
 
-Log version 3 with data files of version 1 is the format of Tortoise 1.0, including everything in the table above. The stores `memory-limit*` and `vectors*` in `tests/formats` have all of it between them. It can still grow, by the rules below, but nothing that it has may change its meaning or be dropped.
+Log version 3 with data files of version 1 is the format of Tortoise 1.0, including everything in the table above. The stores in `tests/formats` have all of it between them. It can still grow, by the rules below, but nothing that it has may change its meaning or be dropped.
 
 ## Changing the format
 

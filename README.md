@@ -362,7 +362,7 @@ The log, `wal.log`, and the data files have checksums, so damage is reported and
 
 Stop the server, start the new version with the same data folder, and it reads the store as it is. The way data is stored is settled for version 1.0: every later version will read it, and also the stores of all versions before it.
 
-There is no way back once the new version has stored something that the old one doesn't know. The old one then refuses to start and changes nothing. Make a [backup](#back-up-and-restore) before you upgrade if you may want to go back.
+There is no way back once the new version has stored something that the old one doesn't know. The old one then usually refuses to start and changes nothing. Versions from before vectors do open a store that has some, and show them as ordinary keys. Make a [backup](#back-up-and-restore) before you upgrade if you may want to go back.
 
 Earlier versions had an HTTP API instead of the Redis protocol. Clients have to change to the [commands](#commands) above, because HTTP is now only for monitoring.
 
