@@ -998,6 +998,9 @@ impl Branches {
         if needs_main || branches.find(&BranchName::main()).is_err() {
             return Err(inconsistent("the main branch is missing".to_string()));
         }
+        if !branches.next_file.leaves_room() || !branches.next_branch.leaves_room() {
+            return Err(inconsistent("a number is too large".to_string()));
+        }
         // These may be long gone already. What is left is cleared by folder listing.
         branches.unused.clear();
         Ok(branches)

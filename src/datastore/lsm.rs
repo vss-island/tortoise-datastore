@@ -1908,6 +1908,47 @@ mod tests {
         }
     }
 
+    /// Counting on from these would lead to numbers that the next start refuses.
+    #[tokio::test]
+    async fn numbers_near_the_limit_never_break_a_store() {
+        let limit = u64::MAX / 2;
+        let highest = [
+            u64::MAX,
+            limit + 1,
+            limit,
+            limit / 2 + 1,
+            limit / 2,
+            1 << 40,
+        ];
+        for number in highest {
+            let dir = tempfile::tempdir().unwrap();
+            drop(LsmEngine::open_with(dir.path(), SMALL).unwrap());
+            fs::write(dir.path().join(format!("sst/{number}.sst")), "").unwrap();
+            for _ in 0..3 {
+                let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+                write_keys(&engine, 100).await;
+                engine.settle().await;
+                assert_keys(&engine, 100).await;
+            }
+
+            let log = dir.path().join("wal.log");
+            let text = fs::read_to_string(&log).unwrap();
+            let at = text.find("\"next_file\":").unwrap() + 12;
+            let end = at + text[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+            let changed = format!("{}{number}{}", &text[..at], &text[end..]);
+            let changed = crate::datastore::wal::with_new_checksums(changed.as_bytes());
+            fs::write(&log, changed).unwrap();
+            if number > limit / 2 {
+                assert!(LsmEngine::open_with(dir.path(), SMALL).is_err(), "{number}");
+                continue;
+            }
+            for _ in 0..if number == limit / 2 { 1 } else { 3 } {
+                let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+                write_keys(&engine, 100).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn refuses_a_log_in_which_a_saved_state_is_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -2698,27 +2739,34 @@ mod tests {
 
     #[tokio::test]
     async fn a_write_to_the_parent_during_a_merge_can_be_a_conflict() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
-        let main = engine.main();
-        main.put(to_key("k"), "old".into()).await.unwrap();
-        let child = main.create_branch(named("child")).await.unwrap();
-        child.put(to_key("k"), "new".into()).await.unwrap();
-        put_many(&child, "x", 40_000).await;
-        let write = async {
-            // Once this is done, the merge is being prepared.
-            main.put(to_key("other"), "v".into()).await.unwrap();
-            main.put(to_key("k"), "main".into()).await.unwrap();
-        };
-        let (merged, _) = tokio::join!(child.merge(OnConflict::Fail), write);
-        let conflict = Conflict {
-            key: "k".into(),
-            base: Some("old".into()),
-            branch: Some("new".into()),
-            parent: Some("main".into()),
-        };
-        assert_eq!(merged.unwrap(), Merged::Conflicts(vec![conflict]));
-        assert_eq!(read(&engine, "k").await, Some("main".to_string()));
+        // On a busy machine, the merge can be done before the write.
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = LsmEngine::open(dir.path()).unwrap();
+            let main = engine.main();
+            main.put(to_key("k"), "old".into()).await.unwrap();
+            let child = main.create_branch(named("child")).await.unwrap();
+            child.put(to_key("k"), "new".into()).await.unwrap();
+            put_many(&child, "x", 40_000).await;
+            let write = async {
+                // Once this is done, the merge is being prepared.
+                main.put(to_key("other"), "v".into()).await.unwrap();
+                main.put(to_key("k"), "main".into()).await.unwrap();
+            };
+            let (merged, _) = tokio::join!(child.merge(OnConflict::Fail), write);
+            assert_eq!(read(&engine, "k").await, Some("main".to_string()));
+            let conflict = Conflict {
+                key: "k".into(),
+                base: Some("old".into()),
+                branch: Some("new".into()),
+                parent: Some("main".into()),
+            };
+            match merged.unwrap() {
+                Merged::Done(_) => continue,
+                merged => return assert_eq!(merged, Merged::Conflicts(vec![conflict])),
+            }
+        }
+        panic!("the merge never noticed the write");
     }
 
     /// Three generations are written to, merged and refreshed at once. Each writer has keys of

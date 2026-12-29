@@ -316,6 +316,36 @@ fn write_at(content: &mut Vec<u8>, at: usize, bytes: &[u8]) {
     content[at..at + bytes.len()].copy_from_slice(bytes);
 }
 
+/// Takes out of a `lost` change what a later one that is safe has replaced.
+fn replace_by(lost: &mut Event, safe: &Event) {
+    match (lost, safe) {
+        (Event::Write { at, bytes, .. }, Event::SetLen { len, .. }) => {
+            bytes.truncate(len.saturating_sub(*at));
+        }
+        (
+            Event::Write { at, bytes, .. },
+            Event::Write {
+                at: safe_at,
+                bytes: safe,
+                ..
+            },
+        ) => {
+            let start = (*at).max(*safe_at);
+            let end = (*at + bytes.len()).min(safe_at + safe.len());
+            if start < end {
+                bytes[start - *at..end - *at]
+                    .copy_from_slice(&safe[start - safe_at..end - safe_at]);
+            }
+        }
+        // The new length has to be the last one that is safe, or later.
+        (Event::SetLen { len, .. }, Event::SetLen { len: safe, .. }) => *len = *safe,
+        (Event::SetLen { len, .. }, Event::Write { at, bytes, .. }) => {
+            *len = (*len).max(at + bytes.len());
+        }
+        _ => unreachable!("only changes of contents are kept here"),
+    }
+}
+
 fn change_content(content: &mut Vec<u8>, event: &Event) {
     match event {
         Event::Write { at, bytes, .. } => write_at(content, *at, bytes),
@@ -351,6 +381,9 @@ impl Left {
                 for (event, can_be_safe) in std::mem::take(&mut file.pending) {
                     if can_be_safe {
                         change_content(&mut file.safe, &event);
+                        for (lost, _) in &mut file.pending {
+                            replace_by(lost, &event);
+                        }
                     } else {
                         file.pending.push((event, false));
                     }
@@ -753,6 +786,7 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     if path.exists() || disk_of(path).is_none() {
         return real::create_dir_all(path);
     }
+    create_dir_all(parent(path))?;
     create_dir(path)
 }
 
@@ -793,4 +827,40 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
     let bytes = read(from)?;
     write(to, &bytes)?;
     Ok(bytes.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+
+    #[test]
+    fn a_failed_write_never_comes_back_over_a_later_one_that_was_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Disk::watch(dir.path());
+        let path = dir.path().join("new/folder/f");
+        create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = File::create(&path).unwrap();
+        for folder in ["", "new", "new/folder"] {
+            File::open(dir.path().join(folder))
+                .unwrap()
+                .sync_all()
+                .unwrap();
+        }
+        file.write_all(b"bad and long").unwrap();
+        disk.fail_after(0, Failures::Once);
+        file.sync_all().unwrap_err();
+        disk.repair();
+        file.set_len(4).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(b"good").unwrap();
+        file.sync_all().unwrap();
+        for seed in 0..100 {
+            let left = tempfile::tempdir().unwrap();
+            let mut rng = StdRng::seed_from_u64(seed);
+            disk.lose_power(disk.events(), Some(&mut rng), left.path());
+            let found = real::read(left.path().join("new/folder/f")).unwrap();
+            assert_eq!(found, b"good");
+        }
+    }
 }

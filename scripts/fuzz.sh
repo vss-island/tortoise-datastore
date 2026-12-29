@@ -17,8 +17,10 @@ if [ -d /dev/shm ]; then
 fi
 
 cargo fuzz build
+# On a line of its own, so that this stops if it fails.
+targets=$(cargo fuzz list)
 jobs=
-for target in $(cargo fuzz list); do
+for target in $targets; do
     mkdir -p "fuzz/corpus/$target"
     cargo fuzz run "$target" "fuzz/corpus/$target" "tests/fuzz/$target" -- \
         -max_total_time="$seconds" -max_len=60000 -timeout=20 -rss_limit_mb=2048 \
