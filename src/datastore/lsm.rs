@@ -1909,6 +1909,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refuses_a_log_in_which_a_saved_state_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        write_keys(&engine, 30).await;
+        for name in ["a", "b", "c"] {
+            engine.put(to_key(name), "main".into()).await.unwrap();
+            let branch = engine.main().create_branch(named(name)).await.unwrap();
+            branch.put(to_key(name), "own".into()).await.unwrap();
+        }
+        engine.settle().await;
+        let backups = tempfile::tempdir().unwrap();
+        let saved = backups.path().join("b");
+        engine.backup(&saved).await.unwrap();
+        let log = saved.join("wal.log");
+        let bytes = fs::read(&log).unwrap();
+        let lines: Vec<&[u8]> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
+        let mut removed = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if line.starts_with(b"{\"files\"") || line.starts_with(b"{\"recent\"") {
+                let rest = [&lines[..i], &lines[i + 1..]].concat().concat();
+                fs::write(&log, crate::datastore::wal::with_new_checksums(&rest)).unwrap();
+                let line = String::from_utf8_lossy(line);
+                assert!(crate::check_store(&saved).is_err(), "without {line}");
+                removed += 1;
+            }
+        }
+        assert!(removed > 4, "only {removed} lines");
+    }
+
+    #[tokio::test]
     async fn recovers_the_rest_when_the_line_that_made_a_branch_is_damaged() {
         let dir = tempfile::tempdir().unwrap();
         let engine = LsmEngine::open(dir.path()).unwrap();
