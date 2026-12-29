@@ -13,7 +13,7 @@ use tracing::{error, info, warn};
 use super::backup::{self, Checked};
 use super::branches::{size, BranchData, BranchInfo, Branches, Change, Flushed, State};
 use super::disk::{self as fs, File};
-use super::folder::Folder;
+use super::folder::{Folder, OpenFiles};
 use super::ids::{BranchId, FileId};
 use super::key::Key;
 use super::merge::MergePlan;
@@ -26,7 +26,8 @@ use super::tables::{
     write_guard, write_table, DataFile,
 };
 use super::update::{Edit, KeyVersion, Update, Updated};
-use super::wal::{add_line, sync_parent_dir, Entry, Wal, WrittenLog};
+use super::vectors::{self, Definition, Hit, Nearest, SetName, VectorSet};
+use super::wal::{add_line, sync_parent_dir, Contents, Entries, Entry, Wal, WrittenLog};
 use crate::datastore::{Record, Value};
 use crate::error::DatastoreError;
 use crate::Result;
@@ -56,6 +57,9 @@ pub struct Options {
     /// Data files to keep open between reads. Others are opened again when needed. If the
     /// system allows few open files, a quarter of what it allows is used instead.
     pub max_open_files: usize,
+    /// How much memory to use for vectors, so that searches need not read them again. Those that
+    /// don't fit are read for each search.
+    pub max_vector_bytes: usize,
     /// Merges of a branch with more changes than this, or more than 1 KiB for each of them, are
     /// prepared on another thread, so that they don't hold up other writes for long.
     pub max_quick_merge: usize,
@@ -71,6 +75,7 @@ impl Default for Options {
             max_recent_memory: 256 * 1024 * 1024,
             max_log_growth: 4 * 1024 * 1024,
             max_open_files: 128,
+            max_vector_bytes: 1024 * 1024 * 1024,
             max_quick_merge: 1000,
             recover: false,
         }
@@ -84,6 +89,7 @@ pub struct LsmEngine {
     writer: Arc<WriterHandle>,
     branches: Arc<RwLock<Branches>>,
     metrics: Arc<EngineMetrics>,
+    open_files: Arc<OpenFiles>,
 }
 
 /// One branch of the store, found by its name each time it is used.
@@ -123,6 +129,26 @@ impl Snapshot {
             }
         }
         first_page(live_records(&self.data.state, start, end), limit)
+    }
+
+    /// `None` if there is no such set.
+    pub fn vector_set(&self, name: SetName) -> Result<Option<VectorSet>> {
+        let record = self.get(name.key().as_str())?;
+        let Some(value) = record.and_then(|record| record.value) else {
+            return Ok(None);
+        };
+        Ok(VectorSet::new(name, Definition::from_value(&value)?))
+    }
+
+    /// The vectors that are most similar to the one in the query, best first. This compares all
+    /// vectors of the set and reads files too, so it can take long. Setting `stop` ends it.
+    pub fn nearest(&self, set: &VectorSet, query: &Nearest, stop: &AtomicBool) -> Result<Vec<Hit>> {
+        vectors::search(&self.data.state.sources(), set, query, stop)
+    }
+
+    /// How many vectors are in the set. This also goes through all of them.
+    pub fn count_vectors(&self, set: &VectorSet, stop: &AtomicBool) -> Result<u64> {
+        vectors::count(&self.data.state.sources(), set, stop)
     }
 }
 
@@ -227,9 +253,13 @@ impl LsmEngine {
         // Takes the lock above first, because this can repair the log, and another engine may
         // still be appending to it.
         let log = path.join("wal.log");
-        let (mut wal, contents) = Wal::open(&log, options.recover)?;
-        let folder = Folder::new(&dir, options.max_open_files);
-        let mut branches = if contents.without_branches {
+        let folder = Folder::new(&dir, options.max_open_files, options.max_vector_bytes);
+        let replay = |contents: Contents, entries: Entries| {
+            if !contents.without_branches {
+                let branches = Branches::load(&folder, entries, contents.damaged)?;
+                branches.open_files()?;
+                return Ok(branches);
+            }
             if has_guard(&dir) {
                 return Err(DatastoreError::Corrupt(format!(
                     "{} is lost or empty, and only it says which files belong to which branch",
@@ -238,19 +268,18 @@ impl LsmEngine {
             }
             let mut branches = Branches::new(&folder);
             branches.adopt(open_unbranched(&folder)?)?;
-            for entry in contents.entries {
-                branches.apply(entry)?;
+            for entry in entries {
+                branches.apply(entry?)?;
             }
-            branches
-        } else {
-            let mut branches = Branches::load(&folder, contents.entries, contents.damaged)?;
-            branches.open_files()?;
+            Ok(branches)
+        };
+        let (mut wal, contents, mut branches) = Wal::open(&log, options.recover, replay)?;
+        if !contents.without_branches {
             let highest = clear_unused_files(&dir, |id| branches.uses_file(id), contents.damaged)?;
             if let Some(highest) = highest {
                 branches.next_file = branches.next_file.max(highest.next());
             }
-            branches
-        };
+        }
         if contents.must_replace {
             wal.replace(branches.save(u64::MAX)?)?;
         }
@@ -274,6 +303,7 @@ impl LsmEngine {
         let shared = Arc::new(RwLock::new(branches.clone()));
         let metrics = Arc::new(EngineMetrics::default());
         metrics.log_changed(&wal);
+        let open_files = folder.open_files.clone();
         let writer = Writer {
             metrics: metrics.clone(),
             folder,
@@ -290,6 +320,7 @@ impl LsmEngine {
             flush_pause: 0,
             flushed_base: None,
             not_worth_flushing: None,
+            to_flush: VecDeque::new(),
             merging: None,
             planning: Vec::new(),
             waiting: VecDeque::new(),
@@ -310,6 +341,7 @@ impl LsmEngine {
             }),
             branches: shared,
             metrics,
+            open_files,
         })
     }
 
@@ -355,7 +387,8 @@ impl LsmEngine {
     /// Numbers about the store, for Prometheus.
     pub fn metrics(&self) -> Vec<prometheus::proto::MetricFamily> {
         let branches = self.branches.read().unwrap().clone();
-        self.metrics.collect(&branches, self.is_writable())
+        let vectors = &self.open_files.parts;
+        self.metrics.collect(&branches, vectors, self.is_writable())
     }
 
     /// The live record for `key`, or `None` if it was never written or has been deleted.
@@ -403,7 +436,7 @@ impl LsmEngine {
         let wal = Wal::from_file(&wal_path, File::open(&wal_path).unwrap(), 0).unwrap();
         let dir = path.join("sst");
         let options = Options::default();
-        let folder = Folder::new(&dir, options.max_open_files);
+        let folder = Folder::new(&dir, options.max_open_files, options.max_vector_bytes);
         let branches = Branches::new(&folder);
         LsmEngine::start(folder, wal, branches, options, None).unwrap()
     }
@@ -684,6 +717,8 @@ struct Writer {
     flushed_base: Option<FlushedBase>,
     /// With this much memory in use, there was nothing worth writing to a file.
     not_worth_flushing: Option<u64>,
+    /// What to write to files next if that is needed to free memory.
+    to_flush: VecDeque<(BranchId, Flushed)>,
     merging: Option<JoinHandle<()>>,
     /// Large merges of branches, and those that wait for their turn.
     planning: Vec<Planning>,
@@ -1124,20 +1159,33 @@ impl Writer {
             self.not_worth_flushing = None;
             return None;
         }
-        // Looking for something goes through all branches, so not on every write.
+        // Readers may hold the memory. Writing ever smaller files wouldn't free it.
+        let min_own = (max / 65536).max(1);
+        while let Some((id, what)) = self.to_flush.pop_front() {
+            if !self.branches.is_worth_flushing(id, what, min_own) {
+                continue;
+            }
+            if what == Flushed::State && self.branches.has_base_in_memory(id) {
+                self.to_flush.push_front((id, what));
+                return Some((id, Flushed::Base));
+            }
+            return Some((id, what));
+        }
+        // Looking for more goes through all branches, so not on every write.
         if let Some(before) = &mut self.not_worth_flushing {
             *before = used.min(*before);
             if used - *before < max / 64 {
                 return None;
             }
         }
-        // Readers may hold the memory. Writing ever smaller files wouldn't free it.
-        let next = self.branches.pick_flush(max / 65536);
-        self.not_worth_flushing = next.is_none().then_some(used);
-        if next.is_none() {
+        self.to_flush = self.branches.find_flushes(min_own);
+        if self.to_flush.is_empty() {
+            self.not_worth_flushing = Some(used);
             self.flushed_base = None;
+            return None;
         }
-        next
+        self.not_worth_flushing = None;
+        self.next_flush()
     }
 
     /// What the file for `state` can build on, so that it doesn't need all records again.
@@ -1574,6 +1622,7 @@ mod tests {
         max_recent_memory: 1024 * 1024,
         max_log_growth: 1024 * 1024,
         max_open_files: 128,
+        max_vector_bytes: 1024 * 1024,
         max_quick_merge: 1000,
         recover: true,
     };
@@ -1589,7 +1638,7 @@ mod tests {
 
     /// Adds a record as an earlier version could have left it, with any timestamp.
     fn append_to_log(dir: &std::path::Path, record: &Record) {
-        let (mut wal, _) = Wal::open(&dir.join("wal.log"), false).unwrap();
+        let (mut wal, ..) = Wal::open(&dir.join("wal.log"), false, |_, _| Ok(())).unwrap();
         let mut lines = Vec::new();
         let entry = Entry::Write {
             branch: BranchId::MAIN,
@@ -1691,7 +1740,7 @@ mod tests {
             timestamp: 1,
         };
         write_table(
-            &Folder::new(&sst, 1),
+            &Folder::new(&sst, 1, 0),
             FileId::new(2),
             &[record(300), record(301)],
         )
@@ -1739,7 +1788,7 @@ mod tests {
             let engine = LsmEngine::open(dir.path()).unwrap();
             write_keys(&engine, count).await;
             drop(engine);
-            assert!(open_unbranched(&Folder::new(&dir.path().join("sst"), 8)).is_err());
+            assert!(open_unbranched(&Folder::new(&dir.path().join("sst"), 8, 0)).is_err());
         }
         assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
     }
@@ -2024,6 +2073,8 @@ mod tests {
         max_recent_memory: 20_000,
         max_log_growth: 3_000,
         max_open_files: 3,
+        // Room for some of the vectors.
+        max_vector_bytes: 20_000,
         max_quick_merge: 10,
         recover: false,
     };
@@ -2295,6 +2346,7 @@ mod tests {
             max_recent_memory: 100_000,
             max_log_growth: 50_000,
             max_open_files: 100,
+            max_vector_bytes: 0,
             max_quick_merge: 10,
             recover: false,
         };

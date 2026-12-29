@@ -18,6 +18,8 @@ The log is needed to make sense of the data files. On its own, a data file doesn
 
 A key is UTF-8 text. New ones have 1 to 16 KiB and don't start with a NUL character, but a store can hold others from before that rule. A value is any bytes: as they are in a data file, and in the log as a JSON string, or as `{"base64": "..."}` if they aren't UTF-8 text.
 
+Keys that start with a NUL character belong to Tortoise, and clients can't use them. The [sets of vectors](../src/datastore/vectors/mod.rs) are such records, and each [vector](../src/datastore/vectors/vector.rs) has the version of its layout in its first bytes.
+
 ## Versions
 
 The first entry of the log has its version, and each data file has one too. A version of Tortoise reads all versions up to its own.
@@ -29,11 +31,18 @@ The first entry of the log has its version, and each data file has one too. A ve
 | 2 | 1 | The log is written in batches with checksums. Later, `flush_older` and `refresh` entries were added, and the state at its start was split into parts. |
 | 3 | 1 | Values can be any bytes. Later, `flush_base` entries were added. |
 
+Vectors came after log version 3 and didn't change it, because they are ordinary records for the versions before.
+
 A log keeps its version until Tortoise writes it anew, which it does whenever the log has grown enough.
+
+## Version 1.0
+
+Log version 3 with data files of version 1 is the format of Tortoise 1.0, including everything in the table above. The stores in `tests/formats` have all of it between them. It can still grow, by the rules below, but nothing that it has may change its meaning or be dropped.
 
 ## Changing the format
 
 1. Every version must read the stores of all earlier ones.
 2. An earlier version must either read a store of a later one correctly, or refuse it and leave all files as they are. It must never skip what it doesn't know. An unknown entry in the log makes it refuse. If the log alone can't show it, for example because the change is in data files, raise the version of the log.
-3. Add stores of the new format to `tests/formats`, as described in [formats.rs](../tests/formats.rs), and never change those that are there.
-4. Try the second rule with a server built from the version before, also with `TORTOISE_RECOVER=1`, and compare the files before and after.
+3. A version skips a vector whose layout it doesn't know, as if it weren't there. So a new layout for vectors must also change the definition of their set, for example with a new field, because an unknown one is an error.
+4. Add stores of the new format to `tests/formats`, as described in [formats.rs](../tests/formats.rs), and never change those that are there.
+5. Try the second rule with a server built from the version before, also with `TORTOISE_RECOVER=1`, and compare the files before and after.

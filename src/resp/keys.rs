@@ -2,10 +2,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 use super::arguments::Arguments;
+use super::parser::MAX_COMMAND_BYTES;
 use super::reply::{Failure, Reply};
+use super::run_in_order;
+use super::vectors::VectorCommand;
 use crate::datastore::key_range;
 use crate::limits::MAX_KEYS;
 use crate::{
@@ -43,6 +47,7 @@ pub enum KeyCommand {
         limit: PageLimit,
     },
     Write(SimpleWrite),
+    Vector(VectorCommand),
 }
 
 #[derive(Debug)]
@@ -63,6 +68,9 @@ impl KeyCommand {
         name: &str,
         arguments: &mut Arguments,
     ) -> std::result::Result<Option<KeyCommand>, Failure> {
+        if let Some(command) = VectorCommand::parse(name, arguments)? {
+            return Ok(Some(KeyCommand::Vector(command)));
+        }
         check_count(arguments.len().div_ceil(if name == "MSET" { 2 } else { 1 }))?;
         let command = match name {
             "GET" => KeyCommand::Get(arguments.key()?),
@@ -79,6 +87,11 @@ impl KeyCommand {
                         "LIMIT" => items = Some(arguments.number()?),
                         _ => return Err(arguments.unknown_option(&option)),
                     }
+                }
+                // Reserved keys are only listed if they are asked for.
+                let is_open = |bound: &Option<String>| bound.as_ref().is_none_or(String::is_empty);
+                if is_open(&prefix) && is_open(&start) {
+                    start = Some(char::from(Key::RESERVED as u8 + 1).to_string());
                 }
                 let (start, end) = key_range(prefix, start, end);
                 let limit = PageLimit::for_client(items).map_err(Failure::new)?;
@@ -121,13 +134,26 @@ impl KeyCommand {
     }
 
     pub fn is_write(&self) -> bool {
-        matches!(self, KeyCommand::Write(_))
+        match self {
+            KeyCommand::Write(_) => true,
+            KeyCommand::Vector(command) => command.is_write(),
+            _ => false,
+        }
     }
 
     /// Whether this can't be in a transaction that also writes. The version of a key that the
     /// transaction changes isn't known yet, and others could add keys to a range meanwhile.
     pub fn needs_no_writes(&self) -> bool {
-        matches!(self, KeyCommand::GetVersion(_) | KeyCommand::Scan { .. })
+        match self {
+            KeyCommand::GetVersion(_) | KeyCommand::Scan { .. } => true,
+            KeyCommand::Vector(command) => command.reads_range(),
+            _ => false,
+        }
+    }
+
+    /// Whether this keeps a processor core busy.
+    pub fn is_search(&self) -> bool {
+        matches!(self, KeyCommand::Vector(command) if command.is_search())
     }
 
     /// Roughly what it takes up in memory.
@@ -154,6 +180,7 @@ impl KeyCommand {
             KeyCommand::Write(SimpleWrite::Delete(keys)) => {
                 keys.iter().map(|key| key.as_str().len()).sum()
             }
+            KeyCommand::Vector(command) => command.bytes(),
         };
         text + self.key_count() * BYTES_PER_KEY
     }
@@ -167,12 +194,21 @@ impl KeyCommand {
             KeyCommand::GetMany(keys) | KeyCommand::CountExisting(keys) => keys.len(),
             KeyCommand::Write(SimpleWrite::SetMany(values)) => values.len(),
             KeyCommand::Write(SimpleWrite::Delete(keys)) => keys.len(),
+            // The element, and what its set is like.
+            KeyCommand::Vector(_) => 2,
         }
     }
 }
 
+/// A command that changes something on its own.
+pub enum Write {
+    Update(UpdateWrite),
+    /// This has to read before it can write.
+    Vector(VectorCommand),
+}
+
 /// An update, and how to answer the command that it is for.
-pub struct Write {
+pub struct UpdateWrite {
     update: Update,
     answer: Answer,
 }
@@ -210,7 +246,7 @@ impl TryFrom<SimpleWrite> for Write {
                 (Update::new(Vec::new(), changes.collect())?, Answer::Count)
             }
         };
-        Ok(Write { update, answer })
+        Ok(Write::Update(UpdateWrite { update, answer }))
     }
 }
 
@@ -276,12 +312,14 @@ impl Write {
             _ => return Ok(None),
         };
         arguments.end()?;
-        Ok(Some(Write { update, answer }))
+        Ok(Some(Write::Update(UpdateWrite { update, answer })))
     }
+}
 
+impl UpdateWrite {
     /// Sends the update to `branch` when it is first polled, so the order of that is the order
     /// in which updates are made.
-    pub async fn run(self, branch: &Branch) -> std::result::Result<Reply, Failure> {
+    async fn run(self, branch: &Branch) -> std::result::Result<Reply, Failure> {
         Ok(match (branch.update(self.update).await?, self.answer) {
             (Updated::Done { .. }, Answer::Done) => Reply::Status("OK"),
             (Updated::Done { written, .. }, Answer::Count) => Reply::Number(written as u64),
@@ -306,6 +344,57 @@ impl Write {
     }
 }
 
+/// Makes changes that take effect one after the other, and answers each.
+pub async fn write(
+    writes: Vec<Write>,
+    branch: &Branch,
+) -> Vec<std::result::Result<Reply, Failure>> {
+    let mut answers = Vec::with_capacity(writes.len());
+    let mut writes = writes.into_iter().peekable();
+    while writes.peek().is_some() {
+        let mut updates = Vec::new();
+        while let Some(Write::Update(update)) =
+            writes.next_if(|write| matches!(write, Write::Update(_)))
+        {
+            updates.push(update.run(branch));
+        }
+        answers.extend(run_in_order(updates).await);
+
+        // Together, they only need to be saved once.
+        let (mut commands, mut bytes) = (Vec::new(), 0);
+        while let Some(Write::Vector(command)) = writes.next_if(|write| match write {
+            Write::Vector(next) => bytes == 0 || bytes + next.bytes() <= MAX_COMMAND_BYTES,
+            Write::Update(_) => false,
+        }) {
+            bytes += command.bytes();
+            commands.push(KeyCommand::Vector(command));
+        }
+        if !commands.is_empty() {
+            answers.extend(run_separate(commands, branch).await);
+        }
+    }
+    answers
+}
+
+/// Runs commands that are not a transaction for the client, so one that fails doesn't stop the
+/// others.
+async fn run_separate(
+    commands: Vec<KeyCommand>,
+    branch: &Branch,
+) -> Vec<std::result::Result<Reply, Failure>> {
+    let count = commands.len();
+    let transaction = Transaction {
+        commands,
+        separate: true,
+        ..Transaction::default()
+    };
+    match transaction.run(branch).await {
+        Ok(Reply::List(replies)) => replies.into_iter().map(Ok).collect(),
+        Ok(other) => vec![Ok(other); count],
+        Err(failure) => vec![Err(failure); count],
+    }
+}
+
 fn version(arguments: &mut Arguments) -> std::result::Result<Version, Failure> {
     Ok(arguments.text()?.parse::<Version>()?)
 }
@@ -319,6 +408,8 @@ pub type Watched = (Key, Option<Version>);
 pub struct Transaction {
     pub commands: Vec<KeyCommand>,
     pub watched: Vec<Watched>,
+    /// A command that fails gets its own answer, and the others still take effect.
+    pub separate: bool,
 }
 
 /// What a transaction does if the branch is as it is in a snapshot.
@@ -340,8 +431,8 @@ impl Transaction {
         for _ in 0..MAX_ATTEMPTS {
             let snapshot = branch.snapshot()?;
             let planning = transaction.clone();
-            let plan = tokio::task::spawn_blocking(move || planning.plan(&snapshot)).await;
-            let Some(plan) = plan.map_err(crate::error::DatastoreError::from)?? else {
+            let plan = run_blocking(move |stop| planning.plan(&snapshot, stop)).await;
+            let Some(plan) = plan?? else {
                 return Ok(Reply::NoList);
             };
             // The snapshot alone answers for a transaction that only reads.
@@ -359,8 +450,12 @@ impl Transaction {
     }
 
     /// Returns `None` if a watched key has changed.
-    fn plan(&self, snapshot: &Snapshot) -> std::result::Result<Option<Plan>, Failure> {
-        let mut view = View::new(snapshot);
+    fn plan(
+        &self,
+        snapshot: &Snapshot,
+        stop: &AtomicBool,
+    ) -> std::result::Result<Option<Plan>, Failure> {
+        let mut view = View::new(snapshot, stop);
         for (key, version) in &self.watched {
             if view.version(key)? != *version {
                 return Ok(None);
@@ -369,7 +464,10 @@ impl Transaction {
         let replies: std::result::Result<_, Failure> = self
             .commands
             .iter()
-            .map(|command| view.run(command))
+            .map(|command| match view.run(command) {
+                Err(failure) if self.separate => Ok(failure.into()),
+                answer => answer,
+            })
             .collect();
         let expected = |version: Option<_>| version.map_or(Expected::Missing, Expected::Version);
         let conditions = view.read.into_iter();
@@ -393,24 +491,41 @@ impl Transaction {
 /// Answers one command that only reads. All of its keys are read at the same moment.
 pub async fn read(command: KeyCommand, branch: &Branch) -> std::result::Result<Reply, Failure> {
     let snapshot = branch.snapshot()?;
-    tokio::task::spawn_blocking(move || View::new(&snapshot).run(&command))
-        .await
-        .map_err(crate::error::DatastoreError::from)?
+    run_blocking(move |stop| View::new(&snapshot, stop).run(&command)).await?
+}
+
+/// Runs something that reads files or takes long. It is told to stop if the answer isn't awaited
+/// any more.
+pub async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+) -> Result<T> {
+    struct StopOnDrop(Arc<AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
+    let awaited = StopOnDrop(Arc::default());
+    let stop = awaited.0.clone();
+    Ok(tokio::task::spawn_blocking(move || work(&stop)).await?)
 }
 
 /// A snapshot with changes on top that have not been made yet.
-struct View<'a> {
-    snapshot: &'a Snapshot,
-    changes: BTreeMap<Key, Option<Value>>,
+pub struct View<'a> {
+    pub snapshot: &'a Snapshot,
+    /// Set when nobody waits for the answer any more.
+    pub stop: &'a AtomicBool,
+    pub changes: BTreeMap<Key, Option<Value>>,
     /// The version of each key that the answers depend on.
     read: BTreeMap<Key, Option<Version>>,
     answer_bytes: usize,
 }
 
 impl View<'_> {
-    fn new(snapshot: &Snapshot) -> View<'_> {
+    pub fn new<'a>(snapshot: &'a Snapshot, stop: &'a AtomicBool) -> View<'a> {
         View {
             snapshot,
+            stop,
             changes: BTreeMap::new(),
             read: BTreeMap::new(),
             answer_bytes: 0,
@@ -422,7 +537,7 @@ impl View<'_> {
         Ok(self.read.get(key).copied().flatten())
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Value>> {
+    pub fn get(&mut self, key: &Key) -> Result<Option<Value>> {
         if let Some(value) = self.changes.get(key) {
             return Ok(value.clone());
         }
@@ -439,7 +554,7 @@ impl View<'_> {
         Ok(value.into())
     }
 
-    fn count_bytes(&mut self, bytes: usize) -> std::result::Result<(), Failure> {
+    pub fn count_bytes(&mut self, bytes: usize) -> std::result::Result<(), Failure> {
         self.answer_bytes += bytes;
         if self.answer_bytes > MAX_ANSWER_BYTES {
             return Err(Failure::new(format!(
@@ -452,6 +567,7 @@ impl View<'_> {
 
     fn run(&mut self, command: &KeyCommand) -> std::result::Result<Reply, Failure> {
         Ok(match command {
+            KeyCommand::Vector(command) => command.run(self)?,
             KeyCommand::Get(key) => self.answer(key)?,
             KeyCommand::GetMany(keys) => {
                 let values: std::result::Result<_, Failure> =

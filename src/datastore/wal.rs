@@ -19,8 +19,8 @@
 //! Versions without batches drop lines that they can't read before they check the version.
 //! So that they refuse this log and leave it alone, a header also passes for a bare record.
 
-use std::io::{self, Read as _, Seek, SeekFrom, Write};
-use std::ops::Range;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
@@ -52,6 +52,8 @@ const LEN_AT: usize = 72;
 /// Large files are synced in parts of this size. A single sync at the end would hold up the
 /// syncs of other files, and so all writes, for as long as it takes.
 pub const SYNC_EVERY: usize = 4 * 1024 * 1024;
+/// How much of the log is read at once.
+const BUFFER: usize = 64 * 1024;
 /// Copying this much of the log doesn't take noticeably longer than a sync.
 const FEW_BYTES: u64 = 256 * 1024;
 const MAX_CATCH_UPS: usize = 8;
@@ -177,9 +179,8 @@ pub struct SavedState {
 }
 
 /// What `Wal::open` found in the file.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Contents {
-    pub entries: Vec<Entry>,
     /// Written by a version without branches, which logged bare records.
     pub without_branches: bool,
     /// Nothing may be appended before the log is replaced, because it is in an older format
@@ -202,36 +203,45 @@ pub struct Wal {
 }
 
 impl Wal {
-    /// Opens the log at `path`, creating it if needed, and returns its entries.
+    /// Opens the log at `path`, creating it if needed, and hands its entries to `replay`. The
+    /// log isn't changed before that has succeeded.
     ///
     /// An incomplete last batch is dropped. Other damage is an error, unless `recover` is
-    /// set. Then this keeps a copy of the log and returns what is readable.
-    pub fn open(path: &Path, recover: bool) -> Result<(Wal, Contents)> {
-        let Read {
-            len,
-            has_batches,
-            without_branches,
-            parsed,
-        } = match read(path) {
-            Err(DatastoreError::IO(e)) if e.kind() == io::ErrorKind::NotFound => Read {
-                len: 0,
-                has_batches: false,
-                without_branches: true,
-                parsed: Parsed::default(),
-            },
+    /// set. Then this keeps a copy of the log and goes on with what is readable.
+    pub fn open<T>(
+        path: &Path,
+        recover: bool,
+        replay: impl FnOnce(Contents, Entries) -> Result<T>,
+    ) -> Result<(Wal, Contents, T)> {
+        let (found, entries) = match read(path) {
+            Err(DatastoreError::IO(e)) if e.kind() == io::ErrorKind::NotFound => (
+                Found {
+                    without_branches: true,
+                    ..Found::default()
+                },
+                Entries::Parsed(Vec::new().into_iter()),
+            ),
             found => found?,
         };
-        if let Some(offset) = parsed.damaged_at {
-            if !recover {
-                return Err(corrupt(
-                    path,
-                    format!(
-                        "the log is damaged at byte {}, so confirmed changes are missing. Restore \
+        if let (Some(offset), false) = (found.damaged_at, recover) {
+            return Err(corrupt(
+                path,
+                format!(
+                    "the log is damaged at byte {}, so confirmed changes are missing. Restore \
                      a backup, or set TORTOISE_RECOVER=1 to go on with what is readable",
-                        offset
-                    ),
-                ));
-            }
+                    offset
+                ),
+            ));
+        }
+        let damaged = found.damaged_at.is_some();
+        let contents = Contents {
+            without_branches: found.without_branches,
+            must_replace: !found.has_batches || damaged,
+            damaged,
+        };
+        let replayed = replay(contents, entries)?;
+
+        if let Some(offset) = found.damaged_at {
             let copy = keep_copy(path)?;
             error!(
                 "Skipped damaged parts of {}, the first at byte {}. The original is kept at {}",
@@ -242,9 +252,8 @@ impl Wal {
         }
 
         let file = OpenOptions::new().append(true).create(true).open(path)?;
-        let damaged = parsed.damaged_at.is_some();
-        if has_batches && !damaged && parsed.complete_len < len {
-            if parsed.is_cut_off {
+        if found.has_batches && !damaged && found.complete_len < found.len {
+            if found.is_cut_off {
                 info!("{} ends in an interrupted write", path.display());
             } else {
                 // Most likely a power loss that saved only parts of the batch. But damage to
@@ -256,20 +265,15 @@ impl Wal {
                     copy.display()
                 );
             }
-            file.set_len(parsed.complete_len as u64)?;
+            file.set_len(found.complete_len)?;
         }
-        if has_batches && !damaged {
-            save_again(path, parsed.last_batch_at..parsed.complete_len)?;
+        if found.has_batches && !damaged {
+            save_again(path, found.last_batch_at..found.complete_len)?;
         }
         file.sync_all()?;
         sync_parent_dir(path)?;
-        let contents = Contents {
-            entries: parsed.entries,
-            without_branches,
-            must_replace: !has_batches || damaged,
-            damaged,
-        };
-        Ok((Wal::from_file(path, file, parsed.next_batch)?, contents))
+        let wal = Wal::from_file(path, file, found.next_batch)?;
+        Ok((wal, contents, replayed))
     }
 
     /// Makes a log that holds only this state, for a store that isn't open yet.
@@ -525,162 +529,296 @@ pub fn with_new_checksums(log: &[u8]) -> Vec<u8> {
     new
 }
 
-enum Batch<'a> {
+enum Batch {
     Complete {
         number: u64,
-        lines: &'a [u8],
+        lines: Vec<u8>,
     },
-    /// The bytes end before the batch does, as after an interrupted write.
+    /// The file ends before the batch does, as after an interrupted write.
     CutOff,
     Damaged,
 }
 
-/// Reads the batch at the start of `bytes`.
-fn read_batch(bytes: &[u8]) -> Batch<'_> {
-    if bytes[0] != BATCH_START {
-        return Batch::Damaged;
-    }
-    let Some((start, rest)) = bytes.split_at_checked(HEADER_LEN) else {
-        return Batch::CutOff;
-    };
-    let field = |at: usize| {
-        let digits = std::str::from_utf8(&start[at..at + 16]).ok()?;
-        u64::from_str_radix(digits, 16).ok()
-    };
-    let (Some(number), Some(len)) = (field(NUMBER_AT), field(LEN_AT)) else {
-        return Batch::Damaged;
-    };
-    let Some(lines) = usize::try_from(len).ok().and_then(|len| rest.get(..len)) else {
-        return Batch::CutOff;
-    };
-    // Compares the whole header, so that every byte of it counts.
-    if start != header(number, len, checksum(number, len, lines)).as_bytes() {
-        return Batch::Damaged;
-    }
-    Batch::Complete { number, lines }
+/// Goes through a log batch by batch, because all of it could take up much more memory than
+/// the state that it leads to.
+pub struct Batches {
+    path: PathBuf,
+    file: BufReader<File>,
+    /// Where the next read from `file` starts.
+    position: u64,
+    len: u64,
+    /// Where the next batch starts.
+    offset: u64,
 }
 
+impl Batches {
+    fn open(path: &Path) -> Result<Batches> {
+        let file = File::open(path)?;
+        Ok(Batches {
+            path: path.to_path_buf(),
+            len: file.metadata()?.len(),
+            file: BufReader::with_capacity(BUFFER, file),
+            position: 0,
+            offset: 0,
+        })
+    }
+
+    fn go_to(&mut self, position: u64) -> Result<()> {
+        if self.position != position {
+            self.file.seek(SeekFrom::Start(position))?;
+            self.position = position;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, len: u64) -> Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(len as usize);
+        (&mut self.file).take(len).read_to_end(&mut bytes)?;
+        self.position += bytes.len() as u64;
+        if bytes.len() as u64 != len {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        Ok(bytes)
+    }
+
+    /// Where the first batch at or after `from` could start.
+    fn find_start(&mut self, from: u64) -> Result<Option<u64>> {
+        self.go_to(from)?;
+        loop {
+            let buffer = self.file.fill_buf()?;
+            if buffer.is_empty() {
+                return Ok(None);
+            }
+            let found = buffer.iter().position(|b| *b == BATCH_START);
+            let passed = found.unwrap_or(buffer.len());
+            self.file.consume(passed);
+            self.position += passed as u64;
+            if found.is_some() {
+                return Ok(Some(self.position));
+            }
+        }
+    }
+
+    /// Reads the batch at `offset`, which must be before the end.
+    fn read_batch(&mut self) -> Result<Batch> {
+        self.go_to(self.offset)?;
+        let left = self.len - self.offset;
+        let start = self.read(left.min(HEADER_LEN as u64))?;
+        if start[0] != BATCH_START {
+            return Ok(Batch::Damaged);
+        }
+        if start.len() < HEADER_LEN {
+            return Ok(Batch::CutOff);
+        }
+        let field = |at: usize| {
+            let digits = std::str::from_utf8(&start[at..at + 16]).ok()?;
+            u64::from_str_radix(digits, 16).ok()
+        };
+        let (Some(number), Some(len)) = (field(NUMBER_AT), field(LEN_AT)) else {
+            return Ok(Batch::Damaged);
+        };
+        if len > left - HEADER_LEN as u64 {
+            return Ok(Batch::CutOff);
+        }
+        let lines = self.read(len)?;
+        // Compares the whole header, so that every byte of it counts.
+        if start != header(number, len, checksum(number, len, &lines)).as_bytes() {
+            return Ok(Batch::Damaged);
+        }
+        Ok(Batch::Complete { number, lines })
+    }
+
+    /// The lines of the next readable batch, and where it starts.
+    fn next_readable(&mut self) -> Result<Option<(u64, Vec<u8>)>> {
+        while self.offset < self.len {
+            let offset = self.offset;
+            if let Batch::Complete { lines, .. } = self.read_batch()? {
+                self.offset = self.position;
+                return Ok(Some((offset, lines)));
+            }
+            self.offset = self.find_start(offset + 1)?.unwrap_or(self.len);
+        }
+        Ok(None)
+    }
+
+    fn entry(&self, line: &[u8], offset: u64) -> Result<Entry> {
+        serde_json::from_slice(line).map_err(|e| {
+            let reason = format!("unknown entry in the batch at byte {}: {}", offset, e);
+            corrupt(&self.path, reason)
+        })
+    }
+
+    /// Goes through the whole log to find damage. Only looks at the first entry, and returns it.
+    fn examine(&mut self) -> Result<(Found, Option<Entry>)> {
+        let mut found = Found {
+            len: self.len,
+            has_batches: true,
+            ..Found::default()
+        };
+        let mut first = None;
+        let mut state_end = 0;
+        while self.offset < self.len {
+            let offset = self.offset;
+            let batch = self.read_batch()?;
+            if let Batch::Complete { number, lines } = batch {
+                // The first number can be any, because the log gets replaced.
+                if offset > 0 && number != found.next_batch {
+                    found.damaged_at.get_or_insert(offset);
+                }
+                if first.is_none() {
+                    if let Some(line) = lines.split_inclusive(|b| *b == b'\n').next() {
+                        first = Some(self.entry(line, offset)?);
+                    }
+                }
+                if let (0, Some(Entry::Start { batches, .. })) = (offset, &first) {
+                    state_end = number.saturating_add(*batches);
+                }
+                found.next_batch = number.saturating_add(1);
+                found.last_batch_at = offset;
+                self.offset = self.position;
+                found.complete_len = self.offset;
+                continue;
+            }
+            // Another batch was started after this one, so this one had been confirmed. The
+            // first batch is also never incomplete, because it is moved into place as a whole.
+            let next = self.find_start(offset + 1)?;
+            if next.is_some() || offset == 0 {
+                found.damaged_at.get_or_insert(offset);
+            }
+            let Some(next) = next else {
+                self.go_to(self.len - 1)?;
+                // If it ends in a whole line, the length in the header could be what is wrong.
+                found.is_cut_off = matches!(batch, Batch::CutOff) && self.read(1)? != b"\n";
+                break;
+            };
+            self.offset = next;
+        }
+        if found.next_batch < state_end {
+            // Not an interrupted write, though it looks like one.
+            found.damaged_at.get_or_insert(found.complete_len);
+        }
+        self.offset = 0;
+        Ok((found, first))
+    }
+}
+
+/// The entries of a log, without those in damaged parts of it.
+pub enum Entries {
+    /// From the log of an earlier version.
+    Parsed(std::vec::IntoIter<Entry>),
+    Batches {
+        batches: Batches,
+        /// The batch that is being read, where it starts, and how much of it has been read.
+        lines: Vec<u8>,
+        offset: u64,
+        done: usize,
+    },
+}
+
+impl Iterator for Entries {
+    type Item = Result<Entry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (batches, lines, offset, done) = match self {
+            Entries::Parsed(entries) => return entries.next().map(Ok),
+            Entries::Batches {
+                batches,
+                lines,
+                offset,
+                done,
+            } => (batches, lines, offset, done),
+        };
+        while *done == lines.len() {
+            // Frees it before the next one is read.
+            *lines = Vec::new();
+            match batches.next_readable() {
+                Ok(Some(next)) => (*offset, *lines) = next,
+                Ok(None) => return None,
+                Err(e) => return Some(Err(e)),
+            }
+            *done = 0;
+        }
+        let line = lines[*done..].split_inclusive(|b| *b == b'\n').next()?;
+        *done += line.len();
+        Some(batches.entry(line, *offset))
+    }
+}
+
+/// What a first look at the log shows.
 #[derive(Default)]
-struct Parsed {
-    entries: Vec<Entry>,
-    /// How many of the entries were bare records, as the first versions wrote.
-    bare_records: usize,
+struct Found {
+    len: u64,
+    has_batches: bool,
+    /// All entries are bare records, as the first versions wrote.
+    without_branches: bool,
     /// Where the first damage is that can't come from an interrupted write.
-    damaged_at: Option<usize>,
+    damaged_at: Option<u64>,
     /// Length of the part before an incomplete last batch.
-    complete_len: usize,
+    complete_len: u64,
     /// Where the last complete batch starts.
-    last_batch_at: usize,
+    last_batch_at: u64,
     /// The incomplete last batch is a clear case of an interrupted write.
     is_cut_off: bool,
     next_batch: u64,
 }
 
-fn parse_batches(bytes: &[u8]) -> std::result::Result<Parsed, String> {
-    let mut parsed = Parsed::default();
-    let mut offset = 0;
-    let mut state_end = 0;
-    while offset < bytes.len() {
-        let rest = &bytes[offset..];
-        let batch = read_batch(rest);
-        if let Batch::Complete { number, lines } = batch {
-            // The first number can be any, because the log gets replaced.
-            if offset > 0 && number != parsed.next_batch {
-                parsed.damaged_at.get_or_insert(offset);
-            }
-            for line in lines.split_inclusive(|b| *b == b'\n') {
-                let entry = serde_json::from_slice(line)
-                    .map_err(|e| format!("unknown entry in the batch at byte {}: {}", offset, e))?;
-                parsed.entries.push(entry);
-            }
-            if offset == 0 {
-                if let Some(Entry::Start { batches, .. }) = parsed.entries.first() {
-                    state_end = number.saturating_add(*batches);
-                }
-            }
-            parsed.next_batch = number.saturating_add(1);
-            parsed.last_batch_at = offset;
-            offset += HEADER_LEN + lines.len();
-            parsed.complete_len = offset;
-            continue;
-        }
-        // Another batch was started after this one, so this one had been confirmed. The first
-        // batch is also never incomplete, because it is moved into place as a whole.
-        let next = rest[1..].iter().position(|b| *b == BATCH_START);
-        if next.is_some() || offset == 0 {
-            parsed.damaged_at.get_or_insert(offset);
-        }
-        match next {
-            Some(next) => offset += 1 + next,
-            None => {
-                // If it ends in a whole line, the length in the header could be what is wrong.
-                parsed.is_cut_off = matches!(batch, Batch::CutOff) && !rest.ends_with(b"\n");
-                break;
-            }
-        }
-    }
-    if parsed.next_batch < state_end {
-        // Not an interrupted write, though it looks like one.
-        parsed.damaged_at.get_or_insert(parsed.complete_len);
-    }
-    Ok(parsed)
-}
-
 /// Reads the formats of earlier versions, which had no checksums.
-fn parse_without_batches(bytes: &[u8]) -> Parsed {
-    let mut parsed = Parsed::default();
+fn parse_without_batches(bytes: &[u8]) -> (Found, Vec<Entry>) {
+    let mut entries = Vec::new();
+    let mut bare_records = 0;
+    let mut damaged_at = None;
     let mut offset = 0;
     for line in bytes.split_inclusive(|b| *b == b'\n') {
         let entry = serde_json::from_slice(line).or_else(|_| {
             let record = serde_json::from_slice(line)?;
-            parsed.bare_records += 1;
+            bare_records += 1;
             Ok::<_, serde_json::Error>(Entry::Write {
                 branch: BranchId::MAIN,
                 records: vec![record],
             })
         });
         match entry {
-            Ok(entry) => parsed.entries.push(entry),
+            Ok(entry) => entries.push(entry),
             Err(_) if line.ends_with(b"\n") => {
-                parsed.damaged_at.get_or_insert(offset);
+                damaged_at.get_or_insert(offset);
             }
             // An interrupted write.
             Err(_) => {}
         }
-        offset += line.len();
+        offset += line.len() as u64;
     }
-    parsed
+    let found = Found {
+        len: offset,
+        without_branches: bare_records == entries.len(),
+        damaged_at,
+        ..Found::default()
+    };
+    (found, entries)
 }
 
 fn corrupt(path: &Path, reason: String) -> DatastoreError {
     DatastoreError::Corrupt(format!("{}: {}", path.display(), reason))
 }
 
-struct Read {
-    len: usize,
-    has_batches: bool,
-    without_branches: bool,
-    parsed: Parsed,
-}
-
-/// Reads the log and checks that its start is there and of a version that this one knows.
-fn read(path: &Path) -> Result<Read> {
-    let bytes = fs::read(path)?;
-    let has_batches = bytes.contains(&BATCH_START);
-    let parsed = if has_batches {
-        parse_batches(&bytes).map_err(|reason| corrupt(path, reason))?
+/// Checks that the start of the log is there and of a version that this one knows, and looks
+/// for damage. The entries are only read afterwards, so one of them can still be unknown.
+fn read(path: &Path) -> Result<(Found, Entries)> {
+    let mut batches = Batches::open(path)?;
+    let (found, starts_well, entries) = if batches.find_start(0)?.is_some() {
+        let (found, first) = batches.examine()?;
+        let starts_well = is_version(first.as_ref(), VERSION_WITH_TEXT..=VERSION);
+        let entries = Entries::Batches {
+            batches,
+            lines: Vec::new(),
+            offset: 0,
+            done: 0,
+        };
+        (found, starts_well, entries)
     } else {
-        parse_without_batches(&bytes)
-    };
-    let without_branches = parsed.bare_records == parsed.entries.len();
-    let versions = if has_batches {
-        VERSION_WITH_TEXT..=VERSION
-    } else {
-        VERSION_WITHOUT_BATCHES..=VERSION_WITHOUT_BATCHES
-    };
-    let starts_well = match parsed.entries.first() {
-        Some(Entry::Start { version, .. }) => versions.contains(version),
-        _ => without_branches && !has_batches,
+        let (found, entries) = parse_without_batches(&fs::read(path)?);
+        let only = VERSION_WITHOUT_BATCHES..=VERSION_WITHOUT_BATCHES;
+        let starts_well = found.without_branches || is_version(entries.first(), only);
+        (found, starts_well, Entries::Parsed(entries.into_iter()))
     };
     if !starts_well {
         return Err(corrupt(
@@ -688,35 +826,33 @@ fn read(path: &Path) -> Result<Read> {
             "the start of the log is missing or from a newer version".to_string(),
         ));
     }
-    Ok(Read {
-        len: bytes.len(),
-        has_batches,
-        without_branches,
-        parsed,
-    })
+    Ok((found, entries))
+}
+
+fn is_version(first: Option<&Entry>, versions: RangeInclusive<u32>) -> bool {
+    matches!(first, Some(Entry::Start { version, .. }) if versions.contains(version))
 }
 
 /// The entries of an undamaged log, without changing it. An interrupted write at the end is
 /// fine, because it was never confirmed.
-pub fn check(path: &Path) -> Result<Vec<Entry>> {
-    let found = read(path)?;
+pub fn check(path: &Path) -> Result<Entries> {
+    let (found, entries) = read(path)?;
     if !found.has_batches {
         return Err(corrupt(
             path,
             "the log is empty or from an earlier version, which can't be checked".to_string(),
         ));
     }
-    let parsed = &found.parsed;
-    let unclear_end = parsed.complete_len < found.len && !parsed.is_cut_off;
-    match parsed
+    let unclear_end = found.complete_len < found.len && !found.is_cut_off;
+    match found
         .damaged_at
-        .or(unclear_end.then_some(parsed.complete_len))
+        .or(unclear_end.then_some(found.complete_len))
     {
         Some(offset) => Err(corrupt(
             path,
             format!("the log is damaged at byte {}", offset),
         )),
-        None => Ok(found.parsed.entries),
+        None => Ok(entries),
     }
 }
 
@@ -725,11 +861,11 @@ pub fn check(path: &Path) -> Result<Vec<Entry>> {
 /// If the sync of the last batch failed, the system may have given up on saving it and still
 /// show it to us. Another sync would then succeed without saving it, but not after this. No
 /// earlier batch can be affected, because nothing is appended after a failed sync.
-fn save_again(path: &Path, part: Range<usize>) -> Result<()> {
+fn save_again(path: &Path, part: Range<u64>) -> Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    let mut bytes = vec![0; part.len()];
-    read_exact_at(&file, &mut bytes, part.start as u64)?;
-    file.seek(SeekFrom::Start(part.start as u64))?;
+    let mut bytes = vec![0; (part.end - part.start) as usize];
+    read_exact_at(&file, &mut bytes, part.start)?;
+    file.seek(SeekFrom::Start(part.start))?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     Ok(())
@@ -827,6 +963,24 @@ mod tests {
         (log, ends)
     }
 
+    struct Opened {
+        contents: Contents,
+        entries: Vec<Entry>,
+    }
+
+    impl std::ops::Deref for Opened {
+        type Target = Contents;
+
+        fn deref(&self) -> &Contents {
+            &self.contents
+        }
+    }
+
+    fn open(path: &Path, recover: bool) -> Result<(Wal, Opened)> {
+        let (wal, contents, entries) = Wal::open(path, recover, |_, entries| entries.collect())?;
+        Ok((wal, Opened { contents, entries }))
+    }
+
     struct TestLog {
         dir: tempfile::TempDir,
         path: PathBuf,
@@ -841,7 +995,7 @@ mod tests {
         }
 
         fn entries(&self) -> Vec<Entry> {
-            Wal::open(&self.path, false).unwrap().1.entries
+            open(&self.path, false).unwrap().1.entries
         }
 
         fn copies(&self) -> usize {
@@ -880,7 +1034,7 @@ mod tests {
         let (full, ends) = log(&[&[START], &[write("a")], &[write("b"), write("c")]]);
         for cut in ends[0]..=full.len() {
             let test = TestLog::new(&full[..cut]);
-            let (mut wal, contents) = Wal::open(&test.path, false).unwrap();
+            let (mut wal, contents) = open(&test.path, false).unwrap();
             let expected = match ends.iter().filter(|end| **end <= cut).count() {
                 1 => vec![START],
                 2 => vec![START, write("a")],
@@ -911,7 +1065,7 @@ mod tests {
                 }
             }
             let test = TestLog::new(&torn);
-            let (mut wal, contents) = Wal::open(&test.path, false).unwrap();
+            let (mut wal, contents) = open(&test.path, false).unwrap();
             assert_eq!(contents.entries, [START, write("a")], "missing {}", missing);
             wal.append(&lines(&[write("new")])).unwrap();
             assert_eq!(test.entries(), [START, write("a"), write("new")]);
@@ -936,7 +1090,7 @@ mod tests {
                     continue;
                 }
                 let test = TestLog::new(&changed);
-                let opened = Wal::open(&test.path, false).map(|(_, contents)| contents.entries);
+                let opened = open(&test.path, false).map(|(_, contents)| contents.entries);
                 if position < ends[1] {
                     assert!(opened.is_err(), "accepted a change at {}", position);
                     assert_eq!(fs::read(&test.path).unwrap(), changed);
@@ -951,10 +1105,10 @@ mod tests {
     #[test]
     fn earlier_versions_find_no_damage_but_not_the_start_they_need_either() {
         let (full, _) = log(&[&[START], &[write("a")]]);
-        let parsed = parse_without_batches(&full);
-        assert_eq!(parsed.damaged_at, None);
-        assert!(matches!(parsed.entries[0], Entry::Write { .. }));
-        assert_ne!(parsed.bare_records, parsed.entries.len());
+        let (found, entries) = parse_without_batches(&full);
+        assert_eq!(found.damaged_at, None);
+        assert!(matches!(entries[0], Entry::Write { .. }));
+        assert!(!found.without_branches);
     }
 
     #[test]
@@ -963,7 +1117,7 @@ mod tests {
         let missing = [&full[..ends[0]], &full[ends[1]..]].concat();
         let repeated = [&full[..], &full[ends[1]..]].concat();
         for bytes in [missing, repeated] {
-            assert!(Wal::open(&TestLog::new(&bytes).path, false).is_err());
+            assert!(open(&TestLog::new(&bytes).path, false).is_err());
         }
     }
 
@@ -972,7 +1126,7 @@ mod tests {
         let (mut bytes, ends) = log(&[&[START], &[write("a")], &[write("b")], &[write("c")]]);
         bytes[ends[1] - 5] ^= 1;
         let test = TestLog::new(&bytes);
-        let (_, contents) = Wal::open(&test.path, true).unwrap();
+        let (_, contents) = open(&test.path, true).unwrap();
         assert_eq!(contents.entries, [START, write("b"), write("c")]);
         assert!(contents.damaged && contents.must_replace);
         let copy = test.dir.path().join("wal.damaged.1");
@@ -998,7 +1152,7 @@ mod tests {
     #[test]
     fn reads_the_formats_of_earlier_versions() {
         let bare = b"{\"key\":\"a\",\"value\":null,\"timestamp\":1}\n{\"key\":\"ha";
-        let (_, found) = Wal::open(&TestLog::new(bare).path, false).unwrap();
+        let (_, found) = open(&TestLog::new(bare).path, false).unwrap();
         assert!(found.without_branches && found.must_replace && !found.damaged);
         assert_eq!(found.entries.len(), 1);
 
@@ -1010,15 +1164,35 @@ mod tests {
             recents: Vec::new(),
         };
         let entries = [start, write("a")];
-        let (_, found) = Wal::open(&TestLog::new(&lines(&entries)).path, false).unwrap();
+        let (_, found) = open(&TestLog::new(&lines(&entries)).path, false).unwrap();
         assert!(!found.without_branches && found.must_replace && !found.damaged);
         assert_eq!(found.entries, entries);
 
         let damaged = [&lines(&entries)[..], b"\0\0\n", &lines(&[write("b")])].concat();
-        assert!(Wal::open(&TestLog::new(&damaged).path, false).is_err());
-        let (_, found) = Wal::open(&TestLog::new(&damaged).path, true).unwrap();
+        assert!(open(&TestLog::new(&damaged).path, false).is_err());
+        let (_, found) = open(&TestLog::new(&damaged).path, true).unwrap();
         assert!(found.damaged);
         assert_eq!(found.entries.len(), 3);
+    }
+
+    /// A newer version may have written it, and has to find it as it was.
+    #[test]
+    fn changes_nothing_if_an_entry_is_unknown_or_cannot_be_applied() {
+        let (mut full, _) = log(&[&[START], &[write("a")]]);
+        let known = full.len();
+        full.extend(to_batch(9, b"{\"unknown\":{}}\n"));
+        full.extend(to_batch(10, &lines(&[write("b")])));
+        // Both with an interrupted write, and with damage.
+        for damage in [false, true] {
+            full.truncate(full.len() - 5);
+            full[known - 5] ^= u8::from(damage);
+            let test = TestLog::new(&full);
+            assert!(open(&test.path, true).is_err());
+            let refused = Err::<(), _>(corrupt(&test.path, "refused".to_string()));
+            assert!(Wal::open(&test.path, true, |_, _| refused).is_err());
+            assert_eq!(fs::read(&test.path).unwrap(), full);
+            assert_eq!(test.copies(), 0);
+        }
     }
 
     #[test]
@@ -1033,7 +1207,7 @@ mod tests {
         for entries in [[write("a")], [newer]] {
             for bytes in [log(&[&entries]).0, lines(&entries)] {
                 let test = TestLog::new(&bytes);
-                assert!(Wal::open(&test.path, true).is_err());
+                assert!(open(&test.path, true).is_err());
                 assert_eq!(fs::read(&test.path).unwrap(), bytes);
                 assert_eq!(test.copies(), 0);
             }
@@ -1043,7 +1217,7 @@ mod tests {
     #[test]
     fn replacing_the_log_keeps_only_the_new_lines_and_later_ones() {
         let test = TestLog::new(b"");
-        let (mut wal, _) = Wal::open(&test.path, false).unwrap();
+        let (mut wal, _) = open(&test.path, false).unwrap();
         wal.append(&lines(&[START, write("a")])).unwrap();
         wal.replace([Ok(lines(&[START]))].into_iter()).unwrap();
         wal.append(&lines(&[write("b")])).unwrap();
@@ -1065,11 +1239,11 @@ mod tests {
         let (bytes, ends) = log(&entries);
         for len in 1..bytes.len() {
             let test = TestLog::new(&bytes[..len]);
-            let opened = Wal::open(&test.path, false);
+            let opened = open(&test.path, false);
             assert_eq!(opened.is_ok(), len >= ends[2], "cut at {}", len);
         }
         let test = TestLog::new(&bytes[..ends[1]]);
-        let (_, found) = Wal::open(&test.path, true).unwrap();
+        let (_, found) = open(&test.path, true).unwrap();
         assert!(found.damaged && found.must_replace);
         assert_eq!(found.entries.len(), 2);
     }
@@ -1077,7 +1251,7 @@ mod tests {
     #[test]
     fn a_rewritten_log_has_the_state_and_all_that_was_appended_meanwhile() {
         let test = TestLog::new(b"");
-        let (mut wal, _) = Wal::open(&test.path, false).unwrap();
+        let (mut wal, _) = open(&test.path, false).unwrap();
         wal.append(&lines(&[START, write("a")])).unwrap();
         wal.append(&lines(&[write("b")])).unwrap();
         let rewrite = wal.start_rewrite().unwrap();

@@ -25,6 +25,7 @@ use tracing::warn;
 use super::disk::{self as fs, read_exact_at, File};
 use super::folder::{OpenFiles, Temporary};
 use super::ids::FileId;
+use super::vectors::{Part, PartCache};
 use super::wal::SYNC_EVERY;
 use super::{Record, Value};
 use crate::error::DatastoreError;
@@ -33,6 +34,9 @@ use crate::Result;
 const MAGIC: &[u8; 8] = b"TORTSST\0";
 const VERSION: u32 = 1;
 const BLOCK_SIZE: usize = 4096;
+/// The blocks that start in the same stretch of this many bytes are kept in memory together for
+/// searches. Each is a part, numbered by its stretch.
+const PART_SIZE: u64 = 256 * 1024;
 const FOOTER_SIZE: usize = 24;
 const CRC_SIZE: usize = 4;
 
@@ -537,6 +541,72 @@ impl Table {
             .find(|record| record.key == key))
     }
 
+    pub fn part_cache(&self) -> &PartCache {
+        &self.open_files.parts
+    }
+
+    fn part_of(&self, block: usize) -> u64 {
+        self.blocks[block].offset / PART_SIZE
+    }
+
+    /// The only part that can hold `key`, or `None` if the file doesn't have it.
+    pub fn part_with(&self, key: &str) -> Option<u64> {
+        if key > self.last_key.as_str() || !self.bloom.may_contain(key) {
+            return None;
+        }
+        self.block_for(key).map(|block| self.part_of(block))
+    }
+
+    /// All parts with keys between the bounds. They can also hold other keys.
+    pub fn parts(
+        &self,
+        start: Bound<String>,
+        end: Bound<String>,
+    ) -> impl Iterator<Item = Result<Arc<Part>>> + '_ {
+        let mut block = match &start {
+            Bound::Included(key) | Bound::Excluded(key) if *key > self.last_key => {
+                self.blocks.len()
+            }
+            Bound::Included(key) | Bound::Excluded(key) => self.block_for(key).unwrap_or(0),
+            Bound::Unbounded => 0,
+        };
+        let end = match &end {
+            Bound::Included(end) => self.blocks.partition_point(|b| b.first_key <= *end),
+            Bound::Excluded(end) => self.blocks.partition_point(|b| b.first_key < *end),
+            Bound::Unbounded => self.blocks.len(),
+        };
+        std::iter::from_fn(move || {
+            if block >= end {
+                return None;
+            }
+            let part = self.part_of(block);
+            // All but the last block have at least BLOCK_SIZE bytes, so the part begins and ends
+            // close by. Looking there is much faster than looking through a large file.
+            const MOST: usize = PART_SIZE as usize / BLOCK_SIZE + 1;
+            let near = block.saturating_sub(MOST)..self.blocks.len().min(block + MOST);
+            let first = |part| {
+                let before = |b: &BlockHandle| b.offset / PART_SIZE < part;
+                near.start + self.blocks[near.clone()].partition_point(before)
+            };
+            let blocks = first(part)..first(part + 1);
+            block = blocks.end;
+            Some(self.part_cache().get((self.id, part), |keep| {
+                // One block at a time, because large values are only needed for a moment.
+                let records = blocks.flat_map(|index| {
+                    let (records, error) = match self.read_block(index) {
+                        Ok(records) => (records, None),
+                        Err(error) => (Vec::new(), Some(Err(error))),
+                    };
+                    records.into_iter().map(Ok).chain(error)
+                });
+                match keep {
+                    true => Part::compact(records),
+                    false => Part::exact(records),
+                }
+            }))
+        })
+    }
+
     /// Streams records from `start` to the end of the file, a block at a time.
     pub fn iter_from(self: &Arc<Self>, start: Bound<String>) -> TableIter {
         let next_block = match &start {
@@ -623,7 +693,7 @@ mod tests {
     fn records_of_all_sizes_around_the_limits_come_back() {
         let dir = tempfile::tempdir().unwrap();
         let _disk = Disk::watch(dir.path());
-        let folder = Folder::new(dir.path(), 2);
+        let folder = Folder::new(dir.path(), 2, 0);
         // What a record with a key of one byte takes up besides its value.
         let overhead = 4 + 4 + 16 + 1 + 1;
         let block = BLOCK_SIZE - overhead;
@@ -663,7 +733,7 @@ mod tests {
         let _in_use = SHORTCUTS_IN_USE.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let disk = Disk::watch(dir.path());
-        let folder = Folder::new(dir.path(), 2);
+        let folder = Folder::new(dir.path(), 2, 0);
         let records: Vec<Record> = (0..2000)
             .map(|i| record(format!("k{i:05}"), Some(vec![b'v'; 20])))
             .collect();

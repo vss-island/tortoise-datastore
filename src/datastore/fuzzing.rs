@@ -18,6 +18,7 @@ const SMALL: Options = Options {
     max_recent_memory: 3_000,
     max_log_growth: 3_000,
     max_open_files: 2,
+    max_vector_bytes: 10_000,
     max_quick_merge: 10,
     recover: false,
 };
@@ -31,7 +32,7 @@ pub fn log(dir: &Path, input: &[u8]) {
     let sst = dir.join("sst");
     fs::create_dir(&sst).unwrap();
     fs::write(sst.join("00.sst"), "").unwrap();
-    let folder = Folder::new(&sst, 2);
+    let folder = Folder::new(&sst, 2, 10_000);
     for id in 1..=4 {
         let records =
             [("a", Some("1")), ("b", None), ("c", Some("3"))].map(|(key, value)| Record {
@@ -103,7 +104,7 @@ pub fn table(dir: &Path, input: &[u8]) {
         Some(bytes) => table::with_new_checksums(bytes),
         None => input.to_vec(),
     };
-    let folder = Folder::new(dir, 2);
+    let folder = Folder::new(dir, 2, 10_000);
     let id = FileId::FIRST;
     fs::write(folder.path_of(id), &bytes).unwrap();
     let Ok(table) = Table::open(id, &folder.path_of(id), &folder.open_files) else {

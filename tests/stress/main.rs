@@ -249,13 +249,18 @@ fn control(
     let started = Instant::now();
     let mut reported = Instant::now();
     loop {
+        let is_over = || started.elapsed().as_secs() >= config.seconds;
+        // On a slow machine, not before there was something to check.
+        let enough = || totals.kills > 2 && shared.backups.load(SeqCst) > 0;
         // Some come so soon that workers are still checking what the last one left.
         let pause = match rng.gen_bool(0.1) {
             true => rng.gen_range(0..300),
+            // Only the first backup is missing, which more kills may never leave time for.
+            false if is_over() && totals.kills > 2 => 20_000,
             false => rng.gen_range(0..config.kill_every * 2000),
         };
         let until = Instant::now() + Duration::from_millis(pause);
-        while Instant::now() < until {
+        while Instant::now() < until && !(is_over() && enough()) {
             if shared.failed() {
                 return Ok(());
             }
@@ -264,10 +269,8 @@ fn control(
             }
             thread::sleep(Duration::from_millis(10));
         }
-        // On a slow machine, not before there was something to check.
-        let enough = totals.kills > 2 && shared.backups.load(SeqCst) > 0;
         let seconds = started.elapsed().as_secs();
-        if (seconds >= config.seconds && enough) || seconds > config.seconds + 300 {
+        if (is_over() && enough()) || seconds > config.seconds + 300 {
             return Ok(());
         }
         if reported.elapsed() > Duration::from_secs(30) {

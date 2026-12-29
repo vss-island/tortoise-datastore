@@ -6,14 +6,15 @@ use std::time::Instant;
 use tokio::sync::SemaphorePermit;
 
 use super::arguments::{existing_branch, Arguments};
-use super::keys::{self, KeyCommand, Transaction, Write, BYTES_PER_KEY};
+use super::keys::{self, KeyCommand, Transaction, View, Write, BYTES_PER_KEY};
 use super::parser::{Command, Reason, MAX_COMMAND_BYTES};
 use super::reply::{Failure, Protocol, Reply};
-use super::{run_in_order, Shared};
+use super::vectors::{self, VectorCommand};
+use super::Shared;
 use crate::auth::{Access, AccessError, Caller, NewToken, TokenInfo};
 use crate::error::DatastoreError;
 use crate::limits::MAX_KEYS;
-use crate::{first_page, BranchName, Checked, Key, Merged, OnConflict, PageLimit};
+use crate::{first_page, BranchName, Checked, Key, Merged, OnConflict, PageLimit, SetName};
 
 type Answer = Result<Reply, Failure>;
 
@@ -21,7 +22,7 @@ type Answer = Result<Reply, Failure>;
 const UNKNOWN: &str = "unknown";
 
 /// Every command except for those about the connection, and so all that count as work.
-const DATA_COMMANDS: [&str; 27] = [
+const DATA_COMMANDS: [&str; 40] = [
     "BACKUP.CREATE",
     "BACKUP.LIST",
     "BRANCH.CHANGES",
@@ -46,6 +47,19 @@ const DATA_COMMANDS: [&str; 27] = [
     "TOKEN.CREATE",
     "TOKEN.LIST",
     "TOKEN.REVOKE",
+    "VADD",
+    "VCARD",
+    "VDIM",
+    "VEC.DROP",
+    "VEC.LIST",
+    "VEMB",
+    "VGETATTR",
+    "VINFO",
+    "VISMEMBER",
+    "VRANGE",
+    "VREM",
+    "VSETATTR",
+    "VSIM",
     "WATCH",
     // These two check a token.
     "AUTH",
@@ -192,6 +206,9 @@ impl<'a> Session<'a> {
         }
         Ok(match KeyCommand::parse(name, &mut arguments)? {
             Some(KeyCommand::Write(write)) => Step::Write(write.try_into()?),
+            Some(KeyCommand::Vector(command)) if command.is_write() => {
+                Step::Write(Write::Vector(command))
+            }
             Some(command) => Step::Other(Task::Read(command)),
             None => Step::Other(Task::Run(arguments)),
         })
@@ -202,7 +219,8 @@ impl<'a> Session<'a> {
         let writes = command.is_write() || self.transaction.writes();
         if writes && (command.needs_no_writes() || queued.iter().any(KeyCommand::needs_no_writes)) {
             return Err(Failure::new(
-                "KV.GET and KV.SCAN only work in transactions that don't change anything",
+                "KV.GET and commands that go through many keys, like KV.SCAN and VSIM, only work in \
+                 transactions that don't change anything",
             ));
         }
         let keys: usize = queued.iter().map(KeyCommand::key_count).sum();
@@ -263,9 +281,7 @@ impl<'a> Session<'a> {
                 caller.branch(&self.branch, Access::Write)
             });
         let answers = match branch {
-            Ok(branch) => {
-                run_in_order(writes.into_iter().map(|write| write.run(&branch)).collect()).await
-            }
+            Ok(branch) => keys::write(writes, &branch).await,
             Err(e) => {
                 let failure = Failure::from(e);
                 (0..count).map(|_| Err(failure.clone())).collect()
@@ -275,6 +291,23 @@ impl<'a> Session<'a> {
             .into_iter()
             .map(|reply| self.finish(reply))
             .collect()
+    }
+
+    /// Whether nothing is lost if the command is stopped or never runs.
+    pub fn only_reads(&self, name: &str, task: &Task) -> bool {
+        match task {
+            Task::Read(_) => true,
+            Task::Run(_) => name == "EXEC" && self.queueing && !self.transaction.writes(),
+            Task::Reply(_) => false,
+        }
+    }
+
+    /// Leaves out a command that only reads. An EXEC still ends its transaction, so that writes
+    /// after it are not queued in there and lost.
+    pub fn skip(&mut self, name: &str) {
+        if name == "EXEC" {
+            self.take_transaction();
+        }
     }
 
     /// Does anything but a write.
@@ -296,8 +329,28 @@ impl<'a> Session<'a> {
     }
 
     async fn read(&self, command: KeyCommand) -> Answer {
+        self.caller()?.branch(&self.branch, Access::Read)?;
+        let _place = self.start_search(command.is_search()).await?;
+        // The token can have been revoked while this waited.
         let branch = self.caller()?.branch(&self.branch, Access::Read)?;
         keys::read(command, &branch).await
+    }
+
+    /// Waits until there is a processor core for a search.
+    async fn start_search(
+        &self,
+        is_search: bool,
+    ) -> Result<Option<[SemaphorePermit<'_>; 2]>, Failure> {
+        match is_search {
+            true => self
+                .shared
+                .searches
+                .start()
+                .await
+                .map(Some)
+                .ok_or_else(busy),
+            false => Ok(None),
+        }
     }
 
     fn finish(&mut self, reply: Answer) -> Reply {
@@ -464,6 +517,42 @@ impl<'a> Session<'a> {
                 // This shows what is in the parent, so access to the branch isn't enough.
                 let engine = self.caller()?.store(Access::Write)?;
                 merged("REFRESHED", engine.branch(name).refresh(on_conflict).await?)
+            }
+            "VEC.LIST" => {
+                let (mut start, mut items) = (String::new(), None);
+                while let Some(option) = arguments.option()? {
+                    match option.as_str() {
+                        "START" => start = arguments.text()?,
+                        "LIMIT" => items = Some(arguments.number()?),
+                        _ => return Err(arguments.unknown_option(&option)),
+                    }
+                }
+                let limit = PageLimit::for_client(items).map_err(Failure::new)?;
+                let branch = self.caller()?.branch(&self.branch, Access::Read)?;
+                let snapshot = branch.snapshot()?;
+                keys::run_blocking(move |stop| {
+                    vectors::list(&mut View::new(&snapshot, stop), &start, limit)
+                })
+                .await?
+            }
+            "VEC.DROP" => {
+                let set = arguments.text()?.parse::<SetName>()?;
+                arguments.end()?;
+                let branch = self.caller()?.branch(&self.branch, Access::Write)?;
+                let write = Write::Vector(VectorCommand::drop(set.clone()));
+                let answer = keys::write(vec![write], &branch).await.remove(0)?;
+                drop(branch);
+                // Also if the set was dropped before, because that can have been interrupted, or
+                // a merge can have brought back some of it.
+                let mut left = !matches!(answer, Reply::Failure(_));
+                let mut start = None;
+                while left {
+                    // Asked for again each time, so that revoking the token doesn't have to wait.
+                    let branch = self.caller()?.branch(&self.branch, Access::Write)?;
+                    start = vectors::remove_dropped(&set, start, &branch).await?;
+                    left = start.is_some();
+                }
+                Ok(answer)
             }
             "TOKEN.CREATE" => {
                 let new = new_token(&mut arguments)?;
@@ -648,6 +737,8 @@ impl<'a> Session<'a> {
             true => Access::Write,
             false => Access::Read,
         };
+        let is_search = transaction.commands.iter().any(KeyCommand::is_search);
+        let _place = self.start_search(is_search).await?;
         let branch = self.caller()?.branch(&self.branch, needed)?;
         transaction.run(&branch).await
     }
@@ -665,13 +756,7 @@ impl<'a> Session<'a> {
         let limit = PageLimit::for_client(items).map_err(Failure::new)?;
         let branch = self.caller()?.branch(&name, Access::Read)?;
         let page = branch.changes_page(Bound::Included(start), limit).await?;
-        let changes = page.items.into_iter().map(|change| {
-            Reply::List(vec![
-                change.key.into(),
-                change.before.into(),
-                change.after.into(),
-            ])
-        });
+        let changes = page.items.into_iter().map(vectors::shown_change);
         Ok(Reply::List(vec![
             page.next.into(),
             Reply::List(changes.collect()),
@@ -724,14 +809,7 @@ fn merged(done: &'static str, merged: Merged) -> Answer {
     let total = conflicts.len() as u64;
     // Only the first ones, because there can be as many as the branch has changes.
     let page = first_page(conflicts.into_iter().map(Ok), PageLimit::MAX)?;
-    let conflicts = page.items.into_iter().map(|conflict| {
-        Reply::List(vec![
-            conflict.key.into(),
-            conflict.base.into(),
-            conflict.branch.into(),
-            conflict.parent.into(),
-        ])
-    });
+    let conflicts = page.items.into_iter().map(vectors::shown_conflict);
     Ok(Reply::List(vec![
         Reply::Status("CONFLICTS"),
         Reply::Number(total),

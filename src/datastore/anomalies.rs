@@ -29,6 +29,7 @@ const TINY: Options = Options {
     max_recent_memory: 2_500,
     max_log_growth: 1_500,
     max_open_files: 2,
+    max_vector_bytes: 10_000,
     max_quick_merge: 3,
     recover: false,
 };

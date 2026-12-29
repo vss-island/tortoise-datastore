@@ -51,6 +51,7 @@ mod table;
 mod tables;
 mod update;
 mod value;
+mod vectors;
 mod wal;
 
 pub use self::backup::{check_store, Checked};
@@ -62,6 +63,10 @@ pub use self::name::BranchName;
 pub use self::page::{first_page, key_range, Page, PageLimit};
 pub use self::update::{Edit, Expected, KeyVersion, Update, Updated, Version};
 pub use self::value::Value;
+pub use self::vectors::{
+    Attributes, Definition, Distance, Element, Filter, Hit, Nearest, ReservedKey, SetName, Shape,
+    Vector, VectorSet,
+};
 
 /// Puts a simulated disk in charge of the folder, which also doesn't wait for the real one.
 #[cfg(test)]

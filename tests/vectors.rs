@@ -1,0 +1,726 @@
+//! Sets of vectors: what commands answer, and that a search in any branch finds what comparing
+//! everything finds.
+
+mod client;
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use client::{Server, ADMIN};
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+use tortoise_datastore::{
+    AccessControl, Attributes, Branch, BranchName, Definition, Distance, Edit, Element, Filter,
+    LsmEngine, Nearest, OnConflict, Options, PageLimit, ReservedKey, SetName, Shape, Update,
+    Vector, VectorSet,
+};
+
+#[tokio::test]
+async fn commands_answer_like_those_of_redis() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    let one = &["VADD", "s", "VALUES", "2", "1", "0", "one"][..];
+    client.expect(one, "1").await;
+    client.expect(one, "0").await;
+    let two = &["VADD", "s", "VALUES", "2", "0", "3", "two", "SETATTR"][..];
+    let attributes = r#"{"year":1999,"tags":["a","b"]}"#;
+    client.expect(&[two, &[attributes]].concat(), "1").await;
+    // Attributes stay if the vector is replaced without any.
+    client.expect(&two[..7], "0").await;
+    client.expect(&["VGETATTR", "s", "two"], attributes).await;
+    client.expect(&["VGETATTR", "s", "one"], "nil").await;
+    client.expect(&["VEMB", "s", "two"], "[0 3]").await;
+    let half = ["VADD", "s", "FP32", "\0\0\0?\0\0\0?", "half", "NOQUANT"];
+    client.expect(&half, "1").await;
+    client.expect(&["VEMB", "s", "half"], "[0.5 0.5]").await;
+
+    let near = &["VSIM", "s", "VALUES", "2", "2", "0"][..];
+    client.expect(near, "[one half two]").await;
+    client
+        .expect(&["VSIM", "s", "ELE", "two", "COUNT", "2"], "[two half]")
+        .await;
+    let scored = &[near, &["WITHSCORES", "COUNT", "1"]].concat()[..];
+    client.expect(scored, "[one 1]").await;
+    let filtered = &[near, &["FILTER", ".year > 1990 and 'b' in .tags"]].concat()[..];
+    client.expect(filtered, "[two]").await;
+    client
+        .expect(&[near, &["EPSILON", "0.4"]].concat(), "[one half]")
+        .await;
+    // What only tunes the index of Redis changes nothing.
+    let tuned = ["EF", "9", "FILTER-EF", "9", "TRUTH", "NOTHREAD"];
+    client
+        .expect(&[near, &tuned].concat(), "[one half two]")
+        .await;
+
+    client.expect(&["VCARD", "s"], "3").await;
+    client.expect(&["VDIM", "s"], "2").await;
+    let info = "[quant-type f32 distance-metric cosine vector-dim 2 size 3]";
+    client.expect(&["VINFO", "s"], info).await;
+    client.expect(&["VISMEMBER", "s", "two"], "1").await;
+    client
+        .expect(&["VRANGE", "s", "-", "+"], "[half one two]")
+        .await;
+    client
+        .expect(&["VRANGE", "s", "(half", "[two", "1"], "[one]")
+        .await;
+    client
+        .expect(&["VSETATTR", "s", "one", r#"{"year":1}"#], "1")
+        .await;
+    client.expect(&["VSETATTR", "s", "one", ""], "1").await;
+    client.expect(&["VGETATTR", "s", "one"], "nil").await;
+    client.expect(&["VSETATTR", "s", "none", "{}"], "0").await;
+    client.expect(&["VREM", "s", "one"], "1").await;
+    client.expect(&["VREM", "s", "one"], "0").await;
+    client.expect(near, "[half two]").await;
+
+    for (parts, answer) in [
+        (&["VCARD", "no"][..], "0"),
+        (&["VSIM", "no", "ELE", "a"], "[]"),
+        (&["VRANGE", "no", "-", "+"], "[]"),
+        (&["VINFO", "no"], "nil"),
+        (&["VEMB", "no", "a"], "nil"),
+        (&["VREM", "no", "a"], "0"),
+        (&["VISMEMBER", "no", "a"], "0"),
+        (&["VDIM", "no"], "-ERR key does not exist"),
+        (&["VSIM", "s", "ELE", "no"], "-ERR element not found in set"),
+        (
+            &["VSIM", "s", "VALUES", "1", "1"],
+            "-ERR Vector dimension mismatch - got 1 but set has 2",
+        ),
+        (
+            &["VADD", "s", "VALUES", "3", "1", "1", "1", "a"],
+            "-ERR Vector dimension mismatch - got 3 but set has 2",
+        ),
+    ] {
+        client.expect(parts, answer).await;
+    }
+    for parts in [
+        &["VADD", "s", "VALUES", "2", "nan", "1", "a"][..],
+        &["VADD", "s", "VALUES", "2", "1"],
+        &["VADD", "s", "VALUES", "2", "1", "1", "a", "BIN"],
+        &["VADD", "s", "VALUES", "2", "1", "1", "a", "SETATTR", "[]"],
+        &["VADD", "s", "REDUCE", "1", "VALUES", "2", "1", "1", "a"],
+        &["VADD", "", "VALUES", "1", "1", "a"],
+        &["VADD", "a\0b", "VALUES", "1", "1", "a"],
+        &["VADD", "s", "FP32", "abc", "a"],
+        &["VSIM", "s", "ELE", "two", "COUNT", "0"],
+        &["VSIM", "s", "ELE", "two", "COUNT", "1001"],
+        &["VSIM", "s", "ELE", "two", "FILTER", ".a =="],
+        &["VRANGE", "s", "a", "+"],
+        &["VEMB", "s", "two", "RAW"],
+        // Reserved for the vectors.
+        &["SET", "\0a", "1"],
+        &["GET", "\0ss"],
+    ] {
+        client.expect_error(parts, "ERR").await;
+    }
+    client.expect(&["VCARD", "s"], "2").await;
+
+    assert!(client.call(&["HELLO", "3"]).await.starts_with('{'));
+    client.expect(&["VISMEMBER", "s", "two"], "#t").await;
+    client.expect(&["VEMB", "s", "half"], "[,0.5 ,0.5]").await;
+    client
+        .expect(&["VSIM", "s", "ELE", "two", "COUNT", "1"], "[two]")
+        .await;
+    let both = &["VSIM", "s", "ELE", "two", "COUNT", "1", "WITHSCORES"][..];
+    client.expect(both, "{two ,1}").await;
+    let both = &[both, &["WITHATTRIBS"]].concat()[..];
+    client
+        .expect(both, &format!("{{two [,1 {attributes}]}}"))
+        .await;
+}
+
+/// The README describes this.
+#[tokio::test(flavor = "multi_thread")]
+async fn similar_vectors_can_be_kept_out() {
+    let server = std::sync::Arc::new(Server::start(None).await);
+    let add_all = |name: &'static str, server: std::sync::Arc<Server>| async move {
+        let mut client = server.connect().await;
+        for number in 1..20 {
+            let number = number.to_string();
+            let vector = ["VALUES", "2", &number, "1"];
+            let search = [&["VSIM", "s"], &vector[..], &["EPSILON", "0.000000001"]].concat();
+            let element = format!("{number}{name}");
+            let add = [&["VADD", "s"], &vector[..], &[&element]].concat();
+            loop {
+                client.expect(&["WATCH", "guard"], "OK").await;
+                if client.call(&search).await != "[]" {
+                    client.expect(&["UNWATCH"], "OK").await;
+                    break;
+                }
+                client.expect(&["MULTI"], "OK").await;
+                client.expect(&add, "QUEUED").await;
+                client.expect(&["SET", "guard", name], "QUEUED").await;
+                if client.call(&["EXEC"]).await != "nil" {
+                    break;
+                }
+            }
+        }
+    };
+    let clients = ["a", "b", "c", "d"].map(|name| tokio::spawn(add_all(name, server.clone())));
+    for client in clients {
+        client.await.unwrap();
+    }
+    let mut client = server.connect().await;
+    client.expect(&["VCARD", "s"], "19").await;
+}
+
+#[tokio::test]
+async fn vectors_have_branches_transactions_and_conflicts() {
+    let server = Server::start(None).await;
+    let mut main = server.connect().await;
+    main.expect(&["VADD", "s", "VALUES", "1", "1", "a"], "1")
+        .await;
+    main.expect(&["BRANCH.CREATE", "b"], "OK").await;
+    let mut b = server.connect().await;
+    b.expect(&["BRANCH.USE", "b"], "OK").await;
+    b.expect(&["VADD", "s", "VALUES", "1", "-1", "b"], "1")
+        .await;
+    b.expect(&["VSETATTR", "s", "a", "{}"], "1").await;
+    b.expect(&["VSIM", "s", "VALUES", "1", "1"], "[a b]").await;
+    main.expect(&["VSIM", "s", "VALUES", "1", "1"], "[a]").await;
+    let one = String::from_utf8_lossy(&1f32.to_le_bytes()).into_owned();
+    let changes = main.call(&["BRANCH.CHANGES", "b"]).await;
+    assert!(changes.starts_with(&format!(
+        "[nil [[[s a] [{one} nil] [{one} {{}}]] [[s b] nil ["
+    )));
+
+    // The page can end between two vectors.
+    let page = main.call(&["BRANCH.CHANGES", "b", "LIMIT", "1"]).await;
+    let next = page[1..].split(' ').next().unwrap();
+    let rest = main.call(&["BRANCH.CHANGES", "b", "START", next]).await;
+    assert!(rest.starts_with("[nil [[[s b] nil ["), "{rest}");
+
+    main.expect(&["VADD", "s", "VALUES", "1", "2", "a"], "0")
+        .await;
+    let conflicts = main.call(&["BRANCH.MERGE", "b"]).await;
+    assert!(
+        conflicts.starts_with("[CONFLICTS 1 [[[s a] ["),
+        "{conflicts}"
+    );
+    let merge = ["BRANCH.MERGE", "b", "ONCONFLICT", "BRANCH"];
+    main.expect(&merge, "[MERGED 2]").await;
+    main.expect(&["VRANGE", "s", "-", "+"], "[a b]").await;
+    main.expect(&["VGETATTR", "s", "a"], "{}").await;
+
+    main.expect(&["MULTI"], "OK").await;
+    main.expect(&["SET", "text/c", "text"], "QUEUED").await;
+    main.expect(&["VADD", "s", "VALUES", "1", "1", "c"], "QUEUED")
+        .await;
+    main.expect(&["VADD", "s", "VALUES", "1", "1", "c"], "QUEUED")
+        .await;
+    main.expect(&["VREM", "s", "b"], "QUEUED").await;
+    main.expect_error(&["VSIM", "s", "ELE", "a"], "ERR").await;
+    main.expect_error(&["EXEC"], "EXECABORT").await;
+    main.expect(&["MULTI"], "OK").await;
+    main.expect(&["VADD", "s", "VALUES", "1", "1", "c"], "QUEUED")
+        .await;
+    main.expect(&["VREM", "s", "c"], "QUEUED").await;
+    main.expect(&["VREM", "s", "b"], "QUEUED").await;
+    main.expect(&["EXEC"], "[1 1 1]").await;
+    main.expect(&["VRANGE", "s", "-", "+"], "[a]").await;
+    // The others in a pipeline still work if one fails, and see each other.
+    let pipeline = [
+        &["VADD", "p", "VALUES", "1", "1", "a"][..],
+        &["VADD", "p", "VALUES", "2", "1", "1", "b"],
+        &["SET", "k", "v"],
+        &["VREM", "p", "a"],
+        &["VADD", "p", "VALUES", "1", "1", "c"],
+    ];
+    main.send(&pipeline.map(client::command).concat()).await;
+    assert_eq!(main.read().await, "1");
+    assert!(main.read().await.starts_with("-ERR Vector dimension"));
+    for answer in ["OK", "1", "1"] {
+        assert_eq!(main.read().await, answer);
+    }
+    main.expect(&["VRANGE", "p", "-", "+"], "[c]").await;
+    // Only those who look for them see how vectors are stored.
+    main.expect(&["DEL", "k"], "1").await;
+    main.expect(&["KV.SCAN"], "[nil []]").await;
+    let reserved = main.call(&["KV.SCAN", "PREFIX", "\0"]).await;
+    assert!(reserved.contains("\0ss {\"generation\":1"), "{reserved}");
+}
+
+#[tokio::test]
+async fn a_dropped_set_never_comes_back() {
+    let server = Server::start(Some(ADMIN)).await;
+    let mut main = server.log_in(&[ADMIN]).await;
+    // More than what is deleted at once.
+    let adds: Vec<_> = (0..1500)
+        .map(|i| client::command(&["VADD", "s", "VALUES", "1", "1", &format!("{i:04}")]))
+        .collect();
+    main.send(&adds.concat()).await;
+    for _ in &adds {
+        assert_eq!(main.read().await, "1");
+    }
+    main.expect_error(&["VRANGE", "s", "-", "+"], "ERR").await;
+    main.expect(&["BRANCH.CREATE", "b"], "OK").await;
+    main.expect(&["VADD", "s", "VALUES", "1", "1", "late"], "1")
+        .await;
+    let mut b = server.log_in(&["b", ADMIN]).await;
+    b.expect(&["VEC.LIST"], "[nil [s]]").await;
+    b.expect(&["VEC.DROP", "s"], "1").await;
+    b.expect(&["VEC.DROP", "s"], "0").await;
+    b.expect(&["VEC.LIST"], "[nil []]").await;
+    b.expect(&["VCARD", "s"], "0").await;
+    b.expect(&["KV.SCAN", "PREFIX", "\0v"], "[nil []]").await;
+    main.expect(&["VCARD", "s"], "1501").await;
+
+    // The parent added one that the branch didn't know about. It is not in the next set.
+    let answer = main.call(&["BRANCH.MERGE", "b"]).await;
+    assert_eq!(answer, "[MERGED 1501]");
+    main.expect(&["VCARD", "s"], "0").await;
+    main.expect(&["VADD", "s", "VALUES", "2", "1", "1", "new"], "1")
+        .await;
+    main.expect(&["VRANGE", "s", "-", "+"], "[new]").await;
+    main.expect(&["VSIM", "s", "ELE", "new"], "[new]").await;
+    main.expect(&["VDIM", "s"], "2").await;
+    // It is still there, and goes with the next set.
+    let left = main.call(&["KV.SCAN", "PREFIX", "\0v"]).await;
+    assert!(left.contains("late"), "{left}");
+    main.expect(&["VEC.DROP", "s"], "1").await;
+    main.expect(&["KV.SCAN", "PREFIX", "\0v"], "[nil []]").await;
+}
+
+/// Both branches drop the set, and one makes it again. Its vector gets into the other one, but not
+/// into the set that is made there.
+#[tokio::test]
+async fn sets_made_after_a_drop_in_two_branches_stay_apart() {
+    for drops_again in [false, true] {
+        let server = Server::start(None).await;
+        let mut main = server.connect().await;
+        let mut b = server.connect().await;
+        let add = |element| ["VADD", "s", "VALUES", "1", "1", element];
+        main.expect(&add("a"), "1").await;
+        main.expect(&["BRANCH.CREATE", "b"], "OK").await;
+        b.expect(&["BRANCH.USE", "b"], "OK").await;
+        b.expect(&["VEC.DROP", "s"], "1").await;
+        b.expect(&add("x"), "1").await;
+        main.expect(&["VEC.DROP", "s"], "1").await;
+        let merge = ["BRANCH.MERGE", "b", "ONCONFLICT", "PARENT"];
+        main.expect(&merge, "[MERGED 1]").await;
+        main.expect(&["VCARD", "s"], "0").await;
+        if drops_again {
+            main.expect(&["VEC.DROP", "s"], "0").await;
+            main.expect(&["KV.SCAN", "PREFIX", "\0v"], "[nil []]").await;
+        }
+        main.expect(&add("y"), "1").await;
+        main.expect(&["VRANGE", "s", "-", "+"], "[y]").await;
+        main.expect(&["VSIM", "s", "VALUES", "1", "1"], "[y]").await;
+    }
+}
+
+#[tokio::test]
+async fn branches_that_make_the_same_set_can_be_merged() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    for (branch, size) in [("a", "1"), ("b", "1"), ("c", "2")] {
+        client
+            .expect(&["BRANCH.CREATE", branch, "FROM", "main"], "OK")
+            .await;
+        client.expect(&["BRANCH.USE", branch], "OK").await;
+        let numbers = &["1", "1"][..size.parse().unwrap()];
+        let add = [&["VADD", "s", "VALUES", size][..], numbers, &[branch]].concat();
+        client.expect(&add, "1").await;
+    }
+    client.expect(&["BRANCH.USE", "main"], "OK").await;
+    client.expect(&["BRANCH.MERGE", "a"], "[MERGED 2]").await;
+    client.expect(&["BRANCH.MERGE", "b"], "[MERGED 1]").await;
+    client.expect(&["VRANGE", "s", "-", "+"], "[a b]").await;
+    let conflict = "[CONFLICTS 1 [[[s] nil [distance-metric cosine vector-dim 2] \
+                    [distance-metric cosine vector-dim 1]]]]";
+    client.expect(&["BRANCH.MERGE", "c"], conflict).await;
+    let merge = ["BRANCH.MERGE", "c", "ONCONFLICT", "PARENT"];
+    client.expect(&merge, "[MERGED 1]").await;
+    client.expect(&["VRANGE", "s", "-", "+"], "[a b]").await;
+    client.expect(&["VCARD", "s"], "2").await;
+}
+
+fn main_branch() -> BranchName {
+    "main".parse().unwrap()
+}
+
+/// All elements, by reading them like any other records.
+fn elements(branch: &Branch, set: &VectorSet) -> BTreeMap<String, Element> {
+    let snapshot = branch.snapshot().unwrap();
+    let mut found = BTreeMap::new();
+    let mut start = Bound::Included(set.prefix());
+    loop {
+        let page = snapshot
+            .scan_page(start, Bound::Unbounded, PageLimit::MAX)
+            .unwrap();
+        for record in page.items {
+            match ReservedKey::parse(&record.key) {
+                Some(ReservedKey::Vector { element, .. }) => {
+                    let value = Element::from_value(&record.value.unwrap()).unwrap();
+                    found.insert(element.to_string(), value);
+                }
+                _ => return found,
+            }
+        }
+        match page.next {
+            Some(next) => start = Bound::Included(next),
+            None => return found,
+        }
+    }
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let dot = |a: &[f32], b: &[f32]| -> f64 {
+        let products = a.iter().zip(b).map(|(a, b)| f64::from(*a) * f64::from(*b));
+        products.sum()
+    };
+    let lengths = (dot(a, a) * dot(b, b)).sqrt();
+    if lengths == 0.0 {
+        return 0.0;
+    }
+    dot(a, b) / lengths
+}
+
+fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
+    let all = elements(branch, set);
+    let snapshot = branch.snapshot().unwrap();
+    let never = AtomicBool::new(false);
+    assert_eq!(
+        snapshot.count_vectors(set, &never).unwrap(),
+        all.len() as u64
+    );
+    let vector = random_vector(rng, set.shape.dimensions);
+    let least = [None, Some(rng.gen_range(-1.0..1.0))].choose(rng).copied();
+    let filter = [None, Some(".n >= 3")].choose(rng).copied().flatten();
+    let query = Nearest {
+        vector: vector.clone(),
+        count: rng.gen_range(1..12),
+        min_score: least.flatten(),
+        filter: filter.map(|text| text.parse::<Filter>().unwrap()),
+    };
+    let attributes = |element: &Element| element.attributes.clone().into_text();
+    let mut expected: Vec<f64> = all
+        .values()
+        .filter(|element| {
+            let number = attributes(element).map(|text| text[5..text.len() - 1].parse::<u32>());
+            filter.is_none() || number.is_some_and(|number| number.unwrap() >= 3)
+        })
+        .map(|element| cosine(element.vector.numbers(), vector.numbers()))
+        .filter(|score| query.min_score.is_none_or(|least| *score >= least))
+        .collect();
+    expected.sort_by(|a, b| b.total_cmp(a));
+    expected.truncate(query.count);
+    let hits = snapshot.nearest(set, &query, &never).unwrap();
+    assert_eq!(hits.len(), expected.len(), "{query:?}");
+    let mut seen = HashMap::new();
+    for (hit, expected) in hits.iter().zip(expected) {
+        assert!((hit.score - expected).abs() < 1e-6, "{hit:?} {expected}");
+        let element = &all[&hit.element];
+        let score = cosine(element.vector.numbers(), vector.numbers());
+        assert!((hit.score - score).abs() < 1e-6, "{hit:?} {score}");
+        assert_eq!(hit.attributes, attributes(element).unwrap_or_default());
+        assert!(seen.insert(&hit.element, ()).is_none());
+    }
+    let sorted = hits.windows(2).all(|pair| {
+        pair[0].score > pair[1].score
+            || (pair[0].score == pair[1].score && pair[0].element < pair[1].element)
+    });
+    assert!(sorted, "{hits:?}");
+}
+
+fn random_vector(rng: &mut StdRng, dimensions: usize) -> Vector {
+    Vector::new((0..dimensions).map(|_| rng.gen_range(-3.0..3.0)).collect()).unwrap()
+}
+
+async fn random_changes(
+    seed: u64,
+    dimensions: usize,
+    max_vector_bytes: usize,
+    max_recent_memory: u64,
+) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let options = Options {
+        max_recent_records: 20,
+        max_recent_bytes: 4_000,
+        max_recent_memory,
+        max_log_growth: 20_000,
+        max_open_files: 3,
+        max_vector_bytes,
+        max_quick_merge: 10,
+        ..Options::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
+    let shape = Shape {
+        dimensions,
+        distance: Distance::Cosine,
+    };
+    let definition = Definition::next(None, shape);
+    let set = VectorSet::new("s".parse::<SetName>().unwrap(), definition).unwrap();
+    let mut branches = vec![main_branch()];
+    for step in 0..8_000 / dimensions.max(20) + 100 {
+        let name = branches.choose(&mut rng).unwrap().clone();
+        let branch = engine.branch(name.clone());
+        match rng.gen_range(0..20) {
+            0 if branches.len() < 6 => {
+                let new: BranchName = format!("b{step}").parse().unwrap();
+                branch.create_branch(new.clone()).await.unwrap();
+                branches.push(new);
+            }
+            1 if name != main_branch() => {
+                // This can also be refused, because of branches that depend on it.
+                let _ = branch.merge(OnConflict::UseBranch).await;
+            }
+            2 if name != main_branch() => {
+                let _ = branch.refresh(OnConflict::UseParent).await;
+            }
+            3 => {
+                drop(branch);
+                drop(engine);
+                engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
+            }
+            // Vectors with common keys, others in front of them and behind.
+            _ => {
+                let changes = (0..rng.gen_range(1..8)).map(|i| {
+                    let element = format!("{}", rng.gen_range(0..60));
+                    let key = set.key(&element).unwrap();
+                    match rng.gen_range(0..5) {
+                        0 => Edit::Delete(String::from(key)),
+                        1 => {
+                            let key = format!("other{i}-{element}").parse().unwrap();
+                            Edit::Set(key, "x".repeat(50).as_str().into())
+                        }
+                        _ => {
+                            let text = match rng.gen_range(0..7) {
+                                0 => String::new(),
+                                number => format!("{{\"n\":{number}}}"),
+                            };
+                            let element = Element {
+                                vector: random_vector(&mut rng, dimensions),
+                                attributes: Attributes::new(text).unwrap(),
+                            };
+                            Edit::Set(key, element.to_value())
+                        }
+                    }
+                });
+                // Fails if a key is in it twice.
+                if let Ok(update) = Update::new(Vec::new(), changes.collect()) {
+                    branch.update(update).await.unwrap();
+                }
+            }
+        }
+        let name = branches.choose(&mut rng).unwrap().clone();
+        check(&engine.branch(name), &set, &mut rng);
+    }
+    for name in branches {
+        check(&engine.branch(name), &set, &mut rng);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_finds_what_comparing_everything_finds() {
+    // No room for vectors that were searched, some, and enough. The same for recent changes,
+    // which then move to files early, also those that several branches share.
+    let runs = (0..18).map(|seed| {
+        // Long enough that the records don't all stay in one file. Those of the longer ones are
+        // compared by their codes first.
+        let dimensions = [20, 150][seed as usize / 9];
+        let room = [0, 10_000, 10_000_000][seed as usize % 3];
+        let recent = [1_000, 10_000, 10_000_000][seed as usize / 3 % 3];
+        tokio::spawn(random_changes(seed, dimensions, room, recent))
+    });
+    for run in runs.collect::<Vec<_>>() {
+        run.await.unwrap();
+    }
+}
+
+/// Many vectors are very similar, or even the same, so their codes don't tell which are the best.
+#[tokio::test]
+async fn finds_the_best_among_many_similar_vectors() {
+    let options = Options {
+        max_recent_records: 700,
+        ..Options::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+    let branch = engine.branch(main_branch());
+    let shape = Shape {
+        dimensions: 200,
+        distance: Distance::Cosine,
+    };
+    let definition = Definition::next(None, shape);
+    let set = VectorSet::new("s".parse::<SetName>().unwrap(), definition).unwrap();
+    let mut rng = StdRng::seed_from_u64(1);
+    let centers: Vec<_> = (0..4).map(|_| random_vector(&mut rng, 200)).collect();
+    let near = |rng: &mut StdRng, distance: f32| {
+        let center = centers.choose(rng).unwrap().numbers().iter();
+        Vector::new(
+            center
+                .map(|n| n + distance * rng.gen_range(-1.0..1.0))
+                .collect(),
+        )
+        .unwrap()
+    };
+    for batch in 0..30 {
+        let edits = (0..100).map(|i| {
+            let distance = [0.0, 0.001, 0.1, 1.0][i % 4];
+            let element = Element {
+                vector: near(&mut rng, distance),
+                attributes: Attributes::new(format!("{{\"n\":{}}}", i % 7)).unwrap(),
+            };
+            let key = set.key(&format!("{batch}-{i}")).unwrap();
+            Edit::Set(key, element.to_value())
+        });
+        let update = Update::new(Vec::new(), edits.collect()).unwrap();
+        branch.update(update).await.unwrap();
+    }
+    for _ in 0..30 {
+        check(&branch, &set, &mut rng);
+    }
+    // The best ones are the same. Of these, those that come first by name are found.
+    let snapshot = branch.snapshot().unwrap();
+    for count in [10, 1000] {
+        let query = Nearest {
+            vector: centers[0].clone(),
+            count,
+            min_score: None,
+            filter: None,
+        };
+        let never = AtomicBool::new(false);
+        let hits = snapshot.nearest(&set, &query, &never).unwrap();
+        let score = |element: &Element| cosine(element.vector.numbers(), centers[0].numbers());
+        let mut all: Vec<_> = (elements(&branch, &set).iter())
+            .map(|(name, element)| (score(element), name.clone()))
+            .collect();
+        all.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let is_same = hits[0].score == hits[9].score;
+        assert!(is_same && hits.len() == count);
+        for (hit, (score, name)) in hits.iter().zip(&all) {
+            assert!((hit.score - score).abs() < 1e-6);
+            assert!(hit.score < 1.0 - 1e-9 || hit.element == *name);
+        }
+    }
+}
+
+/// Without a check of each candidate, the outdated vectors would take all places.
+#[tokio::test]
+async fn many_better_but_outdated_vectors_take_no_places() {
+    let options = Options {
+        max_recent_records: 10,
+        ..Options::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start_with(
+        LsmEngine::open_with(dir.path(), options).unwrap(),
+        AccessControl::open(dir.path(), None).unwrap(),
+    )
+    .await;
+    let mut client = server.connect().await;
+    let add = |x: &'static str, element: String| {
+        client::command(&["VADD", "s", "VALUES", "2", x, "1", &element])
+    };
+    for round in 0..5 {
+        let x = ["9", "8", "7", "6", "-1"][round];
+        let adds: Vec<_> = (0..100).map(|i| add(x, format!("old{i}"))).collect();
+        client.send(&adds.concat()).await;
+        for _ in &adds {
+            client.read().await;
+        }
+    }
+    let rest: Vec<_> = ["0", "1"]
+        .into_iter()
+        .map(|x| add(x, format!("new{x}")))
+        .collect();
+    client.send(&rest.concat()).await;
+    for _ in &rest {
+        assert_eq!(client.read().await, "1");
+    }
+    let search = ["VSIM", "s", "VALUES", "2", "1", "0", "COUNT", "2"];
+    client.expect(&search, "[new1 new0]").await;
+    client.expect(&["VCARD", "s"], "102").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn searches_stop_when_their_client_leaves() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    let adds: Vec<_> = (0..5000)
+        .map(|i| {
+            let (i, attributes) = (i.to_string(), "{\"a\":1}");
+            client::command(&["VADD", "s", "VALUES", "1", "1", &i, "SETATTR", attributes])
+        })
+        .collect();
+    for adds in adds.chunks(500) {
+        client.send(&adds.concat()).await;
+        for _ in adds {
+            assert_eq!(client.read().await, "1");
+        }
+    }
+    // Never holds, so the search has to look at all vectors.
+    let filter = vec![".a == 2"; 400].join(" or ");
+    let search = ["VSIM", "s", "VALUES", "1", "1", "FILTER", &filter];
+    let started = Instant::now();
+    client.expect(&search, "[]").await;
+    let one = started.elapsed();
+
+    // Few enough bytes that the server has read all of them before it answers the first one.
+    // Otherwise it notices anyway, when it sends that answer.
+    let searches = client::command(&search).repeat(3);
+    let multi = [
+        client::command(&["MULTI"]),
+        searches.clone(),
+        client::command(&["EXEC"]),
+    ];
+    for commands in [searches, multi.concat()] {
+        assert!(commands.len() < 16 * 1024);
+        for _ in 0..50 {
+            server.connect().await.send(&commands).await;
+        }
+    }
+    // A change that arrived together with a search is still made.
+    let change = client::command(&["SET", "changed", "1"]);
+    let mut leaving = server.connect().await;
+    leaving.send(&(client::command(&search) + &change)).await;
+    drop(leaving);
+    // Also after a transaction that was left out, because the client was known to have left.
+    let commands = [
+        client::command(&search).repeat(3),
+        client::command(&["MULTI"]),
+        client::command(&["GET", "changed"]),
+        client::command(&["EXEC"]),
+        client::command(&["SET", "changed-after", "1"]),
+    ];
+    let mut leaving = server.connect().await;
+    leaving.send(&commands.concat()).await;
+    drop(leaving);
+    let started = Instant::now();
+    loop {
+        let answer = client.call(&["VSIM", "s", "ELE", "0", "COUNT", "1"]).await;
+        if answer == "[0]" {
+            break;
+        }
+        assert!(answer.starts_with("-BUSY"), "{answer}");
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for key in ["changed", "changed-after"] {
+        while client.call(&["GET", key]).await != "1" {
+            assert!(started.elapsed() < Duration::from_secs(60), "{key}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    // Together they are 300, so they would have taken 9 times as long as one even with 32 cores.
+    let took = started.elapsed();
+    assert!(took < one * 4, "{took:?}, and one takes {one:?}");
+}
+
+#[tokio::test]
+async fn a_search_that_nobody_waits_for_ends() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    client
+        .expect(&["VADD", "s", "VALUES", "1", "1", "a"], "1")
+        .await;
+    let snapshot = server.engine.branch(main_branch()).snapshot().unwrap();
+    let set = snapshot.vector_set("s".parse().unwrap()).unwrap().unwrap();
+    assert!(snapshot
+        .count_vectors(&set, &AtomicBool::new(true))
+        .is_err());
+}

@@ -119,7 +119,7 @@ fn check(path: &Path, cancelled: &AtomicBool) -> Result<Checked> {
         Err(e) => return Err(e.into()),
     };
     let log = path.join("wal.log");
-    let folder = Folder::new(&sst, OPEN_FILES);
+    let folder = Folder::new(&sst, OPEN_FILES, 0);
     let state = Branches::load(&folder, wal::check(&log)?, false)?;
     let mut checked = Checked {
         branches: state.ids().count(),

@@ -15,6 +15,18 @@ pub(crate) const MAX_KEY_LEN: usize = 16 * 1024;
 pub struct Key(String);
 
 impl Key {
+    /// Starts the keys of records that belong to Tortoise itself.
+    pub(crate) const RESERVED: char = '\0';
+
+    /// A key that clients can't use.
+    pub(super) fn reserved(key: String) -> Result<Key> {
+        debug_assert!(key.starts_with(Key::RESERVED));
+        match key.len() > MAX_KEY_LEN {
+            true => Err(DatastoreError::KeyLength),
+            false => Ok(Key(key)),
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -27,8 +39,7 @@ impl TryFrom<String> for Key {
         if key.is_empty() || key.len() > MAX_KEY_LEN {
             return Err(DatastoreError::KeyLength);
         }
-        // Kept free for records of Tortoise's own.
-        if key.starts_with('\0') {
+        if key.starts_with(Key::RESERVED) {
             return Err(DatastoreError::ReservedKey);
         }
         Ok(Key(key))

@@ -43,6 +43,27 @@ pub enum DatastoreError {
     #[error("That is not a version. Pass one exactly as the server returned it")]
     InvalidVersion,
 
+    #[error("invalid vector specification: 1 to 32768 finite numbers are needed")]
+    InvalidVector,
+
+    #[error("Attributes must be a JSON object, or empty")]
+    InvalidAttributes,
+
+    #[error("syntax error in FILTER expression near: {0}")]
+    InvalidFilter(String),
+
+    #[error("Vector dimension mismatch - got {got} but set has {expected}")]
+    Dimensions { got: usize, expected: usize },
+
+    #[error("The name of a vector set must have 1 to 8192 bytes, and no NUL character")]
+    SetName,
+
+    #[error("The vector set was made by a later version of Tortoise")]
+    UnknownSet,
+
+    #[error("The work was stopped, because nobody waits for it any more")]
+    Stopped,
+
     #[error("The key {0} is changed more than once in the same update")]
     RepeatedKey(String),
 

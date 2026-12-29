@@ -1,6 +1,6 @@
 # Tortoise data store
 
-A key-value store with cheap branches, for the clients of Redis, built on a log-structured merge tree. An AI agent, or anyone else, can try changes in a branch, compare them, and then merge or drop the branch.
+A key-value store and vector database with cheap branches, for the clients of Redis, built on a log-structured merge tree. An AI agent, or anyone else, can try changes in a branch, compare them, and then merge or drop the branch. Each branch has its own view of the [vectors](#vectors) too, and can be searched by itself.
 
 ## Run it
 
@@ -54,7 +54,8 @@ A connection can send many commands without waiting for each answer, which is mu
 | `GET`, `MGET`, `EXISTS` | `MGET` reads all its keys at the same moment. |
 | `SET key value [NX \| XX]` | Answered once it is saved to disk, like every write. There are no other options, and keys don't expire. |
 | `MSET`, `DEL` | Change all of their keys or none. |
-| `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` | Transactions, with the commands above, and with `KV.GET` and `KV.SCAN` if nothing is written. If any command in one is refused, none of them runs. A watched key that didn't exist, and was made and deleted again, counts as unchanged. |
+| `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` | Transactions, with the commands above and those for [vectors](#vectors), and with `KV.GET`, `KV.SCAN` and searches if nothing is written. If any command in one is refused, none of them runs. A watched key that didn't exist, and was made and deleted again, counts as unchanged. |
+| `VADD`, `VSIM`, `VREM` and others that start with `V` | See [Vectors](#vectors). |
 | `AUTH`, `HELLO`, `PING`, `ECHO`, `SELECT 0`, `RESET`, `QUIT`, `INFO`, `CLIENT`, `COMMAND` | As far as clients need them to connect. |
 
 Any other command or option is an error, never ignored. Keys must be UTF-8 text that doesn't start with a NUL character, and values can hold any bytes. A key can have up to 16 KiB, and a value up to 4 MiB. An update or a transaction can have up to 1,000 keys, and also 4 MiB in total.
@@ -68,6 +69,8 @@ Any other command or option is an error, never ignored. Keys must be UTF-8 text 
 | `KV.DEL key [IFVERSION version]` | 1, or 0 if there was no such key. Null if it has another version. |
 | `KV.UPDATE [IFVERSION key version \| IFMISSING key \| IFEXISTS key ...] SET key value \| DEL key ...` | Makes all changes, or none if a condition doesn't hold. `UPDATED` and the new version of each changed key in order, or `REFUSED` and the keys that are in the way with their versions. |
 | `KV.SCAN [PREFIX text] [START key] [END key] [LIMIT count]` | The key to pass as `START` for the next page, which is null on the last one, and a list of keys with their values and versions, in key order. |
+| `VEC.LIST [START name] [LIMIT count]` | A page of the sets of [vectors](#vectors): the name to pass as `START` for the next page, or null, and a list of names. |
+| `VEC.DROP set` | 1, or 0 if there was no such set. Deletes the set with all its vectors. |
 | `BRANCH.USE name` | `OK`. Commands on this connection now work on that branch. |
 | `BRANCH.CREATE name [FROM branch]` | `OK`. Without `FROM`, the new branch is made from the one in use. |
 | `BRANCH.LIST` | Each branch and what it was made from. |
@@ -95,6 +98,51 @@ Errors start with a word that programs can check:
 | `EXECABORT` | A command in the transaction was refused, so nothing was changed. |
 | `BUSY` | The server has too much to do. Nothing was changed, so try again later. |
 | `FAILED` | Something is wrong with the server or its disk. A change may still have been saved. |
+
+## Vectors
+
+A vector is a list of numbers, such as the embedding of a text, that is close to the vectors of similar things. Tortoise keeps vectors in sets, and finds those that are most similar to another one. The commands are those of [Redis' vector sets](https://redis.io/docs/latest/develop/data-types/vector-sets/), so clients that have methods for them can use those:
+
+```python
+import redis
+
+store = redis.from_url("redis://127.0.0.1:8089", decode_responses=True)
+facts = store.vset()
+facts.vadd("facts", [0.1, 0.9, 0.2], "fact-1", attributes={"status": "active", "tags": ["food"]})
+facts.vadd("facts", [0.8, 0.1, 0.3], "fact-2", attributes={"status": "old", "tags": []})
+facts.vsim("facts", [0.2, 0.8, 0.1], with_scores=True, count=5,
+           filter='.status == "active" and "food" in .tags')
+```
+
+| Command | Answer |
+| --- | --- |
+| `VADD set FP32 bytes \| VALUES count number ... element [SETATTR json]` | 1 if the element is new, or 0 if its vector was replaced. Makes the set if there is none, and all vectors in it must then have as many numbers as the first. Without `SETATTR`, the element keeps the attributes that it has. |
+| `VSIM set ELE element \| FP32 bytes \| VALUES count number ... [WITHSCORES] [WITHATTRIBS] [COUNT count] [EPSILON distance] [FILTER expression]` | The most similar elements, best first, and those with the same score by name. 10 unless `COUNT` says otherwise, and at most 1,000. |
+| `VREM set element` | 1, or 0 if there was no such element. |
+| `VSETATTR set element json`, `VGETATTR set element` | Changes or reads the attributes, a JSON object. An empty text removes them. |
+| `VEMB set element` | The numbers, just as they were stored. |
+| `VCARD set`, `VDIM set`, `VINFO set` | How many vectors there are, how many numbers each has, or both. `VCARD` and `VINFO` go through the whole set. |
+| `VISMEMBER set element` | 1 or 0. |
+| `VRANGE set start end [count]` | Elements by name, from `-` or `[first` or `(before` to `+` or `[last` or `(behind`. Up to 1,000 at once. |
+
+- **Scores** go from 1 for the same direction, over 0.5 for unrelated vectors, to 0 for opposite ones: (1 + cosine similarity) / 2. The length of a vector doesn't matter. `EPSILON 0.2` leaves out scores below 0.8.
+- **Filters** are the [expressions of Redis](https://redis.io/docs/latest/develop/data-types/vector-sets/filtered-search/): `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `and`, `or`, `not`, arithmetic and parentheses. A vector without one of the fields is never found, even with `or`, and `not` applies only to what is right behind it, so write `not (.year == 1999)`.
+- **Branches:** a set can be changed and searched in each branch. The branches share the vectors that they have in common, on disk and in memory. A merge works for each vector, like for any other key.
+- **Transactions:** `MULTI` can store a vector together with other keys. To add one only if nothing similar is there, let everyone who adds one also write to the same ordinary key. `WATCH` that key, search, and then add the vector and write to the key in `MULTI`.
+
+### Differences from Redis
+
+- Every search looks at all vectors of the set, so it finds the best ones ([almost certainly](#speed-and-memory)). Redis only finds most of them, but is faster in large sets. The options `EF`, `M`, `CAS`, `FILTER-EF`, `TRUTH` and `NOTHREAD` only matter for the way Redis searches, so they change nothing here.
+- Vectors are stored as they are, and Redis rounds them by default. Scores can therefore differ slightly. `NOQUANT` is accepted, and `Q8`, `BIN`, `REDUCE` and `VEMB` with `RAW` are errors.
+- Sets have names of their own, apart from the keys. `GET`, `SET`, `EXISTS`, `DEL` and `WATCH` don't work on them, so delete a set with `VEC.DROP`. A set stays when its last vector is removed.
+- Names of elements must be UTF-8 text, attributes a JSON object, and numbers finite.
+- `VLINKS` and `VRANDMEMBER` don't exist.
+
+### Speed and memory
+
+A search takes time in proportion to the size of the set, with one processor core. With 768 numbers per vector, it took about 3 ms for 20,000 vectors, 4 ms for 50,000 and 32 ms for 340,000 on a machine with 4 cores. It takes longer if thousands of vectors are the same or nearly so. Filters add little, unless they rule out nearly everything. As many searches run at once as there are cores, and others wait. If too many wait, a search gets a `BUSY` error. Searches stop if their client closes the connection, or its sending side.
+
+Vectors that were searched stay in memory, up to `TORTOISE_VECTOR_MEMORY_MB`. Vectors with more than 128 numbers are kept as codes with 4 bits per number, so 340,000 of the vectors above take about 200 MB with their names and attributes. A search compares the codes, and then reads the few vectors that can be among the best from disk to compare them exactly. So the scores are exact, and the chance that a search misses a vector is below one in a million. Vectors for which there is no memory are read from disk for each search. The server loads nothing at its start, so the first search in a set takes longer: about 0.3 s for 50,000 vectors and 2 s for 340,000.
 
 ## Safe updates
 
@@ -206,7 +254,8 @@ Settings are environment variables, and all of them are optional.
 | `TORTOISE_ALLOW_NO_AUTH` | `0` | Set to `1` to let other machines reach a server without an admin token. |
 | `TORTOISE_RECOVER` | `0` | Set to `1` to open a store with a damaged log. See [Damaged files](#damaged-files). |
 | `TORTOISE_MAX_REQUESTS` | `1024` | Commands to work on at once. Any more get `BUSY`. |
-| `TORTOISE_RECENT_MEMORY_MB` | `256` | Memory for changes that are not in a data file yet, over all branches together. Above it, Tortoise moves some to data files early, so less memory means more and smaller files. Writes only wait at twice as much. The server needs more than this, and for a moment twice as much when it starts. |
+| `TORTOISE_VECTOR_MEMORY_MB` | `1024` | How much memory to use for [vectors](#speed-and-memory) that were searched. |
+| `TORTOISE_RECENT_MEMORY_MB` | `256` | Memory for changes that are not in a data file yet, over all branches together. Above it, Tortoise moves some to data files early, so less memory means more and smaller files. Writes only wait at twice as much. The whole server needs more than this, up to about twice as much when it starts. |
 | `RUST_LOG` | `warn,server=info` | Log filter. For example, `info` also logs how data files are merged. |
 
 For example:
@@ -260,6 +309,7 @@ Worth an alert:
 - `tortoise_log_write_failures_total` or `tortoise_data_file_failures_total` goes up: often a full disk.
 - `tortoise_resp_commands_total` with result `BUSY` or `FAILED` goes up: more commands at once than the server allows, or a problem with the server or its disk.
 - `tortoise_resp_command_seconds`, `tortoise_log_write_seconds` and `tortoise_log_rewrite_seconds` show where time goes.
+- `tortoise_vector_reads_total` keeps going up while `tortoise_vector_memory_bytes` is near its limit: searches read vectors from disk each time. Raise `TORTOISE_VECTOR_MEMORY_MB`.
 
 ### Overload
 
@@ -310,7 +360,13 @@ The log, `wal.log`, and the data files have checksums, so damage is reported and
 
 ## Upgrade from an earlier version
 
+Stop the server, start the new version with the same data folder, and it reads the store as it is. The way data is stored is settled for version 1.0: every later version will read it, and also the stores of all versions before it.
+
+There is no way back once the new version has stored something that the old one doesn't know. The old one then usually refuses to start and changes nothing. Versions from before vectors do open a store that has some, and show them as ordinary keys. Make a [backup](#back-up-and-restore) before you upgrade if you may want to go back.
+
 Earlier versions had an HTTP API instead of the Redis protocol. Clients have to change to the [commands](#commands) above, because HTTP is now only for monitoring.
+
+Keys that start with a NUL character are now reserved. If an earlier version stored any, `KV.SCAN` only lists them with `PREFIX` and that character, and no command can change them, so give them other names before you upgrade.
 
 The first versions also always used TLS with `key.pem` and `cert.pem`, and stored data in the folder the server was started from. To keep that setup:
 

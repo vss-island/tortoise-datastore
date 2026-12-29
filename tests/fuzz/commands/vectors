@@ -1,0 +1,35 @@
+VADD s VALUES 3 1 0.5 -2 a
+VADD s VALUES 3 0 1 1e3 b SETATTR {"year":1984,"tags":["x","y"],"deep":{"n":null}}
+VADD s VALUES 2 1 1 c
+VADD s VALUES 3 0 0 0 zero
+VADD s VALUES 3 nan inf 1 odd
+VADD s FP32 abcdefghijkl d SETATTR {"year":-1.5e2}
+VADD s FP32 abc e
+VSETATTR s a {"year":2001,"title":"é"}
+VSETATTR s a [
+VGETATTR s b
+VSIM s ELE a WITHSCORES WITHATTRIBS COUNT 2
+VSIM s VALUES 3 1 1 1 EPSILON 0.5 FILTER .year>1980&&!(.year==1984||.title!="x")
+VSIM s ELE b FILTER .year**2%7-1<.year/0
+VSIM s ELE b FILTER .tag
+VSIM s ELE b FILTER "x"in.tags
+VSIM s ELE b FILTER .year
+VSIM s ELE b FILTER ((((1))
+VSIM s FP32 abcdefghijkl COUNT 0
+VRANGE s - + 5
+VRANGE s (a [d
+VEMB s d
+VCARD s
+VDIM s
+VINFO s
+VISMEMBER s a
+VREM s a
+BRANCH.CREATE v
+BRANCH.USE v
+VADD s VALUES 3 9 9 9 a
+BRANCH.CHANGES v
+BRANCH.MERGE v
+VEC.LIST START r LIMIT 1
+VEC.DROP s
+VSIM s ELE a
+VEC.LIST
