@@ -11,7 +11,7 @@
 //! conflicts.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::{Bound, Deref};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -541,6 +541,15 @@ impl Branches {
         }
     }
 
+    /// A file that an entry adds. One that is in use already would be in a list twice, and
+    /// released while the list still has it.
+    fn new_file(&mut self, id: FileId) -> Result<Arc<DataFile>> {
+        if self.files.get(&id).is_some_and(|used| used.count > 0) {
+            return Err(inconsistent(format!("file {} is added twice", id)));
+        }
+        Ok(self.file(id))
+    }
+
     fn hold(&mut self, files: &[Arc<DataFile>]) {
         for file in files {
             match self.files.get_mut(&file.id) {
@@ -649,6 +658,8 @@ impl Branches {
                     Some(id) => Some(self.branch_mut(id)?.base.files.clone()),
                     None => None,
                 };
+                // Several branches get it here, but none can have it before.
+                self.new_file(file)?;
                 // Mostly the same list for all of them, so keep sharing it.
                 let mut lists = None;
                 for branch in branches {
@@ -670,7 +681,7 @@ impl Branches {
     /// Replaces the recent records of the branch, except the `newer` ones, with the file.
     fn flush(&mut self, branch: BranchId, file: FileId, newer: &[String]) -> Result<()> {
         self.branch_mut(branch)?;
-        let file = self.file(file);
+        let file = self.new_file(file)?;
         self.hold(std::slice::from_ref(&file));
         let state = &mut self.branch_mut(branch)?.state;
         let recent: Recent = newer
@@ -697,6 +708,9 @@ impl Branches {
         let file = self.file(file);
         let BranchData { state, base, .. } = self.branch_mut(branch)?;
         let without = after.unwrap_or(&base.files).clone();
+        if without.iter().any(|listed| listed.id == file.id) {
+            return Err(inconsistent(format!("branch {} is listed twice", branch)));
+        }
         let files = match lists {
             Some((other, with)) if Arc::ptr_eq(other, &without) => with.clone(),
             _ => with_file(&without, file.clone()),
@@ -805,7 +819,7 @@ impl Branches {
     /// Puts the file `with` in the place of `old` wherever these are listed next to each
     /// other. A branch that has only some of them keeps those.
     fn replace(&mut self, old: &[FileId], with: FileId) -> Result<()> {
-        let with = self.file(with);
+        let with = self.new_file(with)?;
         // Lists are shared, so replace each only once and keep sharing the result.
         let mut replaced: HashMap<*const Vec<Arc<DataFile>>, Option<FileList>> = HashMap::new();
         let mut update = |files: &FileList| {
@@ -880,7 +894,7 @@ impl Branches {
 
         let positions: HashMap<FileId, usize> =
             files.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut split = vec![false; files.len()];
         for list in self.lists() {
             if !seen.insert(Arc::as_ptr(list)) {
@@ -1078,6 +1092,10 @@ impl Loader {
             }
             Entry::Files { id, files } => {
                 in_order(id, lists.len())?;
+                let mut seen = HashSet::new();
+                if let Some(twice) = files.iter().find(|id| !seen.insert(**id)) {
+                    return Err(inconsistent(format!("file {} is listed twice", twice)));
+                }
                 let files: Vec<_> = files.into_iter().map(|id| branches.file(id)).collect();
                 // Not counted, but lets later lists find the same file.
                 for file in &files {
@@ -1394,5 +1412,56 @@ impl Saver {
             from = Some(id);
         }
         last
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_entries_that_use_a_file_twice() {
+        let entry = |line: &str| serde_json::from_str::<Entry>(line).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut branches = Branches::new(&Folder::new(dir.path(), 2, 1_000));
+        for line in [
+            r#"{"flush":{"branch":0,"file":1}}"#,
+            r#"{"flush":{"branch":0,"file":2}}"#,
+            r#"{"write":{"branch":0,"records":[{"key":"a","value":"1","timestamp":1}]}}"#,
+            r#"{"create":{"id":1,"name":"a","parent":0}}"#,
+            r#"{"create":{"id":2,"name":"b","parent":0}}"#,
+            // One file for several branches is fine.
+            r#"{"flush_base":{"branches":[1,2],"after":null,"file":3}}"#,
+        ] {
+            branches.apply(entry(line)).unwrap();
+        }
+        branches.check_file_uses();
+        for line in [
+            r#"{"flush":{"branch":0,"file":1}}"#,
+            r#"{"flush":{"branch":0,"file":3}}"#,
+            r#"{"flush_older":{"branch":1,"file":1,"newer":[]}}"#,
+            r#"{"flush_base":{"branches":[1],"after":null,"file":2}}"#,
+            r#"{"flush_base":{"branches":[1,1],"after":null,"file":4}}"#,
+            r#"{"replace":{"files":[1,2],"with":3}}"#,
+            r#"{"replace":{"files":[1,2],"with":2}}"#,
+        ] {
+            assert!(branches.clone().apply(entry(line)).is_err(), "{line}");
+        }
+        let replace = r#"{"replace":{"files":[1,2],"with":4}}"#;
+        branches.apply(entry(replace)).unwrap();
+        branches.check_file_uses();
+
+        let lines = [
+            r#"{"start":{"version":3,"next_branch":1,"next_file":3,"batches":1,"recents":[]}}"#,
+            r#"{"files":{"id":0,"files":[1,2,1]}}"#,
+        ];
+        let folder = Folder::new(dir.path(), 2, 1_000);
+        let loaded = Branches::load(
+            &folder,
+            lines.map(|line| Ok(entry(line))).into_iter(),
+            false,
+        );
+        let error = loaded.err().unwrap().to_string();
+        assert!(error.contains("listed twice"), "{error}");
     }
 }

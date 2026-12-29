@@ -1,0 +1,30 @@
+ 	{}
+{"start":{"version":3,"next_branch":2,"next_file":5,"b!tches":3,"recents":[null,0]}}
+{"files":{"id":0,"files":[]}}
+{"files":{"id":1,"files":[1,2]}}
+	{}
+{"recent":{"id":0,"from":null,"records":[{"key":"x","value":"1","timestamp":9}],"removed":[]}}
+{"recent":{"id":1,"from":0,"records":[{"key":"y","value":{"base64":"/wkK"},"timestamp":9}],"removed":["x"]}}
+	{}
+{"branch":{"id":0,"name":"main","parent":0,"state":{"files":1,"recent":0,"inherited":0,"written":5,"last_flush":0},"base":{"files":0,"recent":0,"inherited":0,"written":5,"last_flush":0}}}
+{"branch":{"id":1,"name":"b","parent":0,"state":{"files":1,"recent":1,"inherited":0,"written":5,"last_flush":0},"base":{"files":1,"recent":0,"inherited":0,"written":5,"last_flush":0}}}
+{"expire":{"branch":1,"at":4000000000}}
+	{}
+{"write":{"branch":0,"records":[{"key":"a1","value":"2","timestamp":10},{"key":"z","value":null,"timestamp":11}]}}
+	{}
+{"create":{"id":2,"name":"c","parent":1}}
+{"expire":{"branch":2,"at":5}}
+{"expire":{"branch":1,"at":null}}
+{"write":{"branch":2,"records":[{"key":"c0","value":null,"timestamp":20}]}}
+	{}
+{"merge":{"branch":2,"records":[{"key":"c0","value":null,"timestamp":21}]}}
+	{}
+{"refresh":{"branch":1,"records":[{"key":"q","value":"5","timestamp":22}]}}
+	{}
+{"flush_older":{"branch":0,"file":1,"newer":["z"]}}
+	{}
+{"flush":{"branch":1,"file":4}}
+	{}
+{"replace":{"files":[1,2],"with":4}}
+	{}
+{"drop":{"branch":2}}
