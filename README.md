@@ -70,6 +70,7 @@ Any other command or option is an error, never ignored. Keys must be UTF-8 text 
 | `KV.UPDATE [IFVERSION key version \| IFMISSING key \| IFEXISTS key ...] SET key value \| DEL key ...` | Makes all changes, or none if a condition doesn't hold. `UPDATED` and the new version of each changed key in order, or `REFUSED` and the keys that are in the way with their versions. |
 | `KV.SCAN [PREFIX text] [START key] [END key] [LIMIT count]` | The key to pass as `START` for the next page, which is null on the last one, and a list of keys with their values and versions, in key order. |
 | `VEC.LIST [START name] [LIMIT count]` | A page of the sets of [vectors](#vectors): the name to pass as `START` for the next page, or null, and a list of names. |
+| `VEC.CREATE set numbers [DISTANCE COSINE \| DOT \| EUCLIDEAN]` | Makes an empty set for vectors with that many numbers, and says how to [compare them](#vectors). 1, or 0 if there is such a set already. An error if there is one that is different. |
 | `VEC.DROP set` | 1, or 0 if there was no such set. Deletes the set with all its vectors. |
 | `BRANCH.USE name` | `OK`. Commands on this connection now work on that branch. |
 | `BRANCH.CREATE name [FROM branch] [EXPIRESIN seconds]` | `OK`. Without `FROM`, the new branch is made from the one in use. |
@@ -117,7 +118,7 @@ facts.vsim("facts", [0.2, 0.8, 0.1], with_scores=True, count=5,
 
 | Command | Answer |
 | --- | --- |
-| `VADD set FP32 bytes \| VALUES count number ... element [SETATTR json]` | 1 if the element is new, or 0 if its vector was replaced. Makes the set if there is none, and all vectors in it must then have as many numbers as the first. Without `SETATTR`, the element keeps the attributes that it has. |
+| `VADD set FP32 bytes \| VALUES count number ... element [SETATTR json]` | 1 if the element is new, or 0 if its vector was replaced. Makes a set that compares by cosine if there is none, and all vectors in it must then have as many numbers as the first. Without `SETATTR`, the element keeps the attributes that it has. |
 | `VSIM set ELE element \| FP32 bytes \| VALUES count number ... [WITHSCORES] [WITHATTRIBS] [COUNT count] [EPSILON distance] [FILTER expression]` | The most similar elements, best first, and those with the same score by name. 10 unless `COUNT` says otherwise, and at most 1,000. |
 | `VREM set element` | 1, or 0 if there was no such element. |
 | `VSETATTR set element json`, `VGETATTR set element` | Changes or reads the attributes, a JSON object. An empty text removes them. |
@@ -126,13 +127,21 @@ facts.vsim("facts", [0.2, 0.8, 0.1], with_scores=True, count=5,
 | `VISMEMBER set element` | 1 or 0. |
 | `VRANGE set start end [count]` | Elements by name, from `-` or `[first` or `(before` to `+` or `[last` or `(behind`. Up to 1,000 at once. |
 
-- **Scores** go from 1 for the same direction, over 0.5 for unrelated vectors, to 0 for opposite ones: (1 + cosine similarity) / 2. The length of a vector doesn't matter. `EPSILON 0.2` leaves out scores below 0.8.
+- **Scores** depend on how the set compares vectors. Use what the maker of your embedding model recommends. `VADD` makes sets that use the cosine, and `VEC.CREATE` those that use something else. That can't be changed later.
+
+  | Distance | Score | `EPSILON 0.2` |
+  | --- | --- | --- |
+  | `COSINE` | From 1 for the same direction, over 0.5 for unrelated vectors, to 0 for opposite ones: (1 + cosine similarity) / 2. The length of a vector doesn't matter. | Leaves out scores below 0.8. |
+  | `DOT` | The dot product. Higher is more similar. | An error. |
+  | `EUCLIDEAN` | The distance between the two. **Lower** is more similar, and 0 is the same. | Leaves out scores above 0.2. |
+
 - **Filters** are the [expressions of Redis](https://redis.io/docs/latest/develop/data-types/vector-sets/filtered-search/): `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `and`, `or`, `not`, arithmetic and parentheses. A vector without one of the fields is never found, even with `or`, and `not` applies only to what is right behind it, so write `not (.year == 1999)`.
 - **Branches:** a set can be changed and searched in each branch. The branches share the vectors that they have in common, on disk and in memory. A merge works for each vector, like for any other key.
 - **Transactions:** `MULTI` can store a vector together with other keys. To add one only if nothing similar is there, let everyone who adds one also write to the same ordinary key. `WATCH` that key, search, and then add the vector and write to the key in `MULTI`.
 
 ### Differences from Redis
 
+- Redis only compares by cosine, so it has no `VEC.CREATE`.
 - Every search looks at all vectors of the set, so it finds the best ones ([almost certainly](#speed-and-memory)). Redis only finds most of them, but is faster in large sets. The options `EF`, `M`, `CAS`, `FILTER-EF`, `TRUTH` and `NOTHREAD` only matter for the way Redis searches, so they change nothing here.
 - Vectors are stored as they are, and Redis rounds them by default. Scores can therefore differ slightly. `NOQUANT` is accepted, and `Q8`, `BIN`, `REDUCE` and `VEMB` with `RAW` are errors.
 - Sets have names of their own, apart from the keys. `GET`, `SET`, `EXISTS`, `DEL` and `WATCH` don't work on them, so delete a set with `VEC.DROP`. A set stays when its last vector is removed.

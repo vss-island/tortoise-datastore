@@ -84,13 +84,42 @@ impl SetName {
 pub enum Distance {
     /// Compares only directions, not lengths.
     Cosine,
+    /// The sum of the products of the numbers.
+    Dot,
+    Euclidean,
+}
+
+impl std::str::FromStr for Distance {
+    type Err = ();
+
+    fn from_str(name: &str) -> std::result::Result<Distance, ()> {
+        let all = [Distance::Cosine, Distance::Dot, Distance::Euclidean];
+        let found = all.into_iter().find(|distance| distance.name() == name);
+        found.ok_or(())
+    }
+}
+
+impl Distance {
+    fn name(self) -> &'static str {
+        match self {
+            Distance::Cosine => "cosine",
+            Distance::Dot => "dot",
+            Distance::Euclidean => "euclidean",
+        }
+    }
+
+    /// How the vector with this key is compared. `None` if it isn't the key of a vector, or if a
+    /// later version of Tortoise made it.
+    fn of_vector(key: &str) -> Option<Distance> {
+        let (_, rest) = key.strip_prefix(VECTOR)?.split_once(SEPARATOR)?;
+        let (shape, _) = rest.split_once(SEPARATOR)?;
+        shape.rsplit_once(':')?.1.parse().ok()
+    }
 }
 
 impl fmt::Display for Distance {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Distance::Cosine => f.write_str("cosine"),
-        }
+        f.write_str(self.name())
     }
 }
 

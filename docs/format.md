@@ -36,7 +36,7 @@ The first entry of the log has its version, and each data file has one too. A ve
 | 2 | 1 | The log is written in batches with checksums. Later, `flush_older` and `refresh` entries were added, and the state at its start was split into parts. |
 | 3 | 1 | Values can be any bytes. Later, `flush_base` entries were added, then `expire` entries, and in copies of other stores `joined` ones. |
 
-Vectors came after log version 3 and didn't change it, because they are ordinary records for the versions before.
+Vectors came after log version 3 and didn't change it, because they are ordinary records for the versions before. Sets that compare vectors by dot product or Euclidean distance came later. They have another `distance` in their definition, which earlier versions don't know, so for them the commands on such a set are errors.
 
 A log keeps its version until Tortoise writes it anew, which it does whenever the log has grown enough.
 

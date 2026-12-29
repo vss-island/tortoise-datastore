@@ -19,7 +19,7 @@ enum Needs {
 
 /// Every command that uses data, on the branch "mine", and the least that a token has to allow
 /// for it. The last ones are about another branch.
-const COMMANDS: [(&[&str], Needs); 43] = [
+const COMMANDS: [(&[&str], Needs); 44] = [
     (&["GET", "a"], Needs::Read),
     (&["MGET", "a"], Needs::Read),
     (&["EXISTS", "a"], Needs::Read),
@@ -45,6 +45,7 @@ const COMMANDS: [(&[&str], Needs); 43] = [
     (&["VADD", "s", "VALUES", "1", "1", "a"], Needs::Write),
     (&["VSETATTR", "s", "a", "{}"], Needs::Write),
     (&["VREM", "s", "a"], Needs::Write),
+    (&["VEC.CREATE", "s", "2"], Needs::Write),
     (&["VEC.DROP", "s"], Needs::Write),
     (&["BRANCH.USE", "mine"], Needs::Read),
     (&["BRANCH.CHANGES", "mine"], Needs::Read),

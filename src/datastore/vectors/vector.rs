@@ -120,12 +120,24 @@ pub(super) fn split(value: &[u8]) -> Option<(&[u8], &[u8])> {
     rest.split_at_checked(count.checked_mul(NUMBER_LEN)?)
 }
 
-/// Appends the numbers, scaled to length 1. Appends nothing if one isn't finite.
-pub(super) fn add_direction(bytes: &[u8], out: &mut Vec<f32>) -> Option<()> {
-    let numbers = || {
-        let (numbers, _) = bytes.as_chunks::<NUMBER_LEN>();
-        numbers.iter().map(|b| f64::from(f32::from_le_bytes(*b)))
-    };
+fn numbers_in(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    let (numbers, _) = bytes.as_chunks::<NUMBER_LEN>();
+    numbers.iter().map(|b| f32::from_le_bytes(*b))
+}
+
+/// Appends the numbers as they are. Appends nothing if one isn't finite.
+pub(super) fn add_numbers(bytes: &[u8], out: &mut Vec<f32>) -> Option<()> {
+    if !numbers_in(bytes).all(f32::is_finite) {
+        return None;
+    }
+    out.extend(numbers_in(bytes));
+    Some(())
+}
+
+/// Appends the numbers, scaled to length 1, and returns the length that they had. Appends nothing
+/// if one isn't finite.
+pub(super) fn add_direction(bytes: &[u8], out: &mut Vec<f32>) -> Option<f64> {
+    let numbers = || numbers_in(bytes).map(f64::from);
     let length = numbers().map(|number| number * number).sum::<f64>().sqrt();
     // One number that isn't finite makes the length so too.
     if !length.is_finite() {
@@ -133,7 +145,7 @@ pub(super) fn add_direction(bytes: &[u8], out: &mut Vec<f32>) -> Option<()> {
     }
     let scale = if length == 0.0 { 1.0 } else { 1.0 / length };
     out.extend(numbers().map(|number| (number * scale) as f32));
-    Some(())
+    Some(length)
 }
 
 /// Within `ROUGH_ERROR` of `cosine`, and several times as fast. For directions only.
@@ -165,6 +177,34 @@ pub(super) fn cosine(a: &[f32], b: &[f32]) -> f64 {
         return 0.0;
     }
     (product / lengths).clamp(-1.0, 1.0)
+}
+
+/// The sum over all pairs of numbers.
+#[inline(always)]
+fn sum_of(a: &[f32], b: &[f32], term: impl Fn(f64, f64) -> f64) -> f64 {
+    let term = |a: &f32, b: &f32| term(f64::from(*a), f64::from(*b));
+    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+    // Separate sums, because the processor can only add those at once.
+    let mut sums = [0.0; LANES];
+    for (a, b) in a.iter().zip(b) {
+        for lane in 0..LANES {
+            sums[lane] += term(&a[lane], &b[lane]);
+        }
+    }
+    let rest: f64 = a_rest.iter().zip(b_rest).map(|(a, b)| term(a, b)).sum();
+    // Never -0.0, which would come behind 0.0.
+    sums.iter().sum::<f64>() + rest + 0.0
+}
+
+/// For numbers as they are. Can't overflow, because an f64 has room for far more than the square
+/// of an f32.
+pub(super) fn dot(a: &[f32], b: &[f32]) -> f64 {
+    sum_of(a, b, |a, b| a * b)
+}
+
+/// The Euclidean distance between numbers as they are.
+pub(super) fn distance(a: &[f32], b: &[f32]) -> f64 {
+    sum_of(a, b, |a, b| (a - b) * (a - b)).sqrt()
 }
 
 #[cfg(test)]
