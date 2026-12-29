@@ -39,7 +39,7 @@ pub struct Moment {
 }
 
 /// Oldest first. Holds only the current state, and the one that a running request leads to,
-/// except during a backup.
+/// except while there are watchers.
 pub type History = Arc<Mutex<Vec<Moment>>>;
 
 pub fn moment(model: Model) -> Moment {
@@ -1059,7 +1059,7 @@ impl Worker {
         self.shared.races.fetch_add(1, SeqCst);
         // Which of the versions are still current isn't known.
         self.old_versions.clear();
-        if !self.shared.backing_up.load(SeqCst) {
+        if !self.shared.is_watched() {
             history.clear();
         } else if let Some(last) = history.last_mut() {
             // The first of the states between, which is the same, has its end.
@@ -1160,7 +1160,7 @@ impl Worker {
         if total < at_least {
             return Err(format!("{total} transfers, after {at_least} were seen"));
         }
-        self.shared.transfers.fetch_max(total, SeqCst);
+        self.shared.saw_transfers(total, self.generation);
         Ok(Some(accounts))
     }
 
@@ -1182,7 +1182,7 @@ impl Worker {
     }
 
     fn transfer(&mut self) -> Checked {
-        let seen = self.shared.transfers.load(SeqCst);
+        let seen = self.shared.transfers();
         let Some(accounts) = self.accounts(MAIN, seen)? else {
             return Ok(());
         };
@@ -1212,7 +1212,7 @@ impl Worker {
     fn transfer_in_a_branch(&mut self) -> Checked {
         let name = transfer_branch(self.number);
         let generation = self.generation;
-        let seen = self.shared.transfers.load(SeqCst);
+        let seen = self.shared.transfers();
         let ask = Ask::Create {
             name: name.clone(),
             from: MAIN.to_string(),
@@ -1327,7 +1327,7 @@ impl Worker {
     ) -> Checked {
         {
             let mut history = self.history.lock().unwrap();
-            if !self.shared.backing_up.load(SeqCst) {
+            if !self.shared.is_watched() {
                 let old = history.len() - 1;
                 history.drain(..old);
             }
@@ -1393,6 +1393,17 @@ impl Worker {
         loop {
             self.reconnect()?;
             let started = Instant::now();
+            // If the copy took over after a kill, the last confirmed changes can be missing too.
+            let went_back = self.shared.wants_report(self.number);
+            let moments = self.history.lock().unwrap().clone();
+            let possible = match went_back {
+                true => moments.iter().map(|moment| moment.model.clone()).collect(),
+                false => possible.clone(),
+            };
+            let numbered = possible.into_iter().enumerate().map(|(number, mut model)| {
+                model.tag = number;
+                model
+            });
             // What is left of a transfer isn't part of the model.
             let name = transfer_branch(self.number);
             let found = match self.client.ask(&Ask::Drop { name }) {
@@ -1400,20 +1411,42 @@ impl Worker {
                     &mut self.client,
                     self.number,
                     self.config.workers,
-                    possible.clone(),
+                    numbered.collect(),
                 ),
                 Ok(other) => return wrong(&other),
                 Err(failure) => Err(Problem::Lost(failure)),
             };
             match found {
                 Ok(mut found) => {
+                    let mut history = self.history.lock().unwrap();
+                    let mut from = from;
+                    if went_back {
+                        let found = found.iter().map(|model| moments[model.tag].clone());
+                        let found: Vec<_> = found.collect();
+                        from = found[0].from;
+                        self.shared.report(self.number, found);
+                        self.old_versions.clear();
+                        self.expiring = None;
+                        history.clear();
+                    } else if self.shared.is_watched() {
+                        // The copy may still show an earlier state, but none that never was.
+                        let was_made = found[0].tag > 0;
+                        history.retain(|moment| was_made || !moment.is_pending);
+                        for moment in history.iter_mut() {
+                            moment.is_pending = false;
+                            moment.until.get_or_insert_with(Instant::now);
+                        }
+                    } else {
+                        history.clear();
+                    }
                     self.model = found.swap_remove(0);
-                    *self.history.lock().unwrap() = vec![Moment {
+                    history.push(Moment {
                         model: self.model.clone(),
                         from,
                         until: None,
                         is_pending: false,
-                    }];
+                    });
+                    drop(history);
                     self.shared.checked(started.elapsed());
                     return Ok(());
                 }
@@ -1425,8 +1458,8 @@ impl Worker {
 }
 
 /// Finds one moment during the backup at which every worker's part was in one of its given
-/// states.
-pub fn common_moment(states: &[Vec<Moment>], started: Instant, ended: Instant) -> bool {
+/// states. Returns the first one.
+pub fn common_moment(states: &[Vec<Moment>], started: Instant, ended: Instant) -> Option<Instant> {
     let at = |time: Instant| {
         states.iter().all(|moments| {
             moments
@@ -1436,6 +1469,6 @@ pub fn common_moment(states: &[Vec<Moment>], started: Instant, ended: Instant) -
     };
     // If there is one, it lasts from when the last of these states could begin.
     let moments = states.iter().flatten();
-    let mut times = moments.map(|moment| moment.from.max(started));
-    times.any(|time| time <= ended && at(time))
+    let times = moments.map(|moment| moment.from.max(started));
+    times.filter(|time| *time <= ended && at(*time)).min()
 }
