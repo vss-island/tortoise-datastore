@@ -31,8 +31,13 @@ async fn works_with_more_branches_than_open_files() {
                 .unwrap();
         }
     }
+    // They are written on another thread, which can be behind.
+    let started = std::time::Instant::now();
+    while std::fs::read_dir(dir.path().join("sst")).unwrap().count() <= 200 {
+        assert!(started.elapsed().as_secs() < 30, "too few data files");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     drop(engine);
-    assert!(std::fs::read_dir(dir.path().join("sst")).unwrap().count() > 200);
 
     let engine = LsmEngine::open_with(dir.path(), options).unwrap();
     for b in 0..200 {

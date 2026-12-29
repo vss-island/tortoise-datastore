@@ -33,11 +33,12 @@ fn start(dir: &Path, max_file: Option<usize>) -> Server {
     });
     let mut process = Command::new("sh")
         .arg("-c")
-        .arg(format!("{limit} exec {}", env!("CARGO_BIN_EXE_server")))
+        .arg(format!("{limit} exec '{}'", env!("CARGO_BIN_EXE_server")))
         .env("TORTOISE_ADDR", "127.0.0.1:0")
         .env("TORTOISE_RESP_ADDR", "127.0.0.1:0")
         .env("TORTOISE_DATA_DIR", dir)
         .env("NO_COLOR", "1")
+        .env_remove("RUST_LOG")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();

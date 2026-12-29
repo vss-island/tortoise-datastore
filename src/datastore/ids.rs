@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// No store ever gets this far. A stored number above it is damaged, and counting on from it could
 /// start again at 0 and use numbers twice.
-const MAX: u64 = u64::MAX / 2;
+pub const MAX: u64 = u64::MAX / 2;
 
 fn checked(number: u64) -> Result<u64, &'static str> {
     match number <= MAX {
@@ -41,6 +41,11 @@ impl BranchId {
     /// The branch that every store starts with.
     pub const MAIN: BranchId = BranchId(0);
 
+    /// Whether a store can go on from here, without ever getting to a number that is refused.
+    pub const fn leaves_room(self) -> bool {
+        self.0 <= MAX / 2
+    }
+
     pub const fn next(self) -> BranchId {
         BranchId(self.0 + 1)
     }
@@ -64,6 +69,11 @@ impl FileId {
     #[cfg(any(test, fuzzing))]
     pub const fn new(number: u64) -> FileId {
         FileId(number)
+    }
+
+    /// See `BranchId::leaves_room`.
+    pub const fn leaves_room(self) -> bool {
+        self.0 <= MAX / 2
     }
 
     pub const fn next(self) -> FileId {

@@ -74,11 +74,11 @@ cargo mutants --in-diff /tmp/change.diff
 
 On 2026-12-28, tests reached 96% of the lines and 90% of the branches, and in the storage engine 97% to 99% of the lines of most files.
 
-On the same day, 189 bugs were planted in part of the storage engine, not yet in `wal.rs` and `tables.rs`. The engine tests noticed 139. Two of the others would have let a merge overwrite newer data, and now have tests. Most of the rest change when work is done, or how much memory it takes, but not what the store holds. The ten in `page.rs` weren't tried against the server tests.
+In the same days, 333 bugs were planted in the storage engine: in half of `wal.rs` and `tables.rs`, and in a quarter of most other files. The engine tests noticed 268. Three of the others mattered, and now have tests: two would have let a merge overwrite newer data, and one let `check` accept a log with a damaged end. Most of the rest change when work is done, or how much memory it takes, but not what the store holds. The ten in `page.rs` weren't tried against the server tests.
 
 ## Before a release
 
-SQLite's developers go through a checklist before each release. This is ours. The [release checks](../.github/workflows/release-checks.yml) do the first five when started by hand, on the tab "Actions" of the repository.
+SQLite's developers go through a checklist before each release. This is ours. The [release checks](../.github/workflows/release-checks.yml) do the first four when started by hand, and measure the coverage for you to compare, on the tab "Actions" of the repository.
 
 1. All tests pass in a release build, with a real Redis.
 2. The stress test ran for at least an hour: once with the usual settings, once with `TORTOISE_RECENT_MEMORY_MB=1`.
