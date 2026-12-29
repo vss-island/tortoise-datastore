@@ -263,6 +263,21 @@ pub struct PartCache {
     /// For reading many parts on all cores.
     turns: Turns,
     loads: AtomicU64,
+    /// How many threads go through the vectors of a set now, for all searches.
+    searching: AtomicUsize,
+}
+
+/// Cores that a search uses until this is dropped.
+pub struct Cores<'a> {
+    /// At least one.
+    pub count: usize,
+    searching: &'a AtomicUsize,
+}
+
+impl Drop for Cores<'_> {
+    fn drop(&mut self) {
+        self.searching.fetch_sub(self.count, Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -315,6 +330,19 @@ impl PartCache {
             state: Mutex::default(),
             turns: Turns::default(),
             loads: AtomicU64::new(0),
+            searching: AtomicUsize::new(0),
+        }
+    }
+
+    /// Up to `wanted` cores that no other search uses, but at least one.
+    pub fn take_cores(&self, wanted: usize) -> Cores<'_> {
+        let all = thread::available_parallelism().map_or(1, usize::from);
+        let count = |used: usize| wanted.min(all.saturating_sub(used)).max(1);
+        let take = |used| Some(used + count(used));
+        let used = self.searching.try_update(Relaxed, Relaxed, take);
+        Cores {
+            count: count(used.unwrap_or_default()),
+            searching: &self.searching,
         }
     }
 
@@ -486,6 +514,21 @@ mod tests {
             cache.get_all(&ids, |i, _| part(i), &stop).unwrap().len(),
             100
         );
+    }
+
+    #[test]
+    fn searches_share_the_cores() {
+        let cache = PartCache::new(1);
+        let all = thread::available_parallelism().unwrap().get();
+        let first = cache.take_cores(1);
+        assert_eq!(first.count, 1);
+        let second = cache.take_cores(1_000);
+        assert_eq!(second.count, (all - 1).max(1));
+        // There is always one, or the search could not go on.
+        assert_eq!(cache.take_cores(1_000).count, 1);
+        assert_eq!(cache.take_cores(0).count, 1);
+        drop((first, second));
+        assert_eq!(cache.take_cores(1_000).count, all);
     }
 
     #[test]

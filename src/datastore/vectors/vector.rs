@@ -137,14 +137,19 @@ pub(super) fn add_numbers(bytes: &[u8], out: &mut Vec<f32>) -> Option<()> {
 /// Appends the numbers, scaled to length 1, and returns the length that they had. Appends nothing
 /// if one isn't finite.
 pub(super) fn add_direction(bytes: &[u8], out: &mut Vec<f32>) -> Option<f64> {
-    let numbers = || numbers_in(bytes).map(f64::from);
-    let length = numbers().map(|number| number * number).sum::<f64>().sqrt();
+    let start = out.len();
+    out.extend(numbers_in(bytes));
+    let numbers = &mut out[start..];
+    let length = dot(numbers, numbers).sqrt();
     // One number that isn't finite makes the length so too.
     if !length.is_finite() {
+        out.truncate(start);
         return None;
     }
     let scale = if length == 0.0 { 1.0 } else { 1.0 / length };
-    out.extend(numbers().map(|number| (number * scale) as f32));
+    for number in numbers {
+        *number = (f64::from(*number) * scale) as f32;
+    }
     Some(length)
 }
 
