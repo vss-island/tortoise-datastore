@@ -22,7 +22,8 @@ use super::key::Key;
 use super::merge::MergePlan;
 use super::metrics::EngineMetrics;
 use super::name::BranchName;
-use super::page::{first_page, Page, PageLimit};
+use super::page::{first_page, key_range, Page, PageLimit};
+use super::stored_index::{self, is_entry, Indexed, Stage, StoredIndex, MAX_INDEXES};
 use super::table::Table;
 use super::tables::{
     clear_unused_files, has_data_files, has_guard, is_stale, merge_files, open_unbranched,
@@ -42,6 +43,9 @@ const MAX_BATCH: usize = 1024;
 /// when the disk can't keep up.
 const MAX_OVERDUE: u64 = 3;
 const MAX_DUE_BRANCHES: usize = 64;
+/// How many records of an index are added or removed at once, and how much is read for that.
+const INDEX_STEP: usize = 1000;
+const INDEX_STEP_BYTES: usize = 4 * 1024 * 1024;
 /// How many large merges are prepared at once.
 const MAX_PLANS: usize = 2;
 
@@ -118,6 +122,15 @@ impl Snapshot {
         Ok(record.filter(|record| !record.is_deleted()))
     }
 
+    pub fn indexes(&self) -> &[StoredIndex] {
+        self.data.state.indexes()
+    }
+
+    #[cfg(test)]
+    pub(super) fn state(&self) -> &State {
+        &self.data.state
+    }
+
     /// How many bytes `get` returns for this key, if it needs no file for that and so takes hardly
     /// any time.
     pub fn len_in_memory(&self, key: &str) -> Option<usize> {
@@ -137,8 +150,8 @@ impl Snapshot {
         first_page(live_records(&self.data.state, start, end), limit)
     }
 
-    /// Like `scan_page`, but only with the records that the condition holds for. The first time this
-    /// can take as long as reading the whole range. Setting `stop` ends it.
+    /// Like `scan_page`, but only with the records that the condition holds for. Without a stored
+    /// index, the first time can take as long as reading the whole range. Setting `stop` ends it.
     pub fn scan_matches(
         &self,
         start: Bound<String>,
@@ -150,8 +163,13 @@ impl Snapshot {
         if is_empty(&start, &end) {
             return Ok(Page::EMPTY);
         }
-        let matches = Matches::new(&self.data.state, (start, end), condition, stop);
-        first_page(matches, limit)
+        let state = &self.data.state;
+        if let Some(index) = stored_index::find(state, condition, &start, &end) {
+            let range = (start, end);
+            let matches = stored_index::Matches::new(state, index, range, condition, stop);
+            return first_page(matches, limit);
+        }
+        first_page(Matches::new(state, (start, end), condition, stop), limit)
     }
 
     /// `None` if there is no such set.
@@ -243,6 +261,8 @@ enum Command {
         answer: Answer<()>,
     },
     Merge(MergeRequest),
+    /// A step in the life of an index.
+    Index(Box<dyn FnOnce(&mut Batch) + Send>),
     /// What merging this branch changes has been worked out, or could not be.
     Planned(BranchId, Result<MergePlan>),
     Drop {
@@ -802,6 +822,134 @@ impl Branch {
             .await
     }
 
+    /// The indexes of this branch.
+    pub fn indexes(&self) -> Result<Vec<StoredIndex>> {
+        Ok(self.data()?.state.indexes().to_vec())
+    }
+
+    /// Makes an index, which every write to the branch keeps up to date from here on, and which
+    /// branches that are made from this one start with. Returns once all values are in it, or
+    /// `false` if there is such an index already. If this is interrupted, the index can't be used
+    /// until this is called again.
+    pub async fn create_index(&self, of: Indexed) -> Result<bool> {
+        let is_it = |index: &StoredIndex| index.of == of;
+        let exists = self.indexes()?;
+        if let Some(Stage::Dropping(_)) = exists.iter().find(|i| is_it(i)).map(|i| i.stage) {
+            self.drop_index(of.clone()).await?;
+        }
+        let run = rand::random();
+        let (name, wanted) = (self.name.clone(), of.clone());
+        let begun = self
+            .index_step(move |batch| {
+                let branch = batch.branches.find(&name)?.clone();
+                let mut indexes = branch.state.indexes().to_vec();
+                let is_full = indexes.len() >= MAX_INDEXES;
+                match indexes.iter_mut().find(|index| index.of == wanted) {
+                    Some(index) => match index.stage {
+                        Stage::Ready => return Ok((None, None)),
+                        Stage::Dropping(_) => return Err(DatastoreError::IndexChanged),
+                        Stage::Building(_) => index.stage = Stage::Building(run),
+                    },
+                    None if is_full => return Err(DatastoreError::TooManyIndexes),
+                    None => {
+                        let free = (0..).find(|id| indexes.iter().all(|index| index.id != *id));
+                        indexes.push(StoredIndex {
+                            id: free.expect("there are few"),
+                            of: wanted,
+                            stage: Stage::Building(run),
+                        });
+                    }
+                }
+                let branch = branch.id;
+                Ok((Some(branch), Some(Entry::Indexes { branch, indexes })))
+            })
+            .await?;
+        let Some(branch) = begun else {
+            return Ok(false);
+        };
+        // Has all values from before that step. Later ones are in the index already.
+        let data = self.data()?;
+        let mut found = data.state.indexes().iter();
+        let index = found.find(|index| index.stage == Stage::Building(run));
+        let index = index.cloned().ok_or(DatastoreError::IndexChanged)?;
+        let (mut start, end) = key_range(Some(of.prefix().to_string()), None, None);
+        loop {
+            let (data, index, end) = (data.clone(), index.clone(), end.clone());
+            let page = move || index_page(&data.state, &index, start, end);
+            let (entries, next) = tokio::task::spawn_blocking(page).await??;
+            let last = next.is_none();
+            let stage = Stage::Building(run);
+            self.index_step(move |batch| add_to_index(batch, branch, stage, entries, last))
+                .await?;
+            match next {
+                Some(next) => start = Bound::Included(next),
+                None => return Ok(true),
+            }
+        }
+    }
+
+    /// Returns once the index and all its records are gone, or `false` if there was none.
+    pub async fn drop_index(&self, of: Indexed) -> Result<bool> {
+        let (name, unwanted) = (self.name.clone(), of.clone());
+        let stage = Stage::Dropping(rand::random());
+        let begun = self
+            .index_step(move |batch| {
+                let branch = batch.branches.find(&name)?.clone();
+                let mut indexes = branch.state.indexes().to_vec();
+                let Some(index) = indexes.iter_mut().find(|index| index.of == unwanted) else {
+                    return Ok((None, None));
+                };
+                index.stage = stage;
+                let (branch, index) = (branch.id, index.clone());
+                Ok((
+                    Some((branch, index)),
+                    Some(Entry::Indexes { branch, indexes }),
+                ))
+            })
+            .await?;
+        let Some((branch, index)) = begun else {
+            return Ok(false);
+        };
+        // Nothing adds to it any more, so this snapshot has all that is left.
+        let data = self.data()?;
+        if !data.state.indexes().contains(&index) {
+            return Err(DatastoreError::IndexChanged);
+        }
+        let (mut start, end) = key_range(Some(index.records()), None, None);
+        loop {
+            let (data, end) = (data.clone(), end.clone());
+            let page = move || {
+                let live = live_records(&data.state, start, end);
+                let keys = live.take(INDEX_STEP).map(|record| Ok(record?.key));
+                keys.collect::<Result<Vec<String>>>()
+            };
+            let keys = tokio::task::spawn_blocking(page).await??;
+            let last = keys.len() < INDEX_STEP;
+            let next = keys.last().cloned();
+            self.index_step(move |batch| remove_from_index(batch, branch, stage, keys, last))
+                .await?;
+            match next {
+                Some(next) if !last => start = Bound::Excluded(next),
+                _ => return Ok(true),
+            }
+        }
+    }
+
+    /// Lets the writer do something with an index, between other changes.
+    async fn index_step<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(&mut Batch) -> Outcome<T> + Send + 'static,
+    ) -> Result<T> {
+        self.engine
+            .send(|answer| {
+                Command::Index(Box::new(move |batch| {
+                    let outcome = step(batch);
+                    batch.answer(answer, outcome);
+                }))
+            })
+            .await
+    }
+
     /// Deletes this branch and its unmerged changes. Branches made from it keep working, but
     /// can't be merged any more.
     pub async fn drop_branch(&self) -> Result<()> {
@@ -910,7 +1058,8 @@ impl Batch {
             _ => return,
         };
         if let Some(branch) = branch.filter(|id| self.watched.contains(id)) {
-            let keys = records.iter().map(|record| (branch, record.key.clone()));
+            let records = records.iter().filter(|record| !is_entry(&record.key));
+            let keys = records.map(|record| (branch, record.key.clone()));
             self.touched.extend(keys);
         }
     }
@@ -1224,6 +1373,7 @@ impl Writer {
                 };
                 batch.answer(answer, outcome);
             }
+            Command::Index(step) => step(batch),
             Command::Merge(request) => {
                 // From here on by number, because the branch could be deleted and another one
                 // made with its name while this waits.
@@ -1806,9 +1956,14 @@ fn apply_update(batch: &mut Batch, branch: &BranchName, update: Update) -> Outco
 
     let mut versions = Vec::with_capacity(changes.len());
     let mut records = Vec::with_capacity(changes.len());
+    let mut in_indexes = Vec::new();
     for change in changes {
         let (key, value) = change.into_parts();
-        let record = next_record(&branch.state, key.clone(), value)?;
+        let current = branch.state.get(&key)?;
+        let record = record_after(current.as_ref(), key.clone(), value);
+        if let Some(record) = &record {
+            stored_index::add_changes(&branch.state, current.as_ref(), record, &mut in_indexes)?;
+        }
         let version = record.as_ref().and_then(Record::version);
         versions.push(KeyVersion { key, version });
         records.extend(record);
@@ -1817,6 +1972,7 @@ fn apply_update(batch: &mut Batch, branch: &BranchName, update: Update) -> Outco
     let entry = (written > 0).then(|| {
         batch.written.push(branch.id);
         // One entry, so that a crash can't split the update.
+        records.append(&mut in_indexes);
         Entry::Write {
             branch: branch.id,
             records,
@@ -1863,7 +2019,7 @@ fn merge(batch: &mut Batch, id: BranchId, request: &MergeRequest) -> Outcome<Mer
         request.on_conflict,
         &AtomicBool::new(false),
     )?;
-    Ok(to_entry(batch, plan, &branch, request.refresh))
+    to_entry(batch, plan, &branch, &parent.state, request.refresh)
 }
 
 /// The branch with this number and its parent. The name is for errors.
@@ -1899,20 +2055,30 @@ fn finish_plan(
     for key in keys {
         plan.recheck(key, &branch.state, &branch.base, &parent.state)?;
     }
-    Ok(to_entry(batch, plan, &branch, request.refresh))
+    to_entry(batch, plan, &branch, &parent.state, request.refresh)
 }
 
 fn to_entry(
     batch: &mut Batch,
     plan: MergePlan,
     branch: &BranchData,
+    parent: &State,
     refresh: bool,
-) -> (Merged, Option<Entry>) {
-    let records = match plan.finish() {
+) -> Outcome<Merged> {
+    let mut records = match plan.finish() {
         Ok(records) => records,
-        Err(conflicts) => return (Merged::Conflicts(conflicts), None),
+        Err(conflicts) => return Ok((Merged::Conflicts(conflicts), None)),
     };
     let merged = Merged::Done(records.len());
+    if !parent.indexes().is_empty() {
+        // A branch that is refreshed starts with what its parent has too.
+        let mut in_indexes = Vec::new();
+        for record in &records {
+            let old = parent.get(&record.key)?;
+            stored_index::add_changes(parent, old.as_ref(), record, &mut in_indexes)?;
+        }
+        records.append(&mut in_indexes);
+    }
     let id = branch.id;
     let entry = if refresh {
         batch.written.push(id);
@@ -1930,7 +2096,90 @@ fn to_entry(
             records,
         }
     };
-    (merged, Some(entry))
+    Ok((merged, Some(entry)))
+}
+
+/// The records of an index for the first values of the range, and the key to go on from.
+fn index_page(
+    state: &State,
+    index: &StoredIndex,
+    start: Bound<String>,
+    end: Bound<String>,
+) -> Result<(Vec<String>, Option<String>)> {
+    let mut entries = Vec::new();
+    let mut bytes = 0;
+    for record in live_records(state, start, end) {
+        let record = record?;
+        if entries.len() >= INDEX_STEP || bytes >= INDEX_STEP_BYTES {
+            return Ok((entries, Some(record.key)));
+        }
+        let found = index.entries(&record.key, record.value.as_ref());
+        // What is only read counts too, so that leaving the client doesn't go unnoticed for long.
+        bytes += record.key.len() + record.value.as_ref().map_or(0, |value| value.len());
+        entries.extend(found);
+    }
+    Ok((entries, None))
+}
+
+/// Writes these records of an index that is being built. It is ready after the last ones.
+fn add_to_index(
+    batch: &mut Batch,
+    branch: BranchId,
+    stage: Stage,
+    entries: Vec<String>,
+    last: bool,
+) -> Outcome<()> {
+    change_index(batch, branch, stage, &entries, true)?;
+    let branch_now = batch.branches.by_id(branch);
+    let mut indexes = branch_now.map_or(Vec::new(), |branch| branch.state.indexes().to_vec());
+    for index in &mut indexes {
+        if index.stage == stage {
+            index.stage = Stage::Ready;
+        }
+    }
+    Ok(((), last.then_some(Entry::Indexes { branch, indexes })))
+}
+
+/// Deletes these records of an index that is being dropped. It is gone after the last ones.
+fn remove_from_index(
+    batch: &mut Batch,
+    branch: BranchId,
+    stage: Stage,
+    entries: Vec<String>,
+    last: bool,
+) -> Outcome<()> {
+    change_index(batch, branch, stage, &entries, false)?;
+    let branch_now = batch.branches.by_id(branch);
+    let mut indexes = branch_now.map_or(Vec::new(), |branch| branch.state.indexes().to_vec());
+    indexes.retain(|index| index.stage != stage);
+    Ok(((), last.then_some(Entry::Indexes { branch, indexes })))
+}
+
+/// Adds or removes records of an index, if it still is in the same stage.
+fn change_index(
+    batch: &mut Batch,
+    id: BranchId,
+    stage: Stage,
+    entries: &[String],
+    add: bool,
+) -> Result<()> {
+    let branch = batch.branches.by_id(id).cloned();
+    let branch = branch.ok_or(DatastoreError::IndexChanged)?;
+    if !(branch.state.indexes().iter()).any(|index| index.stage == stage) {
+        return Err(DatastoreError::IndexChanged);
+    }
+    let mut records = Vec::with_capacity(entries.len());
+    for entry in entries {
+        records.extend(stored_index::change(&branch.state, entry, add)?);
+    }
+    if records.is_empty() {
+        return Ok(());
+    }
+    batch.written.push(id);
+    batch.add(Entry::Write {
+        branch: id,
+        records,
+    })
 }
 
 /// The record that sets or deletes the key, or `None` if there is nothing to delete.
@@ -1940,17 +2189,24 @@ pub(super) fn next_record(
     value: Option<Value>,
 ) -> Result<Option<Record>> {
     // Includes delete markers, because a new record must be newer than those too.
-    let current = state.get(&key)?;
-    let is_live = current.as_ref().is_some_and(|record| !record.is_deleted());
+    Ok(record_after(state.get(&key)?.as_ref(), key, value))
+}
+
+/// The same, given the record that the key has now.
+pub(super) fn record_after(
+    current: Option<&Record>,
+    key: String,
+    value: Option<Value>,
+) -> Option<Record> {
+    let is_live = current.is_some_and(|record| !record.is_deleted());
     if value.is_none() && !is_live {
-        return Ok(None);
+        return None;
     }
-    let timestamp = next_timestamp(current.as_ref());
-    Ok(Some(Record {
+    Some(Record {
         key,
         value,
-        timestamp,
-    }))
+        timestamp: next_timestamp(current),
+    })
 }
 
 fn next_timestamp(current: Option<&Record>) -> u128 {
@@ -2596,6 +2852,7 @@ pub(super) mod tests {
                 .await
                 .unwrap()
                 .into_iter()
+                .filter(|record| !is_entry(&record.key))
                 .map(|record| (record.key, record.value.unwrap()))
                 .collect();
             assert_eq!(found, expected.values, "{}", name);
@@ -2689,7 +2946,17 @@ pub(super) mod tests {
                     Updated::Refused(_) => assert!(!holds),
                 }
             }
-            70..=81 => {
+            70..=73 => {
+                let prefix = ["", "k", "k1"][rng.gen_range(0..3)];
+                let of = crate::datastore::stored_index::tests::of("t", prefix);
+                let exists = branch.indexes().unwrap().iter().any(|index| index.of == of);
+                if rng.gen_bool(0.6) {
+                    assert_eq!(branch.create_index(of).await.unwrap(), !exists);
+                } else {
+                    assert_eq!(branch.drop_index(of).await.unwrap(), exists);
+                }
+            }
+            74..=81 => {
                 let new = named(&format!("b{}", rng.gen_range(0..12)));
                 let expires_at = rng.gen_bool(0.3).then(|| rng.gen_range(0..100));
                 let created = branch.create_branch_until(new.clone(), expires_at).await;

@@ -25,6 +25,7 @@ use super::folder::Folder;
 use super::ids::{BranchId, FileId};
 use super::name::BranchName;
 use super::scan::merge;
+use super::stored_index::{is_entry, Stage, StoredIndex};
 use super::table::takes_shortcuts;
 use super::tables::{get_from, pick_merge, pick_stale, DataFile, FileList, Scan};
 use super::vectors::Sources;
@@ -108,9 +109,15 @@ pub struct State {
     /// The file that `recent` was last emptied into. States with the same one have most of their
     /// recent records in common.
     last_flush: Option<FileId>,
+    /// Always up to date with the records, see `stored_index`.
+    indexes: Arc<Vec<StoredIndex>>,
 }
 
 impl State {
+    pub fn indexes(&self) -> &[StoredIndex] {
+        &self.indexes
+    }
+
     /// The record for `key`, delete markers included.
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
         let recent = self.recent.get(key).map(|found| found.record.clone());
@@ -199,7 +206,7 @@ impl State {
     }
 
     /// The keys from `start` on whose value differs from the one in `base`, in key order.
-    /// Reads only what the two states don't share.
+    /// Reads only what the two states don't share. Leaves out the records of indexes.
     pub fn changes_since<'a>(
         &'a self,
         base: &'a State,
@@ -209,7 +216,10 @@ impl State {
         for (one, other) in [(self, base), (base, self)] {
             let unshared: Vec<_> = one.files_not_in(other).cloned().collect();
             for record in Scan::new(&unshared, start.clone(), Bound::Unbounded) {
-                candidates.insert(record?.key);
+                let key = record?.key;
+                if !is_entry(&key) {
+                    candidates.insert(key);
+                }
             }
         }
         for item in base.recent.diff(&self.recent) {
@@ -221,7 +231,7 @@ impl State {
                 Bound::Excluded(start) => **key <= **start,
                 Bound::Unbounded => false,
             };
-            if !before_start {
+            if !before_start && !is_entry(key) {
                 candidates.insert(key.to_string());
             }
         }
@@ -369,6 +379,7 @@ impl State {
             written: recent.values().map(|record| size(record)).sum(),
             inherited: 0,
             last_flush: Some(file),
+            indexes: self.indexes.clone(),
             recent,
         }
     }
@@ -681,6 +692,9 @@ impl Branches {
                     self.expiring.insert((at, branch));
                 }
             }
+            Entry::Indexes { branch, indexes } => {
+                self.branch_mut(branch)?.state.indexes = Arc::new(indexes);
+            }
             Entry::Flush { branch, file } => self.flush(branch, file, &[])?,
             Entry::FlushOlder {
                 branch,
@@ -979,6 +993,12 @@ impl Branches {
                     at: branch.expires_at,
                 })?;
             }
+            if !branch.state.indexes.is_empty() {
+                branches.add_entry(&Entry::Indexes {
+                    branch: branch.id,
+                    indexes: branch.state.indexes.to_vec(),
+                })?;
+            }
         }
         let mut rest = saver.records.batches;
         rest.append(&mut branches.batches);
@@ -1028,6 +1048,23 @@ impl Branches {
             warn!("Branch {} doesn't expire at {} any more", id, at);
             if let Some(branch) = self.by_id.get_mut(&id) {
                 Arc::make_mut(branch).expires_at = None;
+            }
+        }
+    }
+
+    /// Lets no lookup use the indexes until they are built again. The damaged parts of the log can
+    /// have had some of their records.
+    fn distrust_indexes(&mut self) {
+        for branch in self.by_id.iter_mut().map(|(_, branch)| branch) {
+            if branch.state.indexes.is_empty() {
+                continue;
+            }
+            warn!("The indexes of branch {} must be built again", branch.name);
+            let indexes = &mut Arc::make_mut(branch).state.indexes;
+            for index in Arc::make_mut(indexes) {
+                if index.stage == Stage::Ready {
+                    index.stage = Stage::Building(0);
+                }
             }
         }
     }
@@ -1205,6 +1242,7 @@ impl Loader {
         }
         if self.recents.recover {
             branches.keep_all();
+            branches.distrust_indexes();
         }
         if !branches.next_file.leaves_room() || !branches.next_branch.leaves_room() {
             return Err(inconsistent("a number is too large".to_string()));

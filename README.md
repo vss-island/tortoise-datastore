@@ -69,6 +69,9 @@ Any other command or option is an error, never ignored. Keys must be UTF-8 text 
 | `KV.DEL key [IFVERSION version]` | 1, or 0 if there was no such key. Null if it has another version. |
 | `KV.UPDATE [IFVERSION key version \| IFMISSING key \| IFEXISTS key ...] SET key value \| DEL key ...` | Makes all changes, or none if a condition doesn't hold. `UPDATED` and the new version of each changed key in order, or `REFUSED` and the keys that are in the way with their versions. |
 | `KV.SCAN [PREFIX text] [START key] [END key] [WHERE field value] [LIMIT count]` | The key to pass as `START` for the next page, which is null on the last one, and a list of keys with their values and versions, in key order. `WHERE` only lists some of them, see [below](#find-keys-by-what-is-in-their-values). |
+| `INDEX.CREATE field [PREFIX text]` | Makes a [stored index](#find-keys-by-what-is-in-their-values) of that field, for keys that start with the text. 1 once it has all values, or 0 if there is such an index already. |
+| `INDEX.LIST` | The field and prefix of each index of the branch, and whether it is `READY`, `BUILDING` or `DROPPING`. |
+| `INDEX.DROP field [PREFIX text]` | 1 once the index is gone, or 0 if there was none. |
 | `VEC.LIST [START name] [LIMIT count]` | A page of the sets of [vectors](#vectors): the name to pass as `START` for the next page, or null, and a list of names. |
 | `VEC.CREATE set numbers [DISTANCE COSINE \| DOT \| EUCLIDEAN]` | Makes an empty set for vectors with that many numbers, and says how to [compare them](#vectors). 1, or 0 if there is such a set already. An error if there is one that is different. |
 | `VEC.DROP set` | 1, or 0 if there was no such set. Deletes the set with all its vectors. |
@@ -97,7 +100,15 @@ redis-cli -p 8089 SET note:1 '{"title":"Soup","tags":["food","winter"]}'
 redis-cli -p 8089 KV.SCAN PREFIX note: WHERE tags food
 ```
 
-It combines with the other options, and works the same in branches. Nothing has to be set up: Tortoise makes an index the first time that it needs one, and keeps it in memory, up to 64 MB for all of them. Writes don't get slower. The first scan for a field reads all values in its range, about half a second for a million small ones, and so does the first one after a restart. Later scans take a few milliseconds, and only have to read what is new.
+It combines with the other options, and works the same in branches. Nothing has to be set up: Tortoise makes an index the first time that it needs one, and keeps it in memory, up to 64 MB for all of them. Writes don't get slower. The first scan for a field reads all values in its range, about half a second for a million small ones, and so does the first one after a restart. Later scans only read the blocks with matches and what is new, which took about 2 milliseconds for the same values. If the indexes don't all fit in memory, those that weren't used for a while are made again when needed.
+
+If the first scan is too slow, or the indexes don't fit in memory, store the index:
+
+```sh
+redis-cli -p 8089 INDEX.CREATE tags PREFIX note:
+```
+
+Every write then also saves what it changes in the index, and `KV.SCAN` uses it for ranges within that prefix, right after a restart too. In return, writes take longer and the index needs space. With three tags for each value of about 130 bytes, we measured 43,000 new keys per second instead of 113,000, and 1.3 to 2.6 times the disk space. An index belongs to the branch in use, and branches made from it later start with it. Merges keep it up to date, but don't bring over an index that only the other branch has. A branch can have 16 indexes. If making or dropping one is interrupted, `INDEX.LIST` shows it as `BUILDING` or `DROPPING`, and the same command finishes it. Versions of Tortoise from before stored indexes refuse to open a store that has one.
 
 The text must be the same, with the same case. Whole numbers, `true` and `false` match as they are written in JSON, such as `WHERE size 12`. Other numbers, `null` and what is inside of nested objects or lists never match. A scan can have one `WHERE`.
 

@@ -154,6 +154,7 @@ fn branch_of(ask: &Ask) -> Option<&str> {
         | Ask::SetAttributes { branch, .. }
         | Ask::DropSet { branch, .. }
         | Ask::Search { branch, .. }
+        | Ask::Index { branch, .. }
         | Ask::CountVectors { branch, .. }
         | Ask::Elements { branch, .. }
         | Ask::Sets { branch, .. } => Some(branch),
@@ -325,6 +326,14 @@ fn to_command(ask: &Ask) -> Vec<Bytes> {
                 add(&["EPSILON", &epsilon.to_string()]);
             }
         }
+        Ask::Index { prefix, create, .. } => {
+            let name = if *create {
+                "INDEX.CREATE"
+            } else {
+                "INDEX.DROP"
+            };
+            add(&[name, "t", "PREFIX", prefix]);
+        }
         Ask::CountVectors { set, .. } => add(&["VCARD", set]),
         Ask::Elements {
             set, start, count, ..
@@ -493,6 +502,7 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
         Ask::RemoveVector { .. }
         | Ask::SetAttributes { .. }
         | Ask::CreateSet { .. }
+        | Ask::Index { .. }
         | Ask::DropSet { .. } => Answer::Flags(vec![reply.flag()?]),
         Ask::Search { .. } => {
             let Reply::List(entries) = reply else {

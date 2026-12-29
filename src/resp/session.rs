@@ -15,7 +15,9 @@ use crate::auth::{expiry, Access, AccessError, Caller, NewToken, TokenFeed, Toke
 use crate::copying::PROTOCOL;
 use crate::error::DatastoreError;
 use crate::limits::MAX_KEYS;
-use crate::{first_page, BranchName, Checked, Key, Merged, OnConflict, PageLimit, SetName};
+use crate::{
+    first_page, BranchName, Checked, Indexed, Key, Merged, OnConflict, PageLimit, SetName, Stage,
+};
 
 type Answer = Result<Reply, Failure>;
 
@@ -23,7 +25,7 @@ type Answer = Result<Reply, Failure>;
 const UNKNOWN: &str = "unknown";
 
 /// Every command except for those about the connection, and so all that count as work.
-const DATA_COMMANDS: [&str; 43] = [
+const DATA_COMMANDS: [&str; 46] = [
     "BACKUP.CREATE",
     "BACKUP.LIST",
     "BRANCH.CHANGES",
@@ -39,6 +41,9 @@ const DATA_COMMANDS: [&str; 43] = [
     "EXEC",
     "EXISTS",
     "GET",
+    "INDEX.CREATE",
+    "INDEX.DROP",
+    "INDEX.LIST",
     "KV.DEL",
     "KV.GET",
     "KV.SCAN",
@@ -579,6 +584,38 @@ impl<'a> Session<'a> {
                 }
                 self.copy = Some(tokens);
                 Ok(Reply::Status("OK"))
+            }
+            "INDEX.CREATE" | "INDEX.DROP" => {
+                let field = arguments.text()?;
+                let mut prefix = String::new();
+                while let Some(option) = arguments.option()? {
+                    match option.as_str() {
+                        "PREFIX" => prefix = arguments.text()?,
+                        _ => return Err(arguments.unknown_option(&option)),
+                    }
+                }
+                let of = Indexed::new(field, prefix)?;
+                let branch = self.caller()?.branch(&self.branch, Access::Write)?;
+                let changed = match name {
+                    "INDEX.CREATE" => branch.create_index(of).await?,
+                    _ => branch.drop_index(of).await?,
+                };
+                Ok(Reply::Number(changed.into()))
+            }
+            "INDEX.LIST" => {
+                arguments.end()?;
+                let branch = self.caller()?.branch(&self.branch, Access::Read)?;
+                let indexes = branch.indexes()?.into_iter().map(|index| {
+                    let stage = match index.stage {
+                        Stage::Building(_) => "BUILDING",
+                        Stage::Ready => "READY",
+                        Stage::Dropping(_) => "DROPPING",
+                    };
+                    let of = [index.of.field(), index.of.prefix()];
+                    let [field, prefix] = of.map(|text| Reply::from(text.to_string()));
+                    Reply::List(vec![field, prefix, Reply::Status(stage)])
+                });
+                Ok(Reply::List(indexes.collect()))
             }
             "VEC.LIST" => {
                 let (mut start, mut items) = (String::new(), None);

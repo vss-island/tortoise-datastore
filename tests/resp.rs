@@ -284,6 +284,49 @@ async fn keys_are_listed_by_what_is_in_their_values() {
 }
 
 #[tokio::test]
+async fn indexes_are_made_listed_and_dropped() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    client.expect(&["SET", "a:1", r#"{"t":"x"}"#], "OK").await;
+    let create = ["INDEX.CREATE", "t", "PREFIX", "a:"];
+    client.expect(&["INDEX.DROP", "t"], "0").await;
+    client.expect(&create, "1").await;
+    client.expect(&create, "0").await;
+    client.expect(&["INDEX.CREATE", "t"], "1").await;
+    client.expect(&["BRANCH.CREATE", "b"], "OK").await;
+    let both = "[[t a: READY] [t  READY]]";
+    client.expect(&["INDEX.LIST"], both).await;
+    client.expect(&["INDEX.DROP", "t"], "1").await;
+    client.expect(&["INDEX.LIST"], "[[t a: READY]]").await;
+    client.expect(&["BRANCH.CHANGES", "b"], "[nil []]").await;
+    client.expect(&["BRANCH.USE", "b"], "OK").await;
+    client.expect(&["INDEX.LIST"], both).await;
+    client.expect(&["SET", "a:2", r#"{"t":"x"}"#], "OK").await;
+    let scan = ["KV.SCAN", "PREFIX", "a:", "WHERE", "t", "x"];
+    let page = client.call(&scan).await;
+    assert!(page.contains("a:1") && page.contains("a:2"), "{page}");
+    client.expect(&["BRANCH.MERGE", "b"], "[MERGED 1]").await;
+
+    client.expect(&["BRANCH.USE", "main"], "OK").await;
+    for i in 1..16 {
+        client
+            .expect(&["INDEX.CREATE", &format!("t{i}")], "1")
+            .await;
+    }
+    client.expect_error(&["INDEX.CREATE", "t16"], "ERR").await;
+    for wrong in [
+        &["INDEX.CREATE"][..],
+        &["INDEX.CREATE", "t", "PREFIX"],
+        &["INDEX.CREATE", "t", "PREFIX", "\0v"],
+        &["INDEX.CREATE", "t", "ON", "a"],
+        &["INDEX.CREATE", &"t".repeat(2000)],
+        &["INDEX.LIST", "t"],
+    ] {
+        client.expect_error(wrong, "ERR").await;
+    }
+}
+
+#[tokio::test]
 async fn a_transaction_takes_effect_as_a_whole() {
     let server = Server::start(None).await;
     let mut client = server.connect().await;

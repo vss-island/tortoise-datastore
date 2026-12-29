@@ -31,7 +31,7 @@ use tracing::{error, info, warn};
 use super::disk::{self as fs, read_exact_at, File, OpenOptions};
 use super::folder::Temporary;
 use super::ids::{self, zero_is_none, BranchId, FileId};
-use crate::datastore::{BranchName, Record};
+use crate::datastore::{BranchName, Record, StoredIndex};
 use crate::error::DatastoreError;
 use crate::Result;
 
@@ -145,6 +145,12 @@ pub enum Entry {
     Expire {
         branch: BranchId,
         at: Option<u64>,
+    },
+    /// All indexes that the branch now has. Follows its `Branch` too. Earlier versions refuse a log
+    /// with this entry, because they would write to the branch without them.
+    Indexes {
+        branch: BranchId,
+        indexes: Vec<StoredIndex>,
     },
     /// The branch's recent records are now in this data file. Only earlier versions write this.
     Flush {

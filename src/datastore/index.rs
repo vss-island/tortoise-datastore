@@ -48,7 +48,7 @@ impl Condition {
 
 /// Calls `each` with every text that the field has. Returns whether the value is a JSON object.
 /// If it isn't, there can have been calls already.
-fn each_text(value: &Value, field: &str, each: impl FnMut(&str)) -> bool {
+pub fn each_text(value: &Value, field: &str, each: impl FnMut(&str)) -> bool {
     // Most values that aren't objects are recognized by this.
     if !value.trim_ascii_start().starts_with(b"{") {
         return false;
@@ -207,7 +207,8 @@ impl PartIndex {
     }
 }
 
-fn hash(text: &str) -> u32 {
+/// Stored indexes have this in their keys, so it must never change.
+pub fn hash(text: &str) -> u32 {
     crc32fast::hash(text.as_bytes())
 }
 
@@ -501,7 +502,8 @@ pub mod tests {
                 items: rng.gen_range(1..10),
                 ..PageLimit::MAX
             };
-            let mut start = Bound::Unbounded;
+            // Stored indexes don't have the keys before this one.
+            let mut start = Bound::Included("\u{1}".to_string());
             let mut found = Vec::new();
             loop {
                 let end = Bound::Unbounded;
@@ -519,7 +521,7 @@ pub mod tests {
             let expected = expected.map(|(key, value)| (key.clone(), value.clone()));
             assert_eq!(found, expected.collect::<Vec<_>>(), "{text}");
         }
-        Ok(())
+        crate::datastore::stored_index::tests::check_indexes(&snapshot)
     }
 
     /// What makes this worth it: a rare text is found with few reads.
