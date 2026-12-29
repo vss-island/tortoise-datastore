@@ -12,10 +12,13 @@ use crate::check::{branches_of, matching, prefix_of, transfer_branch, Accounts, 
 use crate::model::{changes, first_page, Bytes, Held, Merge, Model, OnConflict, Text, MAIN};
 use crate::race;
 use crate::resp::Client;
+use crate::vectors::{self, shown_change, Added, Query, Target};
 use crate::{Config, Shared};
 
 /// The limit of the server.
 const MAX_CHANGES: usize = 1000;
+/// Names of sets that are only used once start with this, after the prefix.
+const NEW_SET: &str = "new";
 /// Far below the limit, so that this doesn't take too long.
 const MAX_UPDATE_BYTES: usize = 256 * 1024;
 
@@ -167,7 +170,7 @@ impl Worker {
         if self.rng.gen_ratio(self.config.races, 1000) {
             return self.race();
         }
-        match self.rng.gen_range(0..100) {
+        match self.rng.gen_range(0..125) {
             0..=24 => self.get(),
             25..=44 => self.put_or_delete(),
             45..=61 => self.update(),
@@ -181,7 +184,12 @@ impl Worker {
             82..=88 => self.merge(),
             89..=91 => self.drop_branch(),
             92..=97 => self.transfer(),
-            _ => self.transfer_in_a_branch(),
+            98..=99 => self.transfer_in_a_branch(),
+            100..=106 => self.add_vectors(),
+            107..=109 => self.change_vector(),
+            110..=112 => self.drop_set(),
+            113..=119 => self.search(),
+            _ => self.list_vectors(),
         }
     }
 
@@ -310,6 +318,7 @@ impl Worker {
             let expected = branch
                 .values
                 .iter()
+                .filter(|(key, _)| !key.starts_with('\0'))
                 .filter(|(key, _)| start.as_ref().is_none_or(|start| *key >= start))
                 .filter(|(key, _)| end.as_ref().is_none_or(|end| *key < end))
                 .map(|(key, held)| (key, &held.value, key.len() + held.value.len()));
@@ -330,6 +339,8 @@ impl Worker {
 
     fn list_changes(&mut self) -> Checked {
         let (branch, start) = (self.branch(), self.key());
+        // Sets of vectors come before all other keys.
+        let start = self.rng.gen::<bool>().then_some(start);
         let limit = self.rng.gen_range(1..=1000);
         // In main this also lists what others changed, so it can't be compared.
         if branch == MAIN {
@@ -337,7 +348,7 @@ impl Worker {
         }
         let ask = Ask::Changes {
             branch: branch.clone(),
-            start: Some(start.clone()),
+            start: start.clone(),
             limit,
         };
         self.read(ask, |model, answer| {
@@ -345,7 +356,7 @@ impl Worker {
                 return same(answer, &Answer::NoBranch);
             };
             let mut expected = changes(&branch.base, &branch.values);
-            expected.retain(|change| change.key >= start);
+            expected.retain(|change| start.as_ref().is_none_or(|start| change.key >= *start));
             let sizes = expected.iter().map(|change| {
                 let values = [&change.before, &change.after].into_iter().flatten();
                 let bytes: usize = values.map(|value| value.len()).sum();
@@ -354,7 +365,234 @@ impl Worker {
             let (count, next) = first_page(sizes, limit);
             let next = next.cloned();
             expected.truncate(count);
+            let expected = expected.into_iter().map(shown_change).collect();
             same(answer, &Answer::Changes(expected, next))
+        })
+    }
+
+    // Sets of vectors.
+
+    fn set(&mut self) -> String {
+        let name = vectors::SETS.choose(&mut self.rng).unwrap();
+        prefix_of(self.number) + name
+    }
+
+    fn element(&mut self) -> Text {
+        // Some are not easy to tell from what is around them in the key.
+        let special = ["", "\0", "1:2:cosine\0a", "é", "[b"];
+        match self.rng.gen_range(0..150) {
+            number if number < special.len() => special[number].into(),
+            number => format!("{number:03}").into(),
+        }
+    }
+
+    fn numbers(&mut self, dimensions: usize) -> Vec<f32> {
+        match self.rng.gen_range(0..10) {
+            0 => vec![0.0; dimensions],
+            // The same few again, for equal scores and for merges of equal changes.
+            1..=2 => vec![1.0; dimensions],
+            _ => {
+                let numbers = (0..dimensions).map(|_| self.rng.gen_range(-1.0..1.0));
+                numbers.collect()
+            }
+        }
+    }
+
+    fn attributes(&mut self) -> Text {
+        match self.rng.gen_bool(0.2) {
+            true => "".into(),
+            false => format!(r#"{{"n": {}}}"#, self.rng.gen_range(0..100)).into(),
+        }
+    }
+
+    /// The number of dimensions that a vector must have, or now and then a wrong one.
+    fn dimensions(&mut self, branch: &str, set: &str) -> usize {
+        let held = self.model.branches.get(branch);
+        let found = held.and_then(|branch| vectors::find(&branch.values, set));
+        match found {
+            Some(set) if self.rng.gen_bool(0.97) => set.dimensions,
+            // The server keeps those with more than 128 in another form.
+            _ => [2, 16, 150][self.rng.gen_range(0..3)],
+        }
+    }
+
+    fn vectors_to_add(&mut self, branch: String, most: usize) -> Ask {
+        let set = self.set();
+        let dimensions = self.dimensions(&branch, &set);
+        let mut elements: Vec<_> = (0..self.rng.gen_range(1..=most))
+            .map(|_| self.element())
+            .collect();
+        elements.sort();
+        elements.dedup();
+        let added = elements.into_iter().map(|element| Added {
+            element,
+            numbers: self.numbers(dimensions),
+            attributes: self.rng.gen_bool(0.7).then(|| self.attributes()),
+        });
+        let added = added.collect();
+        self.written += 1;
+        Ask::AddVectors {
+            branch,
+            set,
+            added,
+            unknown: self.written + 1,
+        }
+    }
+
+    fn add_vectors(&mut self) -> Checked {
+        let branch = self.branch();
+        let most = [1, 5, 100][self.rng.gen_range(0..3)];
+        let ask = self.vectors_to_add(branch.clone(), most);
+        let Ask::AddVectors { unknown, .. } = ask else {
+            unreachable!()
+        };
+        self.change_vectors(ask, &branch)?;
+        if self.model.unknown.is_empty() {
+            return Ok(());
+        }
+        // The set was made anew. The next requests need its generation.
+        let ask = Ask::Scan {
+            branch: branch.clone(),
+            prefix: format!("\0s{}", prefix_of(self.number)),
+            start: None,
+            end: None,
+            limit: 1000,
+        };
+        self.read(ask, |model, answer| {
+            let Answer::Keys(items, None) = answer else {
+                return wrong(answer);
+            };
+            model.learn(&[(branch, items.clone())].into())?;
+            same(model.unknown.contains(&unknown), false)
+        })
+    }
+
+    fn change_vector(&mut self) -> Checked {
+        let (branch, set, element) = (self.branch(), self.set(), self.element());
+        let ask = match self.rng.gen() {
+            true => Ask::RemoveVector {
+                branch: branch.clone(),
+                set,
+                element,
+            },
+            false => Ask::SetAttributes {
+                branch: branch.clone(),
+                set,
+                element,
+                attributes: self.attributes(),
+            },
+        };
+        self.change_vectors(ask, &branch)
+    }
+
+    fn change_vectors(&mut self, ask: Ask, branch: &str) -> Checked {
+        let mut after = self.model.clone();
+        let expected = race::apply(&ask, &mut after);
+        let hash = |model: &Model| model.branches.get(branch).map(|b| b.values.hash());
+        let is_same = hash(&after) == hash(&self.model);
+        // Writing the same again gives it a new version.
+        let is_written = matches!(&expected, Answer::Flags(flags)
+            if flags.contains(&true) || matches!(ask, Ask::AddVectors { .. }));
+        if is_same && !is_written {
+            return self.expect(ask, expected);
+        }
+        self.change(ask, after, expected)
+    }
+
+    /// The server first makes the set disappear, and then deletes its vectors.
+    fn drop_set(&mut self) -> Checked {
+        let (branch, set) = (self.branch(), self.set());
+        let ask = Ask::DropSet {
+            branch: branch.clone(),
+            set: set.clone(),
+        };
+        let mut between = self.model.clone();
+        let Some(values) = between.branches.get_mut(&branch).map(|b| &mut b.values) else {
+            return self.expect(ask, Answer::NoBranch);
+        };
+        let expected = vectors::drop_definition(values, &set);
+        let left_over = vectors::left_over(values, &set);
+        let mut after = between.clone();
+        for key in &left_over {
+            after.branches[&branch].values.set(key, None);
+        }
+        if left_over.is_empty() && expected == Answer::Flags(vec![false]) {
+            return self.expect(ask, expected);
+        }
+        self.write_in_steps(ask, Some(between), after, |_, _, answer| {
+            same(answer, &expected).map(|()| true)
+        })
+    }
+
+    fn search(&mut self) -> Checked {
+        let (branch, set) = (self.branch(), self.set());
+        let dimensions = self.dimensions(&branch, &set);
+        let target = match self.rng.gen_bool(0.3) {
+            true => Target::Element(self.element()),
+            false => Target::Numbers(self.numbers(dimensions)),
+        };
+        let query = Query {
+            target,
+            count: [1, 10, 1000][self.rng.gen_range(0..3)],
+            below: self.rng.gen_bool(0.3).then(|| self.rng.gen_range(0..100)),
+            min_score: self.rng.gen_bool(0.2).then_some(0.5),
+        };
+        let ask = Ask::Search {
+            branch: branch.clone(),
+            set: set.clone(),
+            query: query.clone(),
+        };
+        self.read(ask, |model, answer| match model.branches.get(&branch) {
+            Some(branch) => vectors::check_search(&branch.values, &set, &query, answer),
+            None => same(answer, &Answer::NoBranch),
+        })
+    }
+
+    fn list_vectors(&mut self) -> Checked {
+        let (name, set) = (self.branch(), self.set());
+        let mine = prefix_of(self.number);
+        let branch = name.clone();
+        let (start, count) = (self.element(), self.rng.gen_range(1..200));
+        let ask = match self.rng.gen_range(0..3) {
+            0 => Ask::CountVectors { branch, set },
+            1 => Ask::Elements {
+                branch,
+                set,
+                start,
+                count,
+            },
+            _ => Ask::Sets {
+                branch,
+                start: mine.clone(),
+                limit: vectors::SETS.len(),
+            },
+        };
+        let Some(branch) = self.model.branches.get(&name) else {
+            return self.expect(ask, Answer::NoBranch);
+        };
+        let values = &branch.values;
+        let expected = match &ask {
+            Ask::CountVectors { set, .. } => Answer::Count(vectors::count(values, set)),
+            Ask::Elements {
+                set, start, count, ..
+            } => Answer::Names(vectors::names(values, set, start, *count)),
+            _ => Answer::Names(vectors::sets(values, &mine)),
+        };
+        self.read(ask, |_, answer| match answer {
+            // Those of other workers can follow, or some that were only used once.
+            Answer::Names(names) if matches!(expected, Answer::Names(_)) => {
+                let once = format!("{mine}{NEW_SET}");
+                let is_other = |name: &Text| {
+                    if name.starts_with(&once) {
+                        return true;
+                    }
+                    let of = name.split_once('/').map(|(of, _)| of);
+                    of.is_some_and(|of| of.starts_with('w') && !mine.starts_with(of))
+                };
+                let names = names.iter().filter(|name| !is_other(name)).cloned();
+                same(Answer::Names(names.collect()), expected)
+            }
+            _ => same(answer, &expected),
         })
     }
 
@@ -610,10 +848,26 @@ impl Worker {
                 self.change_many(&branch)?;
             }
         }
+        // A merge that brings back a set while the parent drops it.
+        let revived = match self.rng.gen_bool(0.2) {
+            true => self.add_new_set(&[&name, &parent])?,
+            false => None,
+        };
         if self.generation != generation {
             return Ok(());
         }
         let mut lanes = vec![vec![self.random_merge(&name)]];
+        if let Some(set) = &revived {
+            lanes[0] = vec![Ask::Merge {
+                name: name.clone(),
+                on_conflict: OnConflict::Branch,
+                refresh: false,
+            }];
+            lanes.push(vec![Ask::DropSet {
+                branch: parent.clone(),
+                set: set.clone(),
+            }]);
+        }
         if self.rng.gen_bool(0.3) {
             lanes[0].push(self.random_merge(&name));
         }
@@ -631,14 +885,19 @@ impl Worker {
             });
             lanes[0].splice(0..0, most);
         }
-        if parent != MAIN && self.rng.gen_bool(0.5) {
+        if parent != MAIN && revived.is_none() && self.rng.gen_bool(0.5) {
             // Changes what the other one starts from, or what it changes.
             lanes.push(vec![self.random_merge(&parent)]);
         }
+        // Not both, because a drop of a set fails halfway if its branch is gone. And only one,
+        // which keeps the possible orders few.
+        let drops_branches = revived.is_none() && self.rng.gen();
+        let mut may_drop_set = revived.is_none() && !drops_branches;
         for (branch, from) in [(&name, &parent), (&parent, &name)] {
             let mut steps = Vec::new();
             for _ in 0..self.rng.gen_range(0..4) {
-                match self.rng.gen_range(0..20) {
+                match self.rng.gen_range(0..26) {
+                    0 if !drops_branches => {}
                     0 => {
                         steps.push(Ask::Drop {
                             name: branch.clone(),
@@ -662,6 +921,15 @@ impl Worker {
                             changes: many,
                         });
                     }
+                    20..=21 => {
+                        if std::mem::take(&mut may_drop_set) {
+                            steps.push(Ask::DropSet {
+                                branch: branch.clone(),
+                                set: self.set(),
+                            });
+                        }
+                    }
+                    22..=25 => steps.push(self.vectors_to_add(branch.clone(), 5)),
                     _ => {
                         let missing = self.rng.gen_bool(0.3).then(|| (self.key(), None));
                         let mut keys: Vec<_> = (0..5).map(|_| self.key()).collect();
@@ -729,6 +997,27 @@ impl Worker {
             });
         }
         Ok(())
+    }
+
+    /// Makes the same set in several branches, with other vectors. Returns its name.
+    fn add_new_set(&mut self, branches: &[&str]) -> Result<Option<String>, String> {
+        self.written += 1;
+        let set = format!("{}{NEW_SET}{}", prefix_of(self.number), self.written);
+        for branch in branches {
+            let added = (0..100).map(|number| Added {
+                element: format!("{number:03}").into(),
+                numbers: self.numbers(2),
+                attributes: None,
+            });
+            let ask = Ask::AddVectors {
+                branch: branch.to_string(),
+                set: set.clone(),
+                added: added.collect(),
+                unknown: 0,
+            };
+            self.change_vectors(ask, branch)?;
+        }
+        Ok(Some(set))
     }
 
     fn random_merge(&mut self, name: &str) -> Ask {
@@ -933,16 +1222,29 @@ impl Worker {
         after: Model,
         check: impl FnOnce(&Model, &mut Model, &Answer) -> Result<bool, String>,
     ) -> Checked {
+        self.write_in_steps(ask, None, after, check)
+    }
+
+    /// The same for a request that can stop, or be seen, in a state between.
+    fn write_in_steps(
+        &mut self,
+        ask: Ask,
+        between: Option<Model>,
+        after: Model,
+        check: impl FnOnce(&Model, &mut Model, &Answer) -> Result<bool, String>,
+    ) -> Checked {
         {
             let mut history = self.history.lock().unwrap();
             if !self.shared.backing_up.load(SeqCst) {
                 let old = history.len() - 1;
                 history.drain(..old);
             }
-            history.push(Moment {
-                is_pending: true,
-                ..moment(after.clone())
-            });
+            for model in between.iter().chain([&after]) {
+                history.push(Moment {
+                    is_pending: true,
+                    ..moment(model.clone())
+                });
+            }
         }
         match self.send(&ask) {
             Ok(answer) => {
@@ -950,8 +1252,14 @@ impl Worker {
                 let made = check(&self.model, &mut after, &answer)?;
                 let mut history = self.history.lock().unwrap();
                 let sent = history.pop().unwrap();
+                let between = between.and_then(|_| history.pop());
                 if made {
                     history.last_mut().unwrap().until = Some(Instant::now());
+                    history.extend(between.map(|between| Moment {
+                        until: Some(Instant::now()),
+                        is_pending: false,
+                        ..between
+                    }));
                     // With the versions that the answer told.
                     history.push(Moment {
                         model: after.clone(),
@@ -963,7 +1271,10 @@ impl Worker {
                 Ok(())
             }
             Err(Failure::NotSent) => self.recover(vec![self.model.clone()]),
-            Err(Failure::Unknown) => self.recover(vec![self.model.clone(), after]),
+            Err(Failure::Unknown) => {
+                let before = Some(self.model.clone());
+                self.recover(before.into_iter().chain(between).chain([after]).collect())
+            }
         }
     }
 

@@ -1,0 +1,501 @@
+//! Sets of vectors in the model. The server keeps them as ordinary records with reserved keys, and
+//! so does the model. So merges, refreshes and backups are compared in full, with what is left of
+//! sets that were dropped.
+//!
+//! A set that is made after a drop gets a random generation. Until the server has told it, the
+//! model uses a number that is too small for one.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use serde_json::Value as Json;
+
+use crate::api::{Answer, Hit, Item};
+use crate::model::{Bytes, Change, Model, Text, Values};
+
+/// The names of a worker's sets end with these.
+pub const SETS: [&str; 3] = ["a", "b", "c"];
+/// Random generations start here.
+const FIRST_RANDOM: u64 = 1 << 32;
+/// How far a score can be off, because the server rounds vectors to length 1.
+const TOLERANCE: f64 = 1e-5;
+
+#[derive(Debug, Clone)]
+pub struct Added {
+    pub element: Text,
+    pub numbers: Vec<f32>,
+    /// `None` keeps those that the element has.
+    pub attributes: Option<Text>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Target {
+    Element(Text),
+    Numbers(Vec<f32>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Query {
+    pub target: Target,
+    pub count: usize,
+    /// Finds only those whose attribute `n` is below this.
+    pub below: Option<u64>,
+    /// The lowest score.
+    pub min_score: Option<f64>,
+}
+
+/// Two numbers of different sets with the same name never mix, whatever a merge has left.
+pub struct Set {
+    name: String,
+    generation: u64,
+    pub dimensions: usize,
+}
+
+pub fn definition_key(set: &str) -> Text {
+    format!("\0s{set}").into()
+}
+
+fn all_vectors(set: &str) -> String {
+    format!("\0v{set}\0")
+}
+
+fn definition(generation: u64, dimensions: Option<usize>) -> Bytes {
+    let shape = dimensions.map_or(String::new(), |dimensions| {
+        format!(r#","shape":{{"dimensions":{dimensions},"distance":"cosine"}}"#)
+    });
+    format!(r#"{{"generation":{generation}{shape}}}"#).into()
+}
+
+fn parse_definition(value: &[u8]) -> Option<(u64, Option<usize>)> {
+    let json: Json = serde_json::from_slice(value).ok()?;
+    let dimensions = json["shape"]["dimensions"].as_u64();
+    Some((json["generation"].as_u64()?, dimensions.map(|d| d as usize)))
+}
+
+/// The name of the set, the generation, the rest of what the set was like, and the element.
+fn parse_vector_key(key: &str) -> Option<(&str, u64, &str, &str)> {
+    let (set, rest) = key.strip_prefix("\0v")?.split_once('\0')?;
+    let (shape, element) = rest.split_once('\0')?;
+    let (generation, shape) = shape.split_once(':')?;
+    Some((set, generation.parse().ok()?, shape, element))
+}
+
+pub fn bytes_of(numbers: &[f32]) -> Vec<u8> {
+    numbers.iter().flat_map(|n| n.to_le_bytes()).collect()
+}
+
+fn value_of(numbers: &[u8], attributes: &str) -> Bytes {
+    let mut value = b"VEC1".to_vec();
+    value.extend((numbers.len() as u32 / 4).to_le_bytes());
+    value.extend(numbers);
+    value.extend(attributes.as_bytes());
+    value.into()
+}
+
+/// The bytes of the numbers, and the attributes.
+fn split(value: &[u8]) -> (&[u8], &str) {
+    let count = u32::from_le_bytes(value[4..8].try_into().unwrap()) as usize;
+    let (numbers, attributes) = value[8..].split_at(count * 4);
+    (numbers, std::str::from_utf8(attributes).unwrap())
+}
+
+impl Set {
+    fn prefix(&self) -> String {
+        let (generation, dimensions) = (self.generation, self.dimensions);
+        let vectors = all_vectors(&self.name);
+        format!("{vectors}{generation}:{dimensions}:cosine\0")
+    }
+
+    fn key(&self, element: &str) -> Text {
+        (self.prefix() + element).into()
+    }
+
+    /// Names, numbers and attributes, in order.
+    fn elements<'a>(
+        &self,
+        values: &'a Values,
+    ) -> impl Iterator<Item = (Text, &'a [u8], &'a str)> + use<'a> {
+        let prefix = self.prefix();
+        values.starting_with(&prefix).map(move |(key, held)| {
+            let (numbers, attributes) = split(&held.value);
+            (key[prefix.len()..].into(), numbers, attributes)
+        })
+    }
+}
+
+/// `None` if there is no such set, or not any more.
+pub fn find(values: &Values, set: &str) -> Option<Set> {
+    let held = values.get(&definition_key(set))?;
+    let (generation, dimensions) = parse_definition(&held.value)?;
+    Some(Set {
+        name: set.to_string(),
+        generation,
+        dimensions: dimensions?,
+    })
+}
+
+/// Whether there ever was one, so that it has a definition.
+pub fn was_defined(values: &Values, set: &str) -> bool {
+    values.get(&definition_key(set)).is_some()
+}
+
+/// `unknown` stands for the generation if the set gets a random one.
+pub fn add(values: &mut Values, set: &str, added: &[Added], unknown: u64) -> Answer {
+    let dimensions = added[0].numbers.len();
+    let found = find(values, set).unwrap_or_else(|| {
+        let generation = if was_defined(values, set) { unknown } else { 1 };
+        let value = definition(generation, Some(dimensions));
+        values.set(&definition_key(set), Some(value));
+        Set {
+            name: set.to_string(),
+            generation,
+            dimensions,
+        }
+    });
+    if found.dimensions != dimensions {
+        return Answer::WrongDimensions;
+    }
+    let mut are_new = Vec::new();
+    for Added {
+        element,
+        numbers,
+        attributes,
+    } in added
+    {
+        let key = found.key(element);
+        let old = values.get(&key).map(|held| held.value.clone());
+        let kept = old.as_ref().map_or("", |old| split(old).1);
+        let value = value_of(&bytes_of(numbers), attributes.as_deref().unwrap_or(kept));
+        are_new.push(old.is_none());
+        values.set(&key, Some(value));
+    }
+    Answer::Flags(are_new)
+}
+
+pub fn remove(values: &mut Values, set: &str, element: &str) -> Answer {
+    let found = find(values, set);
+    let existed = found.is_some_and(|set| values.set(&set.key(element), None));
+    Answer::Flags(vec![existed])
+}
+
+pub fn set_attributes(values: &mut Values, set: &str, element: &str, attributes: &str) -> Answer {
+    let key = find(values, set).map(|set| set.key(element));
+    let held = key.as_ref().and_then(|key| values.get(key));
+    let value = held.map(|held| value_of(split(&held.value).0, attributes));
+    let exists = value.is_some();
+    if let (Some(key), Some(value)) = (key, value) {
+        values.set(&key, Some(value));
+    }
+    Answer::Flags(vec![exists])
+}
+
+/// The first step of a drop. The vectors are still there, but not in a set.
+pub fn drop_definition(values: &mut Values, set: &str) -> Answer {
+    let found = find(values, set);
+    if let Some(set) = &found {
+        let dropped = definition(set.generation, None);
+        values.set(&definition_key(&set.name), Some(dropped));
+    }
+    Answer::Flags(vec![found.is_some()])
+}
+
+/// What the second step of a drop deletes.
+pub fn left_over(values: &Values, set: &str) -> Vec<Text> {
+    if !was_defined(values, set) {
+        return Vec::new();
+    }
+    let current = find(values, set).map(|set| set.prefix());
+    values
+        .starting_with(&all_vectors(set))
+        .map(|(key, _)| key)
+        .filter(|key| {
+            current
+                .as_ref()
+                .is_none_or(|current| !key.starts_with(current))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether the set exists now with some of these vectors.
+pub fn are_in_set(values: &Values, set: &str, keys: &[Text]) -> bool {
+    let prefix = find(values, set).map(|set| set.prefix());
+    prefix.is_some_and(|prefix| keys.iter().any(|key| key.starts_with(&prefix)))
+}
+
+pub fn count(values: &Values, set: &str) -> usize {
+    find(values, set).map_or(0, |set| set.elements(values).count())
+}
+
+/// Elements from `start` on.
+pub fn names(values: &Values, set: &str, start: &str, count: usize) -> Vec<Text> {
+    let elements = find(values, set).into_iter();
+    let names = elements.flat_map(|set| set.elements(values).map(|(name, _, _)| name));
+    names.filter(|name| **name >= *start).take(count).collect()
+}
+
+/// The sets of a worker, in order.
+pub fn sets(values: &Values, prefix: &str) -> Vec<Text> {
+    let names = SETS.iter().map(|name| format!("{prefix}{name}"));
+    let names = names.filter(|name| find(values, name).is_some());
+    names.map(Text::from).collect()
+}
+
+/// From 1 for the same direction to 0 for the opposite one.
+fn score(a: &[f32], b: &[f32]) -> f64 {
+    let dot = |a: &[f32], b: &[f32]| -> f64 {
+        let products = a.iter().zip(b).map(|(a, b)| f64::from(*a) * f64::from(*b));
+        products.sum()
+    };
+    let lengths = (dot(a, a) * dot(b, b)).sqrt();
+    let cosine = if lengths == 0.0 {
+        0.0
+    } else {
+        dot(a, b) / lengths
+    };
+    (1.0 + cosine) / 2.0
+}
+
+fn numbers_of(bytes: &[u8]) -> Vec<f32> {
+    let (numbers, _) = bytes.as_chunks();
+    numbers.iter().map(|n| f32::from_le_bytes(*n)).collect()
+}
+
+/// Checks the answer to a search. Vectors whose scores differ by less than the rounding can come
+/// in any order.
+pub fn check_search(
+    values: &Values,
+    set: &str,
+    query: &Query,
+    answer: &Answer,
+) -> Result<(), String> {
+    let same = |expected: Answer| match *answer == expected {
+        true => Ok(()),
+        false => Err(format!("got {answer:.300?}, expected {expected:?}")),
+    };
+    let Some(set) = find(values, set) else {
+        return same(Answer::Hits(Vec::new()));
+    };
+    let target = match &query.target {
+        Target::Numbers(numbers) => numbers.clone(),
+        Target::Element(element) => match values.get(&set.key(element)) {
+            Some(held) => numbers_of(split(&held.value).0),
+            None => return same(Answer::NoElement),
+        },
+    };
+    if target.len() != set.dimensions {
+        return same(Answer::WrongDimensions);
+    }
+    let Answer::Hits(hits) = answer else {
+        return Err(format!("got {answer:?}, expected vectors"));
+    };
+    let mut expected: BTreeMap<Text, (f64, &str)> = set
+        .elements(values)
+        .filter(|(_, _, attributes)| {
+            query.below.is_none_or(|below| {
+                let json = serde_json::from_str::<Json>(attributes).unwrap_or_default();
+                json["n"].as_u64().is_some_and(|n| n < below)
+            })
+        })
+        .map(|(name, numbers, attributes)| {
+            (name, (score(&target, &numbers_of(numbers)), attributes))
+        })
+        .collect();
+    let least = query.min_score.unwrap_or(-1.0);
+    let mut last: Option<(f64, &Text)> = None;
+    for Hit {
+        element,
+        score,
+        attributes,
+    } in hits
+    {
+        let found: f64 = score.parse().map_err(|_| format!("the score {score}"))?;
+        // Taken out, so finding it twice is an error too.
+        let Some((right, right_attributes)) = expected.remove(element) else {
+            return Err(format!("found {element:?}, which should not be there"));
+        };
+        if (found - right).abs() > TOLERANCE || right < least - TOLERANCE {
+            return Err(format!(
+                "{element:?} has the score {found}, expected {right}, at least {least}"
+            ));
+        }
+        if attributes.as_deref().unwrap_or("") != right_attributes {
+            return Err(format!(
+                "{element:?} has {attributes:?}, expected {right_attributes:?}"
+            ));
+        }
+        let in_order = last.is_none_or(|(score, name)| match score.total_cmp(&found) {
+            Ordering::Greater => true,
+            Ordering::Equal => name < element,
+            Ordering::Less => false,
+        });
+        if !in_order {
+            return Err(format!("{element:?} is not in order"));
+        }
+        last = Some((found, element));
+    }
+    if hits.len() > query.count {
+        return Err(format!("found {}, which are too many", hits.len()));
+    }
+    // All others are worse than the last one, or not good enough.
+    let worst = match last {
+        Some((score, _)) if hits.len() == query.count => score.max(least),
+        _ => least,
+    };
+    let missing = expected.iter().find(|(_, (s, _))| *s > worst + TOLERANCE);
+    match missing {
+        Some((name, (score, _))) => Err(format!("{name:?} with the score {score} is missing")),
+        None => Ok(()),
+    }
+}
+
+// What the lists of changes and conflicts show instead of the records.
+
+pub fn shown_set(set: &str) -> Text {
+    format!("set {set}").into()
+}
+
+pub fn shown_vector(set: &str, element: &str) -> Text {
+    format!("vector {element:?} in {set}").into()
+}
+
+pub fn shown_shape(dimensions: usize) -> Bytes {
+    format!("cosine, {dimensions}").into()
+}
+
+pub fn shown_element(numbers: &[u8], attributes: Option<&str>) -> Bytes {
+    let mut shown = numbers.to_vec();
+    shown.extend(format!("{attributes:?}").as_bytes());
+    shown.into()
+}
+
+pub fn shown_key(key: &Text) -> Text {
+    match (key.strip_prefix("\0s"), parse_vector_key(key)) {
+        (Some(set), _) => shown_set(set),
+        (_, Some((set, _, _, element))) => shown_vector(set, element),
+        _ => key.clone(),
+    }
+}
+
+pub fn shown_value(key: &str, value: Option<Bytes>) -> Option<Bytes> {
+    let value = value?;
+    if key.starts_with("\0s") {
+        let (_, dimensions) = parse_definition(&value)?;
+        return dimensions.map(shown_shape);
+    }
+    if key.starts_with("\0v") {
+        let (numbers, attributes) = split(&value);
+        let attributes = Some(attributes).filter(|text| !text.is_empty());
+        return Some(shown_element(numbers, attributes));
+    }
+    Some(value)
+}
+
+pub fn shown_change(change: Change) -> Change {
+    let shown = |value| shown_value(&change.key, value);
+    Change {
+        before: shown(change.before),
+        after: shown(change.after),
+        key: shown_key(&change.key),
+    }
+}
+
+// Generations that only the server knows at first.
+
+/// The record with another generation, if it has this one.
+fn with_generation(key: &Text, value: &Bytes, from: u64, to: u64) -> Option<(Text, Bytes)> {
+    if key.starts_with("\0s") {
+        let (generation, dimensions) = parse_definition(value)?;
+        return (generation == from).then(|| (key.clone(), definition(to, dimensions)));
+    }
+    let (set, generation, shape, element) = parse_vector_key(key)?;
+    let renamed = || format!("{}{to}:{shape}\0{element}", all_vectors(set)).into();
+    (generation == from).then(|| (renamed(), value.clone()))
+}
+
+/// The generation in a record, if it has one.
+fn generation(key: &str, value: &[u8]) -> Option<u64> {
+    match key.starts_with("\0s") {
+        true => Some(parse_definition(value)?.0),
+        false => Some(parse_vector_key(key)?.1),
+    }
+}
+
+impl Model {
+    /// Finds out the unknown generations from the reserved records of some branches. If one can't
+    /// be found, the model won't match what the server has.
+    pub fn learn(&mut self, found: &BTreeMap<String, Vec<Item>>) -> Result<(), String> {
+        for unknown in std::mem::take(&mut self.unknown) {
+            let Some(real) = self.look_up(unknown, found) else {
+                // It can also be gone, with its branch.
+                if self.has_generation(unknown) {
+                    self.unknown.push(unknown);
+                }
+                continue;
+            };
+            if real < FIRST_RANDOM {
+                return Err(format!("the new generation {real} isn't a random one"));
+            }
+            if self.has_generation(real) {
+                return Err(format!("the generation {real} is not a new one"));
+            }
+            let names: Vec<_> = self.branches.keys().cloned().collect();
+            for name in names {
+                let branch = &mut self.branches[&name];
+                for values in [&mut branch.values, &mut branch.base] {
+                    let records = values.starting_with("\0");
+                    let renamed: Vec<_> = records
+                        .filter_map(|(key, held)| {
+                            let renamed = with_generation(key, &held.value, unknown, real)?;
+                            Some((key.clone(), renamed, held.version.clone()))
+                        })
+                        .collect();
+                    for (old, (key, value), version) in renamed {
+                        values.set(&old, None);
+                        values.set(&key, Some(value));
+                        if let Some(version) = version {
+                            values.check_version(&key, Some(&version))?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn has_generation(&self, wanted: u64) -> bool {
+        self.branches.values().any(|branch| {
+            let records = branch.values.starting_with("\0");
+            let mut records = records.chain(branch.base.starting_with("\0"));
+            records.any(|(key, held)| generation(key, &held.value) == Some(wanted))
+        })
+    }
+
+    fn look_up(&self, unknown: u64, found: &BTreeMap<String, Vec<Item>>) -> Option<u64> {
+        let mut candidates = Vec::new();
+        for (name, items) in found {
+            let Some(branch) = self.branches.get(name) else {
+                continue;
+            };
+            let items: BTreeMap<&str, &Bytes> = items.iter().map(|i| (&*i.key, &i.value)).collect();
+            for (key, held) in branch.values.starting_with("\0") {
+                if generation(key, &held.value) != Some(unknown) {
+                    continue;
+                }
+                if key.starts_with("\0s") {
+                    // This is certain.
+                    return generation(key, items.get(&**key)?);
+                }
+                // Only a leftover shows it: the same vector in a set that the model doesn't know.
+                let (set, _, shape, element) = parse_vector_key(key)?;
+                candidates.extend(items.iter().filter_map(|(key, value)| {
+                    let (of, generation, like, name) = parse_vector_key(key)?;
+                    let fits = (of, like, name) == (set, shape, element) && **value == held.value;
+                    let is_known = branch.values.get(key).is_some();
+                    (fits && !is_known).then_some(generation)
+                }));
+            }
+        }
+        candidates.first().copied()
+    }
+}

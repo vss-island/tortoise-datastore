@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Write};
 
 use crate::model::{Bytes, Change, Conflict, OnConflict, Text};
+use crate::vectors::{Added, Query};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
@@ -71,12 +72,67 @@ pub enum Ask {
     },
     Branches,
     Backup,
+    /// Adds vectors to a set, or replaces them, all at once.
+    AddVectors {
+        branch: String,
+        set: String,
+        added: Vec<Added>,
+        /// Not for the server. See `vectors`.
+        unknown: u64,
+    },
+    RemoveVector {
+        branch: String,
+        set: String,
+        element: Text,
+    },
+    SetAttributes {
+        branch: String,
+        set: String,
+        element: Text,
+        attributes: Text,
+    },
+    DropSet {
+        branch: String,
+        set: String,
+    },
+    Search {
+        branch: String,
+        set: String,
+        query: Query,
+    },
+    CountVectors {
+        branch: String,
+        set: String,
+    },
+    /// The names of elements, from one on.
+    Elements {
+        branch: String,
+        set: String,
+        start: Text,
+        count: usize,
+    },
+    /// The names of sets, from one on.
+    Sets {
+        branch: String,
+        start: String,
+        limit: usize,
+    },
 }
 
 impl Ask {
     pub fn is_write(&self) -> bool {
         use Ask::*;
-        !matches!(self, Get { .. } | Scan { .. } | Changes { .. } | Branches)
+        !matches!(
+            self,
+            Get { .. }
+                | Scan { .. }
+                | Changes { .. }
+                | Branches
+                | Search { .. }
+                | CountVectors { .. }
+                | Elements { .. }
+                | Sets { .. }
+        )
     }
 }
 
@@ -85,6 +141,14 @@ pub struct Item {
     pub key: Text,
     pub value: Bytes,
     pub version: Text,
+}
+
+/// A vector that a search found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    pub element: Text,
+    pub score: Text,
+    pub attributes: Option<Text>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +172,14 @@ pub enum Answer {
     Branches(BTreeMap<String, Option<String>>),
     /// The name of its folder.
     Backup(String),
+    /// For each vector whether it is new, or whether there was such a vector or set.
+    Flags(Vec<bool>),
+    Hits(Vec<Hit>),
+    Count(usize),
+    Names(Vec<Text>),
+    /// The vector has more or fewer numbers than those of the set.
+    WrongDimensions,
+    NoElement,
     NoKey,
     NoBranch,
     NoParent,
