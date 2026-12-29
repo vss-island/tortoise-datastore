@@ -22,6 +22,10 @@ use crate::datastore::Record;
 use crate::error::DatastoreError;
 use crate::Result;
 
+/// How many parts of data files are in memory for a search, besides those that stay there anyway.
+/// Enough to keep all cores busy while they are read.
+const PARTS_AT_ONCE: usize = 64;
+
 /// What to look for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Nearest {
@@ -343,9 +347,26 @@ impl Sources<'_> {
         }
         let (start, end) = key_range(Some(prefix.to_string()), None, None);
         // The newest first, because fewer of those are outdated.
-        for (source, file) in self.files.iter().enumerate().rev() {
-            for part in file.table().parts(start.clone(), end.clone()) {
-                each_in(&*part?, source)?;
+        let places: Vec<_> = (self.files.iter().enumerate().rev())
+            .flat_map(|(source, file)| {
+                let places = file.table().parts(&start, &end).into_iter();
+                places.map(move |place| (source, file.table(), place))
+            })
+            .collect();
+        for places in places.chunks(PARTS_AT_ONCE) {
+            let Some((_, table, _)) = places.first() else {
+                break;
+            };
+            let ids: Vec<_> = (places.iter())
+                .map(|(_, table, place)| (table.id, place.part))
+                .collect();
+            let load = |index: usize, is_compact| {
+                let (_, table, place) = &places[index];
+                table.read_part(place, is_compact)
+            };
+            let parts = table.part_cache().get_all(&ids, load, stop)?;
+            for ((source, ..), part) in places.iter().zip(&parts) {
+                each_in(part, *source)?;
             }
         }
         Ok(())

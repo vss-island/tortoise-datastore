@@ -16,7 +16,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
@@ -124,6 +124,12 @@ impl Bloom {
         self.positions(key)
             .all(|(byte, mask)| self.bits[byte] & mask != 0)
     }
+}
+
+/// A part of a file, and which blocks it has.
+pub struct PartPlace {
+    pub part: u64,
+    blocks: Range<usize>,
 }
 
 struct BlockHandle {
@@ -520,28 +526,22 @@ impl Table {
         self.block_for(key).map(|block| self.part_of(block))
     }
 
-    /// All parts with keys between the bounds. They can also hold other keys.
-    pub fn parts(
-        &self,
-        start: Bound<String>,
-        end: Bound<String>,
-    ) -> impl Iterator<Item = Result<Arc<Part>>> + '_ {
-        let mut block = match &start {
+    /// Where all parts are that have keys between the bounds. They can also have other keys.
+    pub fn parts(&self, start: &Bound<String>, end: &Bound<String>) -> Vec<PartPlace> {
+        let mut block = match start {
             Bound::Included(key) | Bound::Excluded(key) if *key > self.last_key => {
                 self.blocks.len()
             }
             Bound::Included(key) | Bound::Excluded(key) => self.block_for(key).unwrap_or(0),
             Bound::Unbounded => 0,
         };
-        let end = match &end {
+        let end = match end {
             Bound::Included(end) => self.blocks.partition_point(|b| b.first_key <= *end),
             Bound::Excluded(end) => self.blocks.partition_point(|b| b.first_key < *end),
             Bound::Unbounded => self.blocks.len(),
         };
-        std::iter::from_fn(move || {
-            if block >= end {
-                return None;
-            }
+        let mut places = Vec::new();
+        while block < end {
             let part = self.part_of(block);
             // All but the last block have at least BLOCK_SIZE bytes, so the part begins and ends
             // close by. Looking there is much faster than looking through a large file.
@@ -553,21 +553,25 @@ impl Table {
             };
             let blocks = first(part)..first(part + 1);
             block = blocks.end;
-            Some(self.part_cache().get((self.id, part), |keep| {
-                // One block at a time, because large values are only needed for a moment.
-                let records = blocks.flat_map(|index| {
-                    let (records, error) = match self.read_block(index) {
-                        Ok(records) => (records, None),
-                        Err(error) => (Vec::new(), Some(Err(error))),
-                    };
-                    records.into_iter().map(Ok).chain(error)
-                });
-                match keep {
-                    true => Part::compact(records),
-                    false => Part::exact(records),
-                }
-            }))
-        })
+            places.push(PartPlace { part, blocks });
+        }
+        places
+    }
+
+    /// Reads a part from the file.
+    pub fn read_part(&self, place: &PartPlace, is_compact: bool) -> Result<Part> {
+        // One block at a time, because large values are only needed for a moment.
+        let records = place.blocks.clone().flat_map(|index| {
+            let (records, error) = match self.read_block(index) {
+                Ok(records) => (records, None),
+                Err(error) => (Vec::new(), Some(Err(error))),
+            };
+            records.into_iter().map(Ok).chain(error)
+        });
+        match is_compact {
+            true => Part::compact(records),
+            false => Part::exact(records),
+        }
     }
 
     /// Streams records from `start` to the end of the file, a block at a time.

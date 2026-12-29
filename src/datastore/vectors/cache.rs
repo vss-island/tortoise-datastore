@@ -2,21 +2,27 @@
 //!
 //! Data files never change and branches share them, so a part serves all branches.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use super::code::{code_len, Fit, Turn};
+use super::code::{self, code_len, Fit};
 use super::vector::{add_direction, split, NUMBER_LEN};
 use crate::datastore::ids::FileId;
 use crate::datastore::{Record, Value};
+use crate::error::DatastoreError;
 use crate::Result;
 
 /// Parts that no search has used for this long make room for others. Less would let searches
 /// through more vectors than there is room for push out each other's parts for nothing.
 const IDLE: Duration = Duration::from_secs(60);
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
+/// Starting threads takes longer than reading this many parts.
+const MAX_ALONE: usize = 2;
+/// How often a search that waits looks whether it should stop.
+const STOP_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Directions with more numbers than this are kept as codes. For shorter ones that saves little,
 /// and more of them would have to be compared exactly, because their estimates are worse.
@@ -104,7 +110,7 @@ impl Part {
         &mut self,
         value: &Value,
         max_exact: usize,
-        turn: &mut Option<(usize, Turn)>,
+        turn: &mut Option<(usize, code::Turn)>,
     ) -> Option<Place> {
         let (numbers, attributes) = split(value)?;
         let dimensions = numbers.len() / NUMBER_LEN;
@@ -116,7 +122,7 @@ impl Part {
             let mut direction = Vec::with_capacity(dimensions);
             add_direction(numbers, &mut direction)?;
             if turn.as_ref().is_none_or(|(of, _)| *of != dimensions) {
-                *turn = Some((dimensions, Turn::new(dimensions)));
+                *turn = Some((dimensions, code::Turn::new(dimensions)));
             }
             let (_, turn) = turn.as_ref().expect("it was just set");
             let start = self.codes.len();
@@ -177,12 +183,60 @@ impl Part {
 }
 
 /// The number of a data file and of a part in it.
-type PartId = (FileId, u64);
+pub type PartId = (FileId, u64);
+
+/// Lets searches do something one at a time, in the order in which they came. With a lock, the one
+/// that just had it would mostly get it again.
+#[derive(Default)]
+struct Turns {
+    /// The first one has its turn.
+    waiting: Mutex<VecDeque<u64>>,
+    next: Condvar,
+    count: AtomicU64,
+}
+
+/// Ends when it is dropped, also if it hasn't started yet.
+struct Turn<'a> {
+    turns: &'a Turns,
+    number: u64,
+}
+
+impl Turns {
+    fn wait(&self, stop: &AtomicBool) -> Result<Turn<'_>> {
+        let number = self.count.fetch_add(1, Relaxed);
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.push_back(number);
+        let turn = Turn {
+            turns: self,
+            number,
+        };
+        while waiting.front() != Some(&number) {
+            if stop.load(Relaxed) {
+                // The end of the turn needs the lock.
+                drop(waiting);
+                drop(turn);
+                return Err(DatastoreError::Stopped);
+            }
+            waiting = self.next.wait_timeout(waiting, STOP_INTERVAL).unwrap().0;
+        }
+        Ok(turn)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self.turns.waiting.lock().unwrap();
+        waiting.retain(|number| *number != self.number);
+        self.turns.next.notify_all();
+    }
+}
 
 /// The parts of data files that are kept in memory.
 pub struct PartCache {
     max_bytes: usize,
     state: Mutex<Cached>,
+    /// For reading many parts on all cores.
+    turns: Turns,
     loads: AtomicU64,
 }
 
@@ -197,6 +251,12 @@ struct Cached {
 }
 
 impl Cached {
+    fn find(&mut self, id: &PartId) -> Option<Arc<Part>> {
+        let (part, used) = self.parts.get_mut(id)?;
+        *used = Instant::now();
+        Some(part.clone())
+    }
+
     fn remove_if(&mut self, remove: impl Fn(&PartId, Instant) -> bool) {
         let count = self.parts.len();
         let bytes = &mut self.bytes;
@@ -228,20 +288,72 @@ impl PartCache {
         PartCache {
             max_bytes,
             state: Mutex::default(),
+            turns: Turns::default(),
             loads: AtomicU64::new(0),
         }
     }
 
     pub fn find(&self, id: PartId) -> Option<Arc<Part>> {
-        let mut state = self.state.lock().unwrap();
-        let (part, used) = state.parts.get_mut(&id)?;
-        *used = Instant::now();
-        Some(part.clone())
+        self.state.lock().unwrap().find(&id)
+    }
+
+    /// The parts, like `get` for each of them. Reads them on all cores if many are missing.
+    ///
+    /// Only one search at a time does so, because more wouldn't be faster, and because several
+    /// searches in the same set would all read the same. Others get their turn after each call,
+    /// so ask for a large set in several calls.
+    pub fn get_all(
+        &self,
+        ids: &[PartId],
+        load: impl Fn(usize, bool) -> Result<Part> + Sync,
+        stop: &AtomicBool,
+    ) -> Result<Vec<Arc<Part>>> {
+        let found: Vec<_> = {
+            let mut state = self.state.lock().unwrap();
+            ids.iter().filter_map(|id| state.find(id)).collect()
+        };
+        let missing = ids.len() - found.len();
+        if missing == 0 {
+            return Ok(found);
+        }
+        let get = |index: usize| match stop.load(Relaxed) {
+            true => Err(DatastoreError::Stopped),
+            false => self.get(ids[index], |keep| load(index, keep)),
+        };
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        if missing <= MAX_ALONE || cores == 1 {
+            return (0..ids.len()).map(get).collect();
+        }
+        let _turn = self.turns.wait(stop)?;
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut found = Vec::new();
+            loop {
+                let index = next.fetch_add(1, Relaxed);
+                if index >= ids.len() {
+                    return found;
+                }
+                found.push((index, get(index)));
+            }
+        };
+        let mut found = thread::scope(|scope| {
+            // If there can't be more threads, this one does it all.
+            let others: Vec<_> = (1..cores.min(missing))
+                .map_while(|_| thread::Builder::new().spawn_scoped(scope, work).ok())
+                .collect();
+            let mut found = work();
+            for other in others {
+                found.extend(other.join().expect("reading a part doesn't panic"));
+            }
+            found
+        });
+        found.sort_unstable_by_key(|(index, _)| *index);
+        found.into_iter().map(|(_, part)| part).collect()
     }
 
     /// The part, which `load` reads if it isn't in memory. That is told whether the part may be
     /// kept, so should be small.
-    pub fn get(&self, id: PartId, load: impl FnOnce(bool) -> Result<Part>) -> Result<Arc<Part>> {
+    fn get(&self, id: PartId, load: impl FnOnce(bool) -> Result<Part>) -> Result<Arc<Part>> {
         if let Some(part) = self.find(id) {
             return Ok(part);
         }
@@ -278,5 +390,116 @@ impl PartCache {
     /// How many parts were read from disk so far.
     pub fn loads(&self) -> u64 {
         self.loads.load(Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(count: u64) -> Vec<PartId> {
+        (0..count).map(|part| (FileId::new(1), part)).collect()
+    }
+
+    /// Its only record tells which part it is.
+    fn part(index: usize) -> Result<Part> {
+        let record = Record {
+            key: index.to_string(),
+            value: None,
+            timestamp: index as u128,
+        };
+        Part::compact(std::iter::once(Ok(record)))
+    }
+
+    #[test]
+    fn parts_come_in_order_and_are_read_once_by_several_searches() {
+        let (cache, ids) = (PartCache::new(1_000_000), ids(100));
+        let never = AtomicBool::new(false);
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let load = |index, _| {
+                        thread::sleep(Duration::from_micros(100));
+                        part(index)
+                    };
+                    let parts = cache.get_all(&ids, load, &never).unwrap();
+                    assert_eq!(parts.len(), 100);
+                    for (index, part) in parts.iter().enumerate() {
+                        assert_eq!(part.timestamp(&index.to_string()), Some(index as u128));
+                    }
+                });
+            }
+        });
+        if thread::available_parallelism().unwrap().get() > 1 {
+            assert_eq!(cache.loads(), 100);
+        }
+    }
+
+    #[test]
+    fn errors_and_stops_end_the_search_and_let_others_go_on() {
+        let (cache, ids) = (PartCache::new(1_000_000), ids(100));
+        let (stop, never) = (AtomicBool::new(false), AtomicBool::new(false));
+        let fails = |index, _| match index {
+            50 => Err(DatastoreError::UnknownSet),
+            _ => part(index),
+        };
+        assert!(cache.get_all(&ids, fails, &stop).is_err());
+        let stops = |index, _| {
+            stop.store(true, Relaxed);
+            part(index)
+        };
+        cache.forget(FileId::new(1));
+        assert!(cache.get_all(&ids, stops, &stop).is_err());
+        assert!(cache.loads() < 150, "it goes on after it was stopped");
+        // Also while it waits.
+        let turn = cache.turns.wait(&never).unwrap();
+        cache.forget(FileId::new(1));
+        assert!(cache.get_all(&ids, |i, _| part(i), &stop).is_err());
+        drop(turn);
+        stop.store(false, Relaxed);
+        assert_eq!(
+            cache.get_all(&ids, |i, _| part(i), &stop).unwrap().len(),
+            100
+        );
+    }
+
+    #[test]
+    fn a_small_search_need_not_wait_for_all_of_a_large_one() {
+        let cache = PartCache::new(1_000_000);
+        let (never, large_is_done) = (AtomicBool::new(false), AtomicBool::new(false));
+        let load = |index, _| {
+            thread::sleep(Duration::from_millis(1));
+            part(index)
+        };
+        let started = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for ids in ids(4000).chunks(20) {
+                    cache.get_all(ids, load, &never).unwrap();
+                    started.store(true, Relaxed);
+                }
+                large_is_done.store(true, Relaxed);
+            });
+            while !started.load(Relaxed) {
+                thread::yield_now();
+            }
+            let small: Vec<_> = (0..10).map(|part| (FileId::new(2), part)).collect();
+            cache.get_all(&small, load, &never).unwrap();
+            assert!(!large_is_done.load(Relaxed));
+        });
+    }
+
+    #[test]
+    fn what_does_not_fit_is_not_kept() {
+        let one = part(1).unwrap().bytes();
+        let (cache, ids) = (PartCache::new(one * 10), ids(100));
+        let never = AtomicBool::new(false);
+        for _ in 0..3 {
+            let parts = cache.get_all(&ids, |i, _| part(i), &never).unwrap();
+            assert_eq!(parts.len(), 100);
+            assert!(cache.bytes() <= one * 10 && cache.bytes() > one * 5);
+        }
+        cache.forget(FileId::new(1));
+        assert_eq!(cache.bytes(), 0);
     }
 }
