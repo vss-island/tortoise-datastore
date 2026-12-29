@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod client;
@@ -30,6 +31,8 @@ struct Server {
     address: String,
     resp_address: String,
     dir: TempDir,
+    /// What it has logged since it listens.
+    log: Arc<Mutex<Vec<String>>>,
 }
 
 impl Server {
@@ -50,12 +53,18 @@ impl Server {
         let address = address_after("://");
         let resp_address = address_after("://");
         // Keeps reading, else the server could not log any more.
-        std::thread::spawn(move || log.for_each(drop));
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let keep = kept.clone();
+        std::thread::spawn(move || {
+            log.map_while(Result::ok)
+                .for_each(|line| keep.lock().unwrap().push(line))
+        });
         Server {
             process,
             address,
             resp_address,
             dir,
+            log: kept,
         }
     }
 
@@ -244,6 +253,7 @@ fn stops_even_if_nobody_reads_its_output() {
         address: String::new(),
         resp_address: String::new(),
         dir,
+        log: Arc::default(),
     };
     server.signal("-TERM");
     assert!(server.wait());
@@ -558,5 +568,120 @@ fn a_server_that_is_stopped_passes_on_every_confirmed_write() {
             let value: i32 = value.split("\r\n").nth(1).unwrap().parse().unwrap();
             assert!(value >= confirmed - 1, "{value} of {confirmed}");
         }
+    }
+}
+
+/// The other server keeps only so much for a copy that doesn't read. After that, the copy has to
+/// get the saved state and the files again.
+#[test]
+fn a_copy_that_was_too_slow_starts_over() {
+    let admin = [("TORTOISE_ADMIN_TOKEN", ADMIN)];
+    let leader = Server::start(&admin);
+    let address = format!("redis://{}", leader.resp_address);
+    let copy = Server::start(&[admin[0], ("TORTOISE_FOLLOW", &address)]);
+    let log_in: &[&str] = &["AUTH", ADMIN];
+    let made = leader.commands(&[
+        log_in,
+        &["SET", "a", "old"],
+        &["BRANCH.CREATE", "gone"],
+        &["TOKEN.CREATE", "gone", "WRITE"],
+    ]);
+    let token = |made: &str| {
+        let mut lines = made.split("\r\n");
+        lines
+            .find(|l| l.starts_with("tortoise_"))
+            .unwrap()
+            .to_string()
+    };
+    let old_token = token(&made);
+    wait_for(&copy, &[log_in, &["GET", "a"]], |answer| {
+        answer.contains("old")
+    });
+
+    copy.signal("-STOP");
+    // More than what is kept for a copy and what the operating system takes, and again and again
+    // the same keys, so that files which the copy has are replaced meanwhile.
+    let value = "x".repeat(4_000_000);
+    for round in 0..15 {
+        let value = format!("{round}{value}");
+        let set = |key| ["SET", key, &value];
+        let answers = leader.commands(&[log_in, &set("k0"), &set("k1"), &set("k2"), &set("k3")]);
+        assert_eq!(answers.matches("+OK").count(), 6);
+    }
+    // A branch with the same name, whose token must not be that of the one before.
+    let made = leader.commands(&[
+        log_in,
+        &["BRANCH.DROP", "gone"],
+        &["BRANCH.CREATE", "gone"],
+        &["TOKEN.CREATE", "gone", "READ"],
+        &["SET", "a", "new"],
+    ]);
+    let new_token = token(&made);
+    copy.signal("-CONT");
+
+    wait_for(&copy, &[log_in, &["GET", "a"]], |answer| {
+        answer.contains("new")
+    });
+    for key in ["k0", "k1", "k2", "k3"] {
+        let get: &[&[&str]] = &[log_in, &["GET", key]];
+        assert!(leader.commands(get) == copy.commands(get), "{key}");
+    }
+    assert!(copy.commands(&[&["AUTH", &new_token]]).starts_with("+OK"));
+    let refused = copy.commands(&[&["AUTH", &old_token]]);
+    assert!(refused.starts_with("-WRONGPASS"), "{refused}");
+    let log = copy.log.lock().unwrap().join("\n");
+    assert_eq!(log.matches("Now a copy of").count(), 2, "{log}");
+    // Everything goes on as before.
+    leader.commands(&[log_in, &["SET", "a", "newest"]]);
+    wait_for(&copy, &[log_in, &["GET", "a"]], |answer| {
+        answer.contains("newest")
+    });
+}
+
+/// A copy with a wrong setting gets nothing, says why, and goes on with what it has.
+#[test]
+fn a_copy_needs_the_right_token_and_certificate() {
+    let (dir, other_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (cert, key) = certificate(dir.path());
+    let (other_cert, _) = certificate(other_dir.path());
+    let leader = Server::start(&[
+        ("TORTOISE_ADMIN_TOKEN", ADMIN),
+        ("TORTOISE_TLS_CERT", &cert),
+        ("TORTOISE_TLS_KEY", &key),
+    ]);
+    let port = leader.resp_address.rsplit_once(':').unwrap().1;
+    let address = format!("rediss://localhost:{port}");
+    let by_number = format!("rediss://127.0.0.1:{port}");
+    let plain = format!("redis://localhost:{port}");
+    let wrong = "another-admin-token-for-tests";
+    for (address, ca, token, reason) in [
+        (&address, &cert, wrong, "WRONGPASS"),
+        (&address, &other_cert, ADMIN, "certificate verify failed"),
+        // The certificate is only for the name.
+        (&by_number, &cert, ADMIN, "certificate verify failed"),
+        (&plain, &cert, ADMIN, "trying again"),
+    ] {
+        let mut settings = vec![
+            ("TORTOISE_ADMIN_TOKEN", ADMIN),
+            ("TORTOISE_FOLLOW", address.as_str()),
+            ("TORTOISE_FOLLOW_TOKEN", token),
+        ];
+        if address.starts_with("rediss") {
+            settings.push(("TORTOISE_FOLLOW_CA", ca));
+        }
+        let copy = Server::start(&settings);
+        let start = Instant::now();
+        loop {
+            let log = copy.log.lock().unwrap().join("\n");
+            if log.contains(reason) {
+                assert!(!log.contains(token), "the token is in the log: {log}");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "{reason}: {log}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let answers = copy.commands(&[&["AUTH", ADMIN], &["PING"], &["INFO"]]);
+        assert!(answers.contains("+PONG"));
+        assert!(answers.contains("master_link_status:down"), "{answers}");
     }
 }
