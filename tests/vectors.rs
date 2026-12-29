@@ -167,6 +167,50 @@ async fn similar_vectors_can_be_kept_out() {
 }
 
 #[tokio::test]
+async fn sets_can_compare_by_dot_product_and_distance() {
+    let server = Server::start(None).await;
+    let mut a = server.connect().await;
+    a.expect(&["VEC.CREATE", "e", "2", "DISTANCE", "euclidean"], "1")
+        .await;
+    a.expect(&["VEC.CREATE", "e", "2", "DISTANCE", "EUCLIDEAN"], "0")
+        .await;
+    let info = "[quant-type f32 distance-metric euclidean vector-dim 2 size 0]";
+    a.expect(&["VINFO", "e"], info).await;
+    a.expect(&["VSIM", "e", "VALUES", "2", "0", "0"], "[]")
+        .await;
+    for other in [
+        &["VEC.CREATE", "e", "2"][..],
+        &["VEC.CREATE", "e", "3", "DISTANCE", "EUCLIDEAN"],
+        &["VEC.CREATE", "new", "0"],
+        &["VEC.CREATE", "new", "2", "DISTANCE", "L1"],
+        &["VEC.CREATE", "new", "2", "DOT"],
+    ] {
+        a.send(&client::command(other)).await;
+        let answer = a.read().await;
+        assert!(answer.starts_with("-ERR"), "{other:?} {answer}");
+    }
+    a.expect(&["VEC.CREATE", "d", "2", "DISTANCE", "DOT"], "1")
+        .await;
+    a.expect(&["VEC.CREATE", "c", "2"], "1").await;
+    for set in ["e", "d", "c"] {
+        a.expect(&["VADD", set, "VALUES", "2", "3", "4", "long"], "1")
+            .await;
+        a.expect(&["VADD", set, "VALUES", "2", "1", "0", "short"], "1")
+            .await;
+    }
+    let search = |set, x| ["VSIM", set, "VALUES", "2", x, "0", "WITHSCORES"];
+    a.expect(&search("e", "0"), "[short 1 long 5]").await;
+    a.expect(&search("d", "2"), "[long 6 short 2]").await;
+    a.expect(&search("c", "2")[..6], "[short long]").await;
+    let near = ["VSIM", "e", "VALUES", "2", "0", "0", "EPSILON", "4"];
+    a.expect(&near, "[short]").await;
+    let near = ["VSIM", "d", "VALUES", "2", "0", "0", "EPSILON", "4"];
+    a.send(&client::command(&near)).await;
+    let answer = a.read().await;
+    assert!(answer.starts_with("-ERR EPSILON"), "{answer}");
+}
+
+#[tokio::test]
 async fn vectors_have_branches_transactions_and_conflicts() {
     let server = Server::start(None).await;
     let mut main = server.connect().await;
@@ -411,6 +455,8 @@ fn elements(branch: &Branch, set: &VectorSet) -> BTreeMap<String, Element> {
     }
 }
 
+const DISTANCES: [Distance; 3] = [Distance::Cosine, Distance::Dot, Distance::Euclidean];
+
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
     let dot = |a: &[f32], b: &[f32]| -> f64 {
         let products = a.iter().zip(b).map(|(a, b)| f64::from(*a) * f64::from(*b));
@@ -423,6 +469,28 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     dot(a, b) / lengths
 }
 
+/// What a search has to find, written as simply as possible.
+fn score(set: &VectorSet, a: &[f32], b: &[f32]) -> f64 {
+    let pairs = || a.iter().zip(b).map(|(a, b)| (f64::from(*a), f64::from(*b)));
+    match set.shape.distance {
+        Distance::Cosine => cosine(a, b),
+        Distance::Dot => pairs().map(|(a, b)| a * b).sum(),
+        Distance::Euclidean => {
+            let square: f64 = pairs().map(|(a, b)| (a - b).powi(2)).sum();
+            -square.sqrt()
+        }
+    }
+}
+
+/// Only the cosine is rounded more than an f64 is.
+fn is_close(set: &VectorSet, a: f64, b: f64) -> bool {
+    let most = match set.shape.distance {
+        Distance::Cosine => 1e-6,
+        _ => 1e-12 * (1.0 + a.abs()),
+    };
+    (a - b).abs() <= most
+}
+
 fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
     let all = elements(branch, set);
     let snapshot = branch.snapshot().unwrap();
@@ -432,7 +500,12 @@ fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
         all.len() as u64
     );
     let vector = random_vector(rng, set.shape.dimensions);
-    let least = [None, Some(rng.gen_range(-1.0..1.0))].choose(rng).copied();
+    let range = match set.shape.distance {
+        Distance::Cosine => -1.0..1.0,
+        Distance::Dot => -50.0..50.0,
+        Distance::Euclidean => -60.0..0.0,
+    };
+    let least = [None, Some(rng.gen_range(range))].choose(rng).copied();
     let filter = [None, Some(".n >= 3")].choose(rng).copied().flatten();
     let query = Nearest {
         vector: vector.clone(),
@@ -447,7 +520,7 @@ fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
             let number = attributes(element).map(|text| text[5..text.len() - 1].parse::<u32>());
             filter.is_none() || number.is_some_and(|number| number.unwrap() >= 3)
         })
-        .map(|element| cosine(element.vector.numbers(), vector.numbers()))
+        .map(|element| score(set, element.vector.numbers(), vector.numbers()))
         .filter(|score| query.min_score.is_none_or(|least| *score >= least))
         .collect();
     expected.sort_by(|a, b| b.total_cmp(a));
@@ -456,10 +529,10 @@ fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
     assert_eq!(hits.len(), expected.len(), "{query:?}");
     let mut seen = HashMap::new();
     for (hit, expected) in hits.iter().zip(expected) {
-        assert!((hit.score - expected).abs() < 1e-6, "{hit:?} {expected}");
+        assert!(is_close(set, hit.score, expected), "{hit:?} {expected}");
         let element = &all[&hit.element];
-        let score = cosine(element.vector.numbers(), vector.numbers());
-        assert!((hit.score - score).abs() < 1e-6, "{hit:?} {score}");
+        let score = score(set, element.vector.numbers(), vector.numbers());
+        assert!(is_close(set, hit.score, score), "{hit:?} {score}");
         assert_eq!(hit.attributes, attributes(element).unwrap_or_default());
         assert!(seen.insert(&hit.element, ()).is_none());
     }
@@ -471,11 +544,15 @@ fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
 }
 
 fn random_vector(rng: &mut StdRng, dimensions: usize) -> Vector {
-    Vector::new((0..dimensions).map(|_| rng.gen_range(-3.0..3.0)).collect()).unwrap()
+    // Of very different lengths, and sometimes none.
+    let scale = [0.0, 0.01, 1.0, 1.0, 1.0, 20.0].choose(rng).unwrap();
+    let numbers = (0..dimensions).map(|_| scale * rng.gen_range(-3.0..3.0));
+    Vector::new(numbers.collect()).unwrap()
 }
 
 async fn random_changes(
     seed: u64,
+    distance: Distance,
     dimensions: usize,
     max_vector_bytes: usize,
     max_recent_memory: u64,
@@ -495,7 +572,7 @@ async fn random_changes(
     let mut engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
     let shape = Shape {
         dimensions,
-        distance: Distance::Cosine,
+        distance,
     };
     let definition = Definition::next(None, shape);
     let set = VectorSet::new("s".parse::<SetName>().unwrap(), definition).unwrap();
@@ -563,13 +640,14 @@ async fn random_changes(
 async fn a_search_finds_what_comparing_everything_finds() {
     // No room for vectors that were searched, some, and enough. The same for recent changes,
     // which then move to files early, also those that several branches share.
-    let runs = (0..18).map(|seed| {
+    let runs = (0..54).map(|seed| {
         // Long enough that the records don't all stay in one file. Those of the longer ones are
         // compared by their codes first.
-        let dimensions = [20, 150][seed as usize / 9];
+        let dimensions = [20, 150][seed as usize / 9 % 2];
+        let distance = DISTANCES[seed as usize / 18];
         let room = [0, 10_000, 10_000_000][seed as usize % 3];
         let recent = [1_000, 10_000, 10_000_000][seed as usize / 3 % 3];
-        tokio::spawn(random_changes(seed, dimensions, room, recent))
+        tokio::spawn(random_changes(seed, distance, dimensions, room, recent))
     });
     for run in runs.collect::<Vec<_>>() {
         run.await.unwrap();
@@ -579,6 +657,12 @@ async fn a_search_finds_what_comparing_everything_finds() {
 /// Many vectors are very similar, or even the same, so their codes don't tell which are the best.
 #[tokio::test]
 async fn finds_the_best_among_many_similar_vectors() {
+    for distance in DISTANCES {
+        find_among_similar_vectors(distance).await;
+    }
+}
+
+async fn find_among_similar_vectors(distance: Distance) {
     let options = Options {
         max_recent_records: 700,
         ..Options::default()
@@ -588,12 +672,14 @@ async fn finds_the_best_among_many_similar_vectors() {
     let branch = engine.branch(main_branch());
     let shape = Shape {
         dimensions: 200,
-        distance: Distance::Cosine,
+        distance,
     };
     let definition = Definition::next(None, shape);
     let set = VectorSet::new("s".parse::<SetName>().unwrap(), definition).unwrap();
     let mut rng = StdRng::seed_from_u64(1);
-    let centers: Vec<_> = (0..4).map(|_| random_vector(&mut rng, 200)).collect();
+    let centers: Vec<_> = (0..4)
+        .map(|_| Vector::new((0..200).map(|_| rng.gen_range(-3.0..3.0)).collect()).unwrap())
+        .collect();
     let near = |rng: &mut StdRng, distance: f32| {
         let center = centers.choose(rng).unwrap().numbers().iter();
         Vector::new(
@@ -630,16 +716,75 @@ async fn finds_the_best_among_many_similar_vectors() {
         };
         let never = AtomicBool::new(false);
         let hits = snapshot.nearest(&set, &query, &never).unwrap();
-        let score = |element: &Element| cosine(element.vector.numbers(), centers[0].numbers());
+        let score = |element: &Element| score(&set, element.vector.numbers(), centers[0].numbers());
         let mut all: Vec<_> = (elements(&branch, &set).iter())
             .map(|(name, element)| (score(element), name.clone()))
             .collect();
         all.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let is_same = hits[0].score == hits[9].score;
-        assert!(is_same && hits.len() == count);
+        assert_eq!(hits.len(), count);
+        let best = hits[0].score;
+        // A longer vector can have a higher dot product than the same one.
+        assert!(distance == Distance::Dot || best == hits[9].score);
         for (hit, (score, name)) in hits.iter().zip(&all) {
-            assert!((hit.score - score).abs() < 1e-6);
-            assert!(hit.score < 1.0 - 1e-9 || hit.element == *name);
+            assert!(is_close(&set, hit.score, *score));
+            assert!(hit.score < best - 1e-9 || hit.element == *name);
+        }
+    }
+}
+
+#[tokio::test]
+async fn compares_very_long_and_short_vectors() {
+    for (distance, dimensions) in DISTANCES.into_iter().flat_map(|d| [(d, 3), (d, 200)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options {
+            max_recent_records: 8,
+            ..Options::default()
+        };
+        let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+        let branch = engine.branch(main_branch());
+        let shape = Shape {
+            dimensions,
+            distance,
+        };
+        let definition = Definition::next(None, shape);
+        let set = VectorSet::new("s".parse::<SetName>().unwrap(), definition).unwrap();
+        let mut rng = StdRng::seed_from_u64(3);
+        // From the smallest number that there is to nearly the largest.
+        let scales = [0.0, 1e-45, 1e-38, 1e-20, 1.0, 1e19, 3e38];
+        let mut vectors = Vec::new();
+        for (i, scale) in scales.into_iter().cycle().take(70).enumerate() {
+            let numbers = (0..dimensions).map(|_| scale * rng.gen_range(-1.0f32..1.0));
+            let vector = Vector::new(numbers.collect()).unwrap();
+            let element = Element {
+                vector: vector.clone(),
+                attributes: Attributes::default(),
+            };
+            let key = set.key(&format!("{i}")).unwrap();
+            branch.put(key, element.to_value()).await.unwrap();
+            vectors.push(vector);
+        }
+        let never = AtomicBool::new(false);
+        for vector in &vectors {
+            let query = Nearest {
+                vector: vector.clone(),
+                count: 12,
+                min_score: None,
+                filter: None,
+            };
+            let snapshot = branch.snapshot().unwrap();
+            let hits = snapshot.nearest(&set, &query, &never).unwrap();
+            let all = vectors.iter();
+            let mut all: Vec<_> = all
+                .map(|other| score(&set, other.numbers(), vector.numbers()))
+                .collect();
+            all.sort_by(|a, b| b.total_cmp(a));
+            assert_eq!(hits.len(), 12);
+            for (hit, expected) in hits.iter().zip(all) {
+                assert!(
+                    is_close(&set, hit.score, expected),
+                    "{hit:?} {expected} {shape:?}"
+                );
+            }
         }
     }
 }

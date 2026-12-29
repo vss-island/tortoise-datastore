@@ -36,11 +36,13 @@ enum Action {
     Remove(String),
     /// Only makes the set disappear. `remove_dropped` then frees the space.
     Drop,
+    Create(Shape),
     Search {
         target: Target,
         /// The vector in it is only a placeholder if the target is an element.
         count: usize,
-        min_score: Option<f64>,
+        /// How different they can be, in the terms of the scores that clients see.
+        epsilon: Option<f64>,
         filter: Option<Filter>,
         with_scores: bool,
         with_attributes: bool,
@@ -72,6 +74,7 @@ impl VectorCommand {
             "VADD",
             "VCARD",
             "VDIM",
+            "VEC.CREATE",
             "VEMB",
             "VGETATTR",
             "VINFO",
@@ -89,6 +92,7 @@ impl VectorCommand {
         let action = match name {
             "VADD" => parse_add(arguments)?,
             "VSIM" => parse_search(arguments)?,
+            "VEC.CREATE" => Action::Create(parse_shape(arguments)?),
             "VRANGE" => parse_range(arguments)?,
             "VREM" => Action::Remove(arguments.text()?),
             "VSETATTR" => {
@@ -124,7 +128,11 @@ impl VectorCommand {
     pub fn is_write(&self) -> bool {
         matches!(
             self.action,
-            Action::Add { .. } | Action::SetAttributes(..) | Action::Remove(_) | Action::Drop
+            Action::Add { .. }
+                | Action::SetAttributes(..)
+                | Action::Remove(_)
+                | Action::Drop
+                | Action::Create(_)
         )
     }
 
@@ -174,7 +182,11 @@ impl VectorCommand {
                     Bound::Unbounded => 0,
                 })
                 .sum(),
-            Action::Drop | Action::Count | Action::Describe | Action::Dimensions => 0,
+            Action::Drop
+            | Action::Create(_)
+            | Action::Count
+            | Action::Describe
+            | Action::Dimensions => 0,
         };
         size_of::<VectorCommand>() + String::from(self.set.clone()).len() + action
     }
@@ -191,9 +203,26 @@ impl VectorCommand {
             attributes,
         } = &self.action
         {
-            let set = set.map_or_else(|| self.make_set(view, definition, vector), Ok)?;
+            let shape = Shape {
+                dimensions: vector.numbers().len(),
+                distance: Distance::Cosine,
+            };
+            let set = set.unwrap_or_else(|| self.make_set(view, definition, shape));
             check_dimensions(&set, vector)?;
             return add(view, &set, element, vector, attributes.as_ref());
+        }
+        if let Action::Create(shape) = &self.action {
+            return match set {
+                None => {
+                    self.make_set(view, definition, *shape);
+                    Ok(Reply::Flag(true))
+                }
+                Some(set) if set.shape == *shape => Ok(Reply::Flag(false)),
+                Some(set) => Err(Failure::new(format!(
+                    "The set exists, with {} numbers per vector and {} as distance",
+                    set.shape.dimensions, set.shape.distance
+                ))),
+            };
         }
         // As in Redis, a missing set is mostly the same as an empty one.
         let Some(set) = set else {
@@ -209,7 +238,7 @@ impl VectorCommand {
             });
         };
         Ok(match &self.action {
-            Action::Add { .. } => unreachable!("handled above"),
+            Action::Add { .. } | Action::Create(_) => unreachable!("handled above"),
             Action::SetAttributes(element, attributes) => {
                 let Some(found) = get(view, &set, element)? else {
                     return Ok(Reply::Flag(false));
@@ -232,7 +261,7 @@ impl VectorCommand {
             Action::Search {
                 target,
                 count,
-                min_score,
+                epsilon,
                 filter,
                 with_scores,
                 with_attributes,
@@ -245,10 +274,12 @@ impl VectorCommand {
                     },
                 };
                 check_dimensions(&set, &vector)?;
+                let distance = set.shape.distance;
+                let min_score = epsilon.map(|epsilon| min_score(distance, epsilon));
                 let query = Nearest {
                     vector,
                     count: *count,
-                    min_score: *min_score,
+                    min_score: min_score.transpose()?,
                     filter: filter.clone(),
                 };
                 let hits = view.snapshot.nearest(&set, &query, view.stop)?;
@@ -257,7 +288,7 @@ impl VectorCommand {
                     let mut details = Vec::new();
                     let mut bytes = hit.element.len();
                     if *with_scores {
-                        details.push(Reply::Decimal((1.0 + hit.score) / 2.0));
+                        details.push(Reply::Decimal(shown_score(distance, hit.score)));
                     }
                     if *with_attributes {
                         bytes += hit.attributes.len();
@@ -297,22 +328,34 @@ impl VectorCommand {
         })
     }
 
-    fn make_set(
-        &self,
-        view: &mut View,
-        previous: Option<Definition>,
-        vector: &Vector,
-    ) -> crate::Result<VectorSet> {
-        let shape = Shape {
-            dimensions: vector.numbers().len(),
-            distance: Distance::Cosine,
-        };
+    fn make_set(&self, view: &mut View, previous: Option<Definition>, shape: Shape) -> VectorSet {
         let definition = Definition::next(previous, shape);
         let set = VectorSet::new(self.set.clone(), definition);
         let set = set.expect("a new set has a shape");
         let value = Some(definition.to_value());
         view.changes.insert(self.set.key(), value);
-        Ok(set)
+        set
+    }
+}
+
+/// The score that clients see.
+fn shown_score(distance: Distance, score: f64) -> f64 {
+    match distance {
+        // As in Redis, from 0 to 1.
+        Distance::Cosine => (1.0 + score) / 2.0,
+        Distance::Dot => score,
+        Distance::Euclidean => 0.0 - score,
+    }
+}
+
+/// What the score of a hit has to be at least, given how different it can be.
+fn min_score(distance: Distance, epsilon: f64) -> Result<f64, Failure> {
+    match distance {
+        Distance::Cosine => Ok(1.0 - 2.0 * epsilon),
+        Distance::Euclidean => Ok(0.0 - epsilon),
+        Distance::Dot => Err(Failure::new(
+            "EPSILON doesn't work for dot products, because they have no highest value",
+        )),
     }
 }
 
@@ -463,7 +506,7 @@ fn parse_search(arguments: &mut Arguments) -> Result<Action, Failure> {
         "ELE" => Target::Element(arguments.text()?),
         kind => Target::Vector(parse_vector(arguments, kind)?),
     };
-    let (mut count, mut min_score, mut filter) = (DEFAULT_COUNT, None, None);
+    let (mut count, mut epsilon, mut filter) = (DEFAULT_COUNT, None, None);
     let (mut with_scores, mut with_attributes) = (false, false);
     while let Some(option) = arguments.option()? {
         match option.as_str() {
@@ -478,12 +521,11 @@ fn parse_search(arguments: &mut Arguments) -> Result<Action, Failure> {
                 }
             }
             "EPSILON" => {
-                let epsilon: f64 = arguments.number()?;
-                if epsilon.is_nan() || epsilon <= 0.0 {
+                let most: f64 = arguments.number()?;
+                if most.is_nan() || most <= 0.0 {
                     return Err(Failure::new("invalid EPSILON: it must be above 0"));
                 }
-                // It is about the score that clients see, which goes from 0 to 1.
-                min_score = Some(1.0 - 2.0 * epsilon);
+                epsilon = Some(most);
             }
             "FILTER" => filter = Some(arguments.text()?.parse()?),
             option if is_tuning(option, arguments)? => {}
@@ -493,10 +535,36 @@ fn parse_search(arguments: &mut Arguments) -> Result<Action, Failure> {
     Ok(Action::Search {
         target,
         count,
-        min_score,
+        epsilon,
         filter,
         with_scores,
         with_attributes,
+    })
+}
+
+fn parse_shape(arguments: &mut Arguments) -> Result<Shape, Failure> {
+    let dimensions = arguments.number()?;
+    if !(1..=Vector::MAX_LEN).contains(&dimensions) {
+        return Err(Failure::new(format!(
+            "A vector has between 1 and {} numbers",
+            Vector::MAX_LEN
+        )));
+    }
+    let mut distance = Distance::Cosine;
+    while let Some(option) = arguments.option()? {
+        match option.as_str() {
+            "DISTANCE" => {
+                let name = arguments.text()?.to_ascii_lowercase();
+                distance = name
+                    .parse()
+                    .map_err(|()| Failure::new("The distance can be COSINE, DOT or EUCLIDEAN"))?;
+            }
+            _ => return Err(arguments.unknown_option(&option)),
+        }
+    }
+    Ok(Shape {
+        dimensions,
+        distance,
     })
 }
 

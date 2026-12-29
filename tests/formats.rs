@@ -1,9 +1,12 @@
 //! Stores as earlier versions left them, which every later version has to read.
 //!
 //! Add one for each version that changes what is stored, and never change the ones that are
-//! there. This writes three for the current version, to `tests/formats/NAME`, `NAME-long-log` and
-//! `NAME-emptied`. The log of the second has never been shortened, so it has all kinds of changes
-//! in it. In the third everything was deleted, which leaves a data file without records:
+//! there. This writes five for the current version, to `tests/formats/NAME`, and to that with:
+//!
+//! - `-long-log`: The log has never been shortened, so it has all kinds of changes in it.
+//! - `-emptied`: Everything was deleted, which leaves a data file without records.
+//! - `-copy`: The store was a copy of another one.
+//! - `-distances`: Sets of vectors that are not compared by cosine.
 //!
 //! ```sh
 //! TORTOISE_FORMAT=NAME cargo test --test formats -- --ignored
@@ -73,7 +76,7 @@ fn copy(from: &Path, to: &Path) {
 
 #[tokio::test]
 async fn reads_the_stores_of_earlier_versions() {
-    let (mut stores, mut with_vectors) = (0, 0);
+    let (mut stores, mut with_vectors, mut with_distances) = (0, 0, 0);
     for store in fs::read_dir(folder()).unwrap() {
         let store = store.unwrap().path();
         let expected = fs::read_to_string(store.join("expected.json")).unwrap();
@@ -84,6 +87,7 @@ async fn reads_the_stores_of_earlier_versions() {
         let engine = LsmEngine::open_with(dir.path(), options()).unwrap();
         assert_eq!(contents(&engine).await, expected, "{}", store.display());
         with_vectors += usize::from(check_vectors(&engine));
+        with_distances += usize::from(check_distances(&engine));
         // Changes enough to write new files and a new log.
         for i in 0..400 {
             let key = format!("new{:03}", i);
@@ -98,9 +102,10 @@ async fn reads_the_stores_of_earlier_versions() {
         let engine = LsmEngine::open_with(dir.path(), options()).unwrap();
         assert_eq!(contents(&engine).await, expected, "{}", store.display());
         check_vectors(&engine);
+        check_distances(&engine);
         stores += 1;
     }
-    assert!(stores >= 21 && with_vectors >= 2);
+    assert!(stores >= 22 && with_vectors >= 2 && with_distances >= 1);
 }
 
 #[tokio::test]
@@ -212,6 +217,76 @@ fn check_vectors(engine: &LsmEngine) -> bool {
     };
     let hits = snapshot.nearest(&set, &query, &stop).unwrap();
     assert_eq!(hits[0].element, "element040");
+    true
+}
+
+const DISTANCES: [Distance; 2] = [Distance::Dot, Distance::Euclidean];
+
+fn set_with(distance: Distance) -> VectorSet {
+    let shape = Shape {
+        dimensions: 2,
+        distance,
+    };
+    let name = distance.to_string().parse().unwrap();
+    VectorSet::new(name, Definition::next(None, shape)).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "writes a store for the current version"]
+async fn write_distances() {
+    let name = std::env::var("TORTOISE_FORMAT").expect("TORTOISE_FORMAT is the name");
+    let store = folder().join(format!("{}-distances", name));
+    assert!(!store.exists(), "never change a store that is there");
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LsmEngine::open_with(dir.path(), options()).unwrap();
+    let main = engine.main();
+    let branch = main.create_branch("distances".parse().unwrap()).await;
+    let branch = branch.unwrap();
+    for set in DISTANCES.map(set_with) {
+        let definition = Definition::next(None, set.shape);
+        let value = definition.to_value();
+        branch.put(set.name.key(), value).await.unwrap();
+        for i in 0..90 {
+            let numbers = vector(i).numbers().iter().map(|n| n * i as f32).collect();
+            let element = Element {
+                vector: Vector::new(numbers).unwrap(),
+                attributes: Attributes::default(),
+            };
+            let key = set.key(&format!("element{i:03}")).unwrap();
+            branch.put(key, element.to_value()).await.unwrap();
+        }
+    }
+    assert!(check_distances(&engine));
+    let expected = contents(&engine).await;
+    drop((engine, main, branch));
+    copy(dir.path(), &store);
+    let expected = serde_json::to_string(&expected).unwrap();
+    fs::write(store.join("expected.json"), expected + "\n").unwrap();
+}
+
+/// Returns false if the store is from before there were such sets.
+fn check_distances(engine: &LsmEngine) -> bool {
+    let branch = engine.branch("distances".parse().unwrap());
+    let Ok(snapshot) = branch.snapshot() else {
+        return false;
+    };
+    let stop = AtomicBool::new(false);
+    for (distance, score) in DISTANCES.into_iter().zip([40.0 * 40.0, 0.0]) {
+        let name = distance.to_string().parse().unwrap();
+        let set = snapshot.vector_set(name).unwrap().unwrap();
+        assert_eq!(set, set_with(distance));
+        let numbers = vector(40).numbers().iter().map(|n| n * 40.0).collect();
+        let query = Nearest {
+            vector: Vector::new(numbers).unwrap(),
+            count: 90,
+            min_score: None,
+            filter: None,
+        };
+        let hits = snapshot.nearest(&set, &query, &stop).unwrap();
+        assert_eq!(hits.len(), 90);
+        let hit = hits.iter().find(|hit| hit.element == "element040").unwrap();
+        assert!((hit.score - score).abs() < 1e-3, "{hit:?}");
+    }
     true
 }
 

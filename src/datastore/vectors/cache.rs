@@ -9,7 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::code::{self, code_len, Fit};
-use super::vector::{add_direction, split, NUMBER_LEN};
+use super::vector::{add_direction, add_numbers, split, NUMBER_LEN};
+use super::Distance;
 use crate::datastore::ids::FileId;
 use crate::datastore::{Record, Value};
 use crate::error::DatastoreError;
@@ -33,9 +34,10 @@ pub struct Part {
     /// All records of the piece in key order, because any of them can replace a vector in an
     /// older file.
     entries: Vec<Entry>,
-    /// The directions of vectors that are kept as they are, one after the other.
+    /// Vectors that are kept exactly, one after the other. Those that are compared by cosine are
+    /// scaled to length 1.
     numbers: Vec<f32>,
-    /// Those of all others.
+    /// The directions of all others.
     codes: Vec<u8>,
     attributes: Vec<u8>,
 }
@@ -52,19 +54,32 @@ struct Place {
     /// In `codes` if there is a fit, else in `numbers`.
     start: u32,
     fit: Option<Fit>,
+    /// See `Numbers::Code`.
+    length: f32,
     attributes: (u32, u32),
 }
 
 /// A vector of a part.
 pub struct Stored<'a> {
     pub dimensions: usize,
-    pub direction: Direction<'a>,
+    pub numbers: Numbers<'a>,
     pub attributes: &'a [u8],
 }
 
-pub enum Direction<'a> {
+pub enum Numbers<'a> {
+    /// Scaled to length 1 if they are compared by cosine.
     Exact(&'a [f32]),
-    Code(&'a [u8], Fit),
+    /// The direction, and the length, which is NaN if it is too small or large for an f32.
+    Code(&'a [u8], Fit, f32),
+}
+
+/// Rounded, which is off by less than a ten millionth of it. NaN if it would be more.
+fn short_length(length: f64) -> f32 {
+    let short = length as f32;
+    match short.is_normal() || length == 0.0 {
+        true => short,
+        false => f32::NAN,
+    }
 }
 
 impl Part {
@@ -88,10 +103,10 @@ impl Part {
         let mut turn = None;
         for record in records {
             let record = record?;
-            let vector = record
-                .value
-                .as_ref()
-                .and_then(|value| part.place(value, max_exact, &mut turn));
+            let vector = record.value.as_ref().and_then(|value| {
+                let distance = Distance::of_vector(&record.key)?;
+                part.place(value, distance, max_exact, &mut turn)
+            });
             part.entries.push(Entry {
                 key: record.key.into(),
                 timestamp: record.timestamp,
@@ -109,24 +124,29 @@ impl Part {
     fn place(
         &mut self,
         value: &Value,
+        distance: Distance,
         max_exact: usize,
         turn: &mut Option<(usize, code::Turn)>,
     ) -> Option<Place> {
         let (numbers, attributes) = split(value)?;
         let dimensions = numbers.len() / NUMBER_LEN;
-        let (start, fit) = if dimensions <= max_exact {
+        let (start, fit, length) = if dimensions <= max_exact {
             let start = self.numbers.len();
-            add_direction(numbers, &mut self.numbers)?;
-            (start, None)
+            match distance {
+                Distance::Cosine => add_direction(numbers, &mut self.numbers).map(|_| ())?,
+                Distance::Dot | Distance::Euclidean => add_numbers(numbers, &mut self.numbers)?,
+            }
+            (start, None, f32::NAN)
         } else {
             let mut direction = Vec::with_capacity(dimensions);
-            add_direction(numbers, &mut direction)?;
+            let length = add_direction(numbers, &mut direction)?;
             if turn.as_ref().is_none_or(|(of, _)| *of != dimensions) {
                 *turn = Some((dimensions, code::Turn::new(dimensions)));
             }
             let (_, turn) = turn.as_ref().expect("it was just set");
             let start = self.codes.len();
-            (start, Some(turn.encode(&direction, &mut self.codes)))
+            let fit = turn.encode(&direction, &mut self.codes);
+            (start, Some(fit), short_length(length))
         };
         let first = self.attributes.len();
         self.attributes.extend_from_slice(attributes);
@@ -136,6 +156,7 @@ impl Part {
             dimensions: short(dimensions),
             start: short(start),
             fit,
+            length,
             attributes: (short(first), short(self.attributes.len())),
         })
     }
@@ -156,9 +177,13 @@ impl Part {
         let (dimensions, start) = (place.dimensions as usize, place.start as usize);
         Some(Stored {
             dimensions,
-            direction: match place.fit {
-                None => Direction::Exact(&self.numbers[start..start + dimensions]),
-                Some(fit) => Direction::Code(&self.codes[start..start + code_len(dimensions)], fit),
+            numbers: match place.fit {
+                None => Numbers::Exact(&self.numbers[start..start + dimensions]),
+                Some(fit) => Numbers::Code(
+                    &self.codes[start..start + code_len(dimensions)],
+                    fit,
+                    place.length,
+                ),
             },
             attributes: &self.attributes[place.attributes.0 as usize..place.attributes.1 as usize],
         })

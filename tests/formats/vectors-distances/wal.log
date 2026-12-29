@@ -1,0 +1,41 @@
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000ab","len":"00000000000000b7","crc":"97366567"}
+{"start":{"version":3,"next_branch":2,"next_file":4,"batches":3,"recents":[null,null]}}
+{"files":{"id":0,"files":[]}}
+{"files":{"id":1,"files":[]}}
+{"files":{"id":2,"files":[1,2,3]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000ac","len":"00000000000007c7","crc":"a5492918"}
+{"recent":{"id":0,"from":null,"records":[],"removed":[]}}
+{"recent":{"id":1,"from":null,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element061","value":{"base64":"VkVDMQIAAADMKHrBWtlrQg=="},"timestamp":1798515731636},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element062","value":{"base64":"VkVDMQIAAAArdI3BbbNtQg=="},"timestamp":1798515731636},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element063","value":{"base64":"VkVDMQIAAAAYKZ7BN0VvQg=="},"timestamp":1798515731636},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element064","value":{"base64":"VkVDMQIAAAA8Lq/Bm4xwQg=="},"timestamp":1798515731636},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element065","value":{"base64":"VkVDMQIAAAB2fsDBj4dxQg=="},"timestamp":1798515731636},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element066","value":{"base64":"VkVDMQIAAAB7FNLBITRyQg=="},"timestamp":1798515731636},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element067","value":{"base64":"VkVDMQIAAADU6uPBdJByQg=="},"timestamp":1798515731637},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element068","value":{"base64":"VkVDMQIAAADb+/XBx5pyQg=="},"timestamp":1798515731637},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element069","value":{"base64":"VkVDMQIAAADmIATCblFyQg=="},"timestamp":1798515731637},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element070","value":{"base64":"VkVDMQIAAABdWw3C2rJxQg=="},"timestamp":1798515731637},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element071","value":{"base64":"VkVDMQIAAABKqhbCk71wQg=="},"timestamp":1798515731637},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element072","value":{"base64":"VkVDMQIAAACTCiDCP3BvQg=="},"timestamp":1798515731637},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element073","value":{"base64":"VkVDMQIAAAAWeSnCm8ltQg=="},"timestamp":1798515731637},{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element074","value":{"base64":"VkVDMQIAAACO8jLCjMhrQg=="},"timestamp":1798515731637}],"removed":[]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000ad","len":"000000000000017f","crc":"db8541f9"}
+{"branch":{"id":0,"name":"main","parent":0,"state":{"files":1,"recent":0,"inherited":0,"written":0,"last_flush":0},"base":{"files":0,"recent":0,"inherited":0,"written":0,"last_flush":0}}}
+{"branch":{"id":1,"name":"distances","parent":0,"state":{"files":2,"recent":1,"inherited":0,"written":728,"last_flush":3},"base":{"files":1,"recent":0,"inherited":0,"written":0,"last_flush":0}}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000ae","len":"00000000000000a9","crc":"3777f8ab"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element075","value":{"base64":"VkVDMQIAAAC8czzCBWxpQg=="},"timestamp":1798515731638}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000af","len":"00000000000000a9","crc":"e73371f5"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element076","value":{"base64":"VkVDMQIAAABL+UXCIrNmQg=="},"timestamp":1798515731638}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000b0","len":"00000000000000a9","crc":"ce91f95f"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element077","value":{"base64":"VkVDMQIAAADef0/CGJ1jQg=="},"timestamp":1798515731638}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000b1","len":"00000000000000a9","crc":"4589a9fa"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element078","value":{"base64":"VkVDMQIAAAAHBFnCOilgQg=="},"timestamp":1798515731638}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000b2","len":"00000000000000a9","crc":"b35c1134"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element079","value":{"base64":"VkVDMQIAAABVgmLC/VZcQg=="},"timestamp":1798515731639}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000b3","len":"00000000000000a9","crc":"d2cf0950"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element080","value":{"base64":"VkVDMQIAAABJ92vC8yVYQg=="},"timestamp":1798515731639}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000b4","len":"00000000000000a9","crc":"64ff76da"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element081","value":{"base64":"VkVDMQIAAABfX3XC05VTQg=="},"timestamp":1798515731639}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000b5","len":"00000000000000a9","crc":"f43862fc"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element082","value":{"base64":"VkVDMQIAAAAOt37CaKZOQg=="},"timestamp":1798515731639}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000b6","len":"00000000000000a9","crc":"8bb64b66"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element083","value":{"base64":"VkVDMQIAAABg/YPCs1dJQg=="},"timestamp":1798515731639}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000b7","len":"00000000000000a9","crc":"cc7f0f7b"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element084","value":{"base64":"VkVDMQIAAABxk4jCwalDQg=="},"timestamp":1798515731639}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000b8","len":"00000000000000a9","crc":"0969c8f8"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element085","value":{"base64":"VkVDMQIAAADuG43CzJw9Qg=="},"timestamp":1798515731639}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000b9","len":"00000000000000a9","crc":"b1cdef3d"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element086","value":{"base64":"VkVDMQIAAAAKlZHCKTE3Qg=="},"timestamp":1798515731640}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000ba","len":"00000000000000a9","crc":"c835dc66"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element087","value":{"base64":"VkVDMQIAAAD2/JXCU2cwQg=="},"timestamp":1798515731640}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000bb","len":"00000000000000a9","crc":"e3f9dc07"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element088","value":{"base64":"VkVDMQIAAADnUZrC5j8pQg=="},"timestamp":1798515731640}]}}
+	{"key":"","value":null,"timestamp":0,"batch":"00000001000000bc","len":"00000000000000a9","crc":"7a63b4e4"}
+{"write":{"branch":1,"records":[{"key":"\u0000veuclidean\u00001:2:euclidean\u0000element089","value":{"base64":"VkVDMQIAAAAPkp7CnrshQg=="},"timestamp":1798515731640}]}}
