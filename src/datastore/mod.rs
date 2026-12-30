@@ -36,6 +36,7 @@ mod anomalies;
 mod backup;
 mod blocks;
 mod branches;
+mod change_log;
 mod disk;
 mod folder;
 mod follow;
@@ -61,6 +62,7 @@ mod wal;
 
 pub use self::backup::{check_store, Checked};
 pub use self::branches::{BranchInfo, Change};
+pub use self::change_log::{ChangedKeys, Position};
 pub use self::follow::{Feed, FileStamp, FileToSend, Follower, Held, Part, SavedBatch};
 pub(crate) use self::history::{hex, random_hex};
 pub use self::index::Condition;

@@ -1,9 +1,11 @@
 //! What a client can do, and what the server remembers about it between commands.
 
 use std::ops::Bound;
-use std::time::Instant;
+use std::pin::pin;
+use std::time::{Duration, Instant};
 
 use tokio::sync::SemaphorePermit;
+use tokio::time::timeout;
 
 use super::arguments::{existing_branch, Arguments};
 use super::keys::{self, KeyCommand, Transaction, View, Write, BYTES_PER_KEY};
@@ -13,19 +15,24 @@ use super::vectors::{self, VectorCommand};
 use super::Shared;
 use crate::auth::{expiry, Access, AccessError, Caller, NewToken, TokenFeed, TokenInfo};
 use crate::copying::PROTOCOL;
+use crate::datastore::MAX_KEY_LEN;
 use crate::error::DatastoreError;
 use crate::limits::MAX_KEYS;
 use crate::{
-    first_page, BranchName, Checked, Indexed, Key, Merged, OnConflict, PageLimit, SetName, Stage,
+    first_page, Branch, BranchName, Checked, Indexed, Key, Merged, OnConflict, PageLimit, Position,
+    SetName, Stage,
 };
 
 type Answer = Result<Reply, Failure>;
+
+/// The longest time that a client can ask to wait for changes.
+pub const MAX_WAIT: Duration = Duration::from_secs(60 * 60);
 
 /// Label of the metrics for all commands that don't exist.
 const UNKNOWN: &str = "unknown";
 
 /// Every command except for those about the connection, and so all that count as work.
-const DATA_COMMANDS: [&str; 47] = [
+const DATA_COMMANDS: [&str; 48] = [
     "BACKUP.CREATE",
     "BACKUP.LIST",
     "BRANCH.CHANGES",
@@ -44,6 +51,7 @@ const DATA_COMMANDS: [&str; 47] = [
     "INDEX.CREATE",
     "INDEX.DROP",
     "INDEX.LIST",
+    "KV.CHANGES",
     "KV.DEL",
     "KV.GET",
     "KV.SCAN",
@@ -90,6 +98,14 @@ fn find_command(name: &[u8]) -> Option<&'static str> {
         .into_iter()
         .chain(CONNECTION_COMMANDS)
         .find(|known| known.as_bytes().eq_ignore_ascii_case(name))
+}
+
+fn shown_keys(position: Position, keys: Vec<String>) -> Reply {
+    let keys = keys.into_iter().map(vectors::shown_key);
+    Reply::List(vec![
+        position.to_string().into(),
+        Reply::List(keys.collect()),
+    ])
 }
 
 /// What to do for a command, once it is its turn.
@@ -310,6 +326,7 @@ impl<'a> Session<'a> {
     pub fn only_reads(&self, name: &str, task: &Task) -> bool {
         match task {
             Task::Read(_) => true,
+            Task::Run(_) if name == "KV.CHANGES" => true,
             Task::Run(_) => name == "EXEC" && self.queueing && !self.transaction.writes(),
             Task::Reply(_) => false,
         }
@@ -336,7 +353,13 @@ impl<'a> Session<'a> {
                 Err(busy())
             }
             Task::Read(command) => self.read(command).await,
-            Task::Run(arguments) => self.answer(name, arguments).await,
+            Task::Run(arguments) => {
+                if name == "KV.CHANGES" {
+                    // It mostly waits, and that is no work.
+                    drop(place);
+                }
+                self.answer(name, arguments).await
+            }
         };
         self.finish(reply)
     }
@@ -556,6 +579,7 @@ impl<'a> Session<'a> {
                 self.caller()?.expire_branch(&name, seconds).await??;
                 Ok(Reply::Status("OK"))
             }
+            "KV.CHANGES" => self.changed_keys(arguments).await,
             "BRANCH.CHANGES" => self.changes(arguments).await,
             "BRANCH.MERGE" => {
                 let name = arguments.branch()?;
@@ -871,6 +895,53 @@ impl<'a> Session<'a> {
         let _place = self.start_search(is_search).await?;
         let branch = self.caller()?.branch(&self.branch, needed)?;
         transaction.run(&branch).await
+    }
+
+    /// Which keys of the branch in use changed, once there are any.
+    async fn changed_keys(&mut self, mut arguments: Arguments) -> Answer {
+        let (mut since, mut prefix, mut items) = (None, String::new(), None);
+        let mut wait = Duration::ZERO;
+        while let Some(option) = arguments.option()? {
+            match option.as_str() {
+                "SINCE" => since = Some(arguments.text()?.parse::<Position>()?),
+                "PREFIX" => prefix = arguments.text()?,
+                "LIMIT" => items = Some(arguments.number()?),
+                "WAIT" => wait = Duration::from_millis(arguments.number()?),
+                _ => return Err(arguments.unknown_option(&option)),
+            }
+        }
+        let limit = PageLimit::for_client(items).map_err(Failure::new)?;
+        if wait > MAX_WAIT {
+            return Err(Failure::new(format!(
+                "WAIT can be up to {} milliseconds",
+                MAX_WAIT.as_millis()
+            )));
+        }
+        // Otherwise clients that wait could fill up the memory with them.
+        if prefix.len() > MAX_KEY_LEN {
+            return Err(Failure::new(format!(
+                "No key is longer than {MAX_KEY_LEN} bytes, so PREFIX can't be either"
+            )));
+        }
+        // Without what else it comes with, because that would hold up whoever revokes the token.
+        let branch = Branch::clone(&*self.caller()?.branch(&self.branch, Access::Read)?);
+        let Some(since) = since else {
+            let position = branch.position().await?;
+            return Ok(shown_keys(position, Vec::new()));
+        };
+        let wait = wait.min(self.shared.longest_wait);
+        let mut changed = pin!(branch.changed_since(&since, &prefix, limit, wait));
+        let changed = loop {
+            let check = self.shared.limits.command_timeout();
+            match timeout(check, &mut changed).await {
+                Ok(changed) => break changed,
+                Err(_) => drop(self.caller()?.branch(&self.branch, Access::Read)?),
+            }
+        };
+        // The token can have been revoked while this waited.
+        self.caller()?.branch(&self.branch, Access::Read)?;
+        let changed = changed?;
+        Ok(shown_keys(changed.position, changed.keys))
     }
 
     async fn changes(&self, mut arguments: Arguments) -> Answer {

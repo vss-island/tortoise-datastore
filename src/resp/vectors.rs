@@ -815,7 +815,7 @@ fn shape_entries(shape: Shape) -> [(&'static str, Reply); 2] {
 }
 
 /// A key as clients know it. For a set or a vector that is a list: the set, and the element.
-fn shown_key(key: String) -> Reply {
+pub fn shown_key(key: String) -> Reply {
     let text = |text: &str| Reply::from(text.to_string());
     match ReservedKey::parse(&key) {
         Some(ReservedKey::Set(set)) => Reply::List(vec![text(set)]),

@@ -535,6 +535,7 @@ pub(super) mod tests {
     use tempfile::tempdir;
     use tokio::task::block_in_place;
 
+    use super::super::change_log::tests::Mirror;
     use super::super::lsm::tests::{
         check, check_files, data_files, empty_model, random_step, SMALL,
     };
@@ -602,6 +603,7 @@ pub(super) mod tests {
             let mut model = empty_model();
             let mut leader = LsmEngine::open_with(dir.path(), SMALL).unwrap();
             let mut follower = Follower::open(copy.path(), SMALL).unwrap();
+            let mut mirror = Mirror::default();
             for round in 0..12 {
                 if rng.gen_bool(0.3) {
                     drop(leader);
@@ -639,6 +641,9 @@ pub(super) mod tests {
                         is_up_to_date = false;
                         break;
                     }
+                    if step % 50 == 0 {
+                        mirror.check(follower.engine(), &mut rng).await;
+                    }
                 }
                 leader.settle().await;
                 if !is_up_to_date || !catch_up(&mut feed, &mut follower).await {
@@ -646,6 +651,7 @@ pub(super) mod tests {
                     continue;
                 }
                 check(follower.engine(), &model).await;
+                mirror.check(follower.engine(), &mut rng).await;
                 check_files(follower.engine(), copy.path()).await;
                 check_same_files(dir.path(), copy.path()).await;
             }

@@ -12,6 +12,7 @@ The first release.
 - **Branches:** thousands of cheap branches, each with its own view of the data. Compare, merge, refresh or drop them, or let them expire.
 - **Indexes:** find keys by a field of their JSON values, in every branch, without declaring anything first. Stored indexes make that fast right after a start too.
 - **Vectors:** sets of vectors with the commands of Redis, searched by similarity and by their attributes, also in branches. Compared by cosine, dot product or Euclidean distance. A search can combine vectors with words.
+- **Hear about changes:** a client can wait until keys of its branch change, and go on from where it was if the connection breaks.
 - **Safe updates:** change a key only if it still has the version that you read, or several keys at once.
 - **Durability:** a write is confirmed only once it is on disk. Checksums find damage in the log and in data files.
 - **Operations:** backups of a running server that only store what is new, access tokens for single branches, TLS, health checks and metrics.

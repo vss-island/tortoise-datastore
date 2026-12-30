@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use super::backup::{self, Checked};
 use super::branches::{size, BranchData, BranchInfo, Branches, Change, Flushed, State};
+use super::change_log::{changed_by, ChangeLog, Changed, ChangedKeys, Position};
 use super::disk::{self as fs, File};
 use super::folder::{CacheSizes, Folder};
 use super::follow::{self, Feed, FeedSender, FeedStart, Held, SavedBatch, Saving};
@@ -109,6 +110,7 @@ pub struct LsmEngine {
     writer: Arc<WriterHandle>,
     branches: Arc<RwLock<Branches>>,
     metrics: Arc<EngineMetrics>,
+    change_log: Arc<ChangeLog>,
     folder: Folder,
     /// All changes come from another server.
     follows: bool,
@@ -313,6 +315,8 @@ enum Command {
     },
     /// The state of the store that this one follows, which is not a few batches ahead but any.
     Reset(Box<Branches>, u64, Answer<()>),
+    /// Lists which keys change from here on.
+    ListChanges(Answer<()>),
     /// A merge of data files has ended.
     Compacted {
         branch: BranchId,
@@ -450,8 +454,11 @@ impl LsmEngine {
         let follows = history.as_ref().is_some_and(|history| history.follows);
         let had_copies = history.is_some() && !follows;
         let engine_folder = folder.clone();
+        let change_log = Arc::new(ChangeLog::new()?);
         let writer = Writer {
             metrics: metrics.clone(),
+            change_log: change_log.clone(),
+            lists_changes: false,
             folder,
             wal,
             check_for_merges: branches.ids().collect(),
@@ -490,6 +497,7 @@ impl LsmEngine {
             }),
             branches: shared,
             metrics,
+            change_log,
             folder: engine_folder,
             follows,
             had_copies,
@@ -639,9 +647,14 @@ impl LsmEngine {
     }
 
     async fn send<T>(&self, command: impl FnOnce(Answer<T>) -> Command) -> Result<T> {
-        if self.follows {
-            return Err(DatastoreError::Follower);
+        match self.follows {
+            true => Err(DatastoreError::Follower),
+            false => self.send_anyway(command).await,
         }
+    }
+
+    /// Also for a store that follows another one, so only for what changes no data.
+    async fn send_anyway<T>(&self, command: impl FnOnce(Answer<T>) -> Command) -> Result<T> {
         let stopped = || DatastoreError::WriteFailed("the log writer has stopped".to_string());
         let (answer, result) = oneshot::channel();
         self.writer
@@ -691,6 +704,44 @@ impl Branch {
     pub async fn get(&self, key: String) -> Result<Option<Record>> {
         let snapshot = self.snapshot()?;
         tokio::task::spawn_blocking(move || snapshot.get(&key)).await?
+    }
+
+    #[cfg(test)]
+    pub(super) fn change_log(&self) -> &ChangeLog {
+        &self.engine.change_log
+    }
+
+    /// A position to pass to `changed_since`. Whoever reads the branch after getting it, and then
+    /// asks what has changed since, misses nothing.
+    pub async fn position(&self) -> Result<Position> {
+        let log = &self.engine.change_log;
+        self.data()?;
+        loop {
+            if let Some(position) = log.now() {
+                return Ok(position);
+            }
+            self.engine.send_anyway(Command::ListChanges).await?;
+        }
+    }
+
+    /// Keys with this prefix that changed in the branch after the position, in the order of their
+    /// changes. If there are none, it waits for one, but not for longer than `wait`. Fails with
+    /// `OldPosition` if it can't tell, because the server only remembers the latest changes, or
+    /// because the branch was made or refreshed since.
+    pub async fn changed_since(
+        &self,
+        position: &Position,
+        prefix: &str,
+        limit: PageLimit,
+        wait: Duration,
+    ) -> Result<ChangedKeys> {
+        let branch = self.data()?.id;
+        let log = &self.engine.change_log;
+        let changed = log.changed_since(branch, position, prefix, limit, wait);
+        let changed = changed.await;
+        // It may have been dropped in the meantime.
+        self.data()?;
+        changed
     }
 
     /// The branch as it is now. Later writes don't show up in it.
@@ -1083,6 +1134,8 @@ struct Batch {
     new_files: Vec<Arc<DataFile>>,
     /// How many batches of the store that this one follows are in it.
     joined: u64,
+    /// Which keys change, if anybody wants to know.
+    changed: Option<Vec<(BranchId, Changed)>>,
 }
 
 impl Batch {
@@ -1111,10 +1164,17 @@ impl Batch {
         for file in &saved.files {
             branches.add_file(file.clone());
         }
+        let mut changed = Vec::new();
         for entry in entries {
+            if self.changed.is_some() {
+                changed.extend(changed_by(&entry, &branches));
+            }
             branches.apply(entry)?;
         }
         self.branches = branches;
+        if let Some(all) = &mut self.changed {
+            all.append(&mut changed);
+        }
         self.lines.extend(saved.lines);
         self.joined += 1;
         Ok(())
@@ -1122,6 +1182,9 @@ impl Batch {
 
     fn add(&mut self, entry: Entry) -> Result<()> {
         self.note_touched(&entry);
+        if let Some(changed) = &mut self.changed {
+            changed.extend(changed_by(&entry, &self.branches));
+        }
         add_line(&mut self.lines, &entry)?;
         self.branches.apply(entry)
     }
@@ -1163,6 +1226,8 @@ impl Batch {
 /// while a sync is running are picked up together and share the next one.
 struct Writer {
     metrics: Arc<EngineMetrics>,
+    change_log: Arc<ChangeLog>,
+    lists_changes: bool,
     folder: Folder,
     wal: Wal,
     branches: Branches,
@@ -1300,12 +1365,14 @@ impl Writer {
         let mut rewritten = false;
         let mut feeds = Vec::new();
         let mut reset = None;
+        let mut listed = Vec::new();
         for command in commands {
             match command {
                 Command::Flushed(file) => flushed = Some(file),
                 Command::Rewritten => rewritten = true,
                 Command::Feed { max_queued, answer } => feeds.push((max_queued, answer)),
                 Command::Reset(state, next, answer) => reset = Some((state, next, answer)),
+                Command::ListChanges(answer) => listed.push(answer),
                 command => self.run_command(command, &mut batch),
             }
         }
@@ -1328,6 +1395,12 @@ impl Writer {
         }
         if let Some((state, next_batch, answer)) = reset {
             let _ = answer.send(self.reset(*state, next_batch));
+        }
+        // After the changes of this batch, which are not listed.
+        for answer in listed {
+            self.lists_changes = true;
+            self.change_log.turn_on();
+            let _ = answer.send(Ok(()));
         }
         for (max_queued, answer) in feeds {
             let _ = answer.send(self.start_feed(max_queued));
@@ -1397,6 +1470,7 @@ impl Writer {
         self.metrics.log_changed(&self.wal);
         let old = std::mem::replace(&mut self.branches, state);
         *self.shared.write().unwrap() = self.branches.clone();
+        self.change_log.forget_all();
         follow::delete_unused(&old, &self.branches);
         Ok(())
     }
@@ -1417,6 +1491,7 @@ impl Writer {
             released: Vec::new(),
             new_files: Vec::new(),
             joined: 0,
+            changed: self.lists_changes.then(Vec::new),
         }
     }
 
@@ -1559,6 +1634,7 @@ impl Writer {
             | Command::Rewritten
             | Command::Feed { .. }
             | Command::Reset(..)
+            | Command::ListChanges(_)
             | Command::Stop => {}
             #[cfg(test)]
             Command::Settle(answer) => self.settling.push(answer),
@@ -1590,6 +1666,10 @@ impl Writer {
             self.branches = batch.branches;
             let old = std::mem::replace(&mut *self.shared.write().unwrap(), self.branches.clone());
             drop(old);
+            // After reads can see them, so that nobody who hears of a change misses it.
+            if let Some(changed) = batch.changed.filter(|changed| !changed.is_empty()) {
+                self.change_log.add(changed);
+            }
             if !self.feeds.is_empty() {
                 let saved = Arc::new(SavedBatch {
                     number: self.wal.next_batch() - 1,

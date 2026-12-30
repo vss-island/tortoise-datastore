@@ -75,6 +75,8 @@ pub async fn converse(engine: LsmEngine, input: Vec<u8>) -> Vec<u8> {
         transactions: Semaphore::new(MAX_TRANSACTION_BYTES),
         arriving: Semaphore::new(MAX_ARRIVING_BYTES),
         searches: Searches::new(),
+        // The stream of a fuzzer doesn't tell that the client has left.
+        longest_wait: Duration::from_millis(1),
     };
     let (client, server) = tokio::io::duplex(64 * 1024);
     let (mut answers, mut requests) = tokio::io::split(client);
@@ -127,6 +129,8 @@ struct Shared {
     transactions: Semaphore,
     arriving: Semaphore,
     searches: Searches,
+    /// For changes. Clients that ask for longer get an answer earlier.
+    longest_wait: Duration,
 }
 
 /// Going through a whole set of vectors keeps a processor core busy. So only as many do so at
@@ -199,6 +203,7 @@ impl RespServer {
             transactions: Semaphore::new(MAX_TRANSACTION_BYTES),
             arriving: Semaphore::new(MAX_ARRIVING_BYTES),
             searches: Searches::new(),
+            longest_wait: session::MAX_WAIT,
         });
         let mut clients = JoinSet::new();
         let mut stopped = pin!(async {
