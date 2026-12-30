@@ -51,9 +51,6 @@ const INDEX_STEP_BYTES: usize = 4 * 1024 * 1024;
 /// How many merges of data files go on at once.
 const MAX_MERGES: usize = 3;
 const SPACE_WARNING_EVERY: Duration = Duration::from_secs(60);
-/// Merged files with more records than this are deleted on another thread. That can take a second
-/// for hundreds of millions, and writes would wait for it.
-const MAX_QUICK_DELETE: u64 = 1_000_000;
 /// How many large merges of branches are prepared at once.
 const MAX_PLANS: usize = 2;
 
@@ -538,7 +535,6 @@ impl LsmEngine {
             merging: Vec::new(),
             waits_for_merge: BTreeSet::new(),
             lacked_space: None,
-            merged: Vec::new(),
             planning: Vec::new(),
             waiting: VecDeque::new(),
             commands: commands.clone(),
@@ -1360,8 +1356,6 @@ struct Writer {
     waits_for_merge: BTreeSet<BranchId>,
     /// When the log last said that the disk has no room for a merge.
     lacked_space: Option<Instant>,
-    /// Files that were merged into others, until no branch has them any more.
-    merged: Vec<Arc<DataFile>>,
     /// Large merges of branches, and those that wait for their turn.
     planning: Vec<Planning>,
     waiting: VecDeque<Queued>,
@@ -1384,7 +1378,6 @@ struct Writer {
 /// Data files that are being merged into one, on a thread of their own.
 struct Merging {
     inputs: Vec<FileId>,
-    files: Vec<Arc<DataFile>>,
     /// How large the inputs are together.
     size: u64,
     /// What is written until the new file is complete.
@@ -1511,9 +1504,6 @@ impl Writer {
         let refreshed = std::mem::take(&mut batch.refreshed);
         let released = std::mem::take(&mut batch.released);
         let committed = self.commit(batch).is_ok();
-        if !self.merged.is_empty() {
-            drop_files(std::mem::take(&mut self.merged));
-        }
         if committed {
             self.note_due(written);
             self.check_for_merges.extend(released);
@@ -1713,9 +1703,7 @@ impl Writer {
                 inputs,
                 output,
             } => {
-                if let Some(at) = self.merging.iter().position(|m| m.inputs == inputs) {
-                    self.merged.append(&mut self.merging.remove(at).files);
-                }
+                self.merging.retain(|merging| merging.inputs != inputs);
                 // Not after a failure, or the same merge would start again right away.
                 if output.is_ok() {
                     self.check_for_merges.append(&mut self.waits_for_merge);
@@ -2202,7 +2190,7 @@ impl Writer {
             );
             let output = self.folder.path.join(temporary_name(id));
             let size = inputs.iter().map(|file| file.table().size()).sum();
-            let (merged, files) = (numbers.clone(), inputs.clone());
+            let merged = numbers.clone();
             let thread = thread::Builder::new()
                 .name("compaction".to_string())
                 .spawn(move || {
@@ -2221,7 +2209,6 @@ impl Writer {
                 Ok(thread) => {
                     self.merging.push(Merging {
                         inputs: numbers,
-                        files,
                         size,
                         output,
                         thread,
@@ -2290,18 +2277,6 @@ impl Writer {
 }
 
 /// The result of a thread, with a panic as an error.
-/// Lets go of files that are deleted once nothing uses them.
-fn drop_files(files: Vec<Arc<DataFile>>) {
-    let count: u64 = files.iter().map(|file| file.table().count()).sum();
-    if count > MAX_QUICK_DELETE {
-        // Without a new thread, they are dropped here. If the server stops before this is done,
-        // the next start deletes them.
-        let _ = thread::Builder::new()
-            .name("file-delete".to_string())
-            .spawn(move || drop(files));
-    }
-}
-
 fn joined<T>(result: thread::Result<Result<T>>) -> Result<T> {
     result.unwrap_or_else(|_| {
         Err(DatastoreError::WriteFailed(

@@ -25,6 +25,7 @@ use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
+use std::thread;
 
 use tracing::warn;
 
@@ -52,6 +53,9 @@ const MAX_RATIO: u64 = 255;
 /// memory together for searches, and have an index together. Each is a part, numbered by its
 /// stretch.
 const PART_SIZE: u64 = 256 * 1024;
+/// Files with more records than this are deleted on another thread. For hundreds of millions that
+/// takes seconds, and all writes would wait if the thread that saves them was the last to use one.
+const MAX_QUICK_DROP: u64 = 1_000_000;
 const FOOTER_SIZE: usize = 24;
 const CRC_SIZE: usize = 4;
 
@@ -1048,14 +1052,28 @@ impl Table {
 impl Drop for Table {
     fn drop(&mut self) {
         self.open_files.close(self.id);
-        self.block_cache()
-            .forget(self.in_cache, 0..self.blocks.len());
-        if !self.unused.load(SeqCst) {
-            return;
-        }
-        if let Err(e) = fs::remove_file(&self.path) {
-            // Only wasted space. The next start tries again.
-            warn!("Could not delete {}: {}", self.path.display(), e);
+        let (open_files, in_cache) = (self.open_files.clone(), self.in_cache);
+        let blocks = std::mem::take(&mut self.blocks);
+        let filter = std::mem::take(&mut self.bloom.bits);
+        let unused = self.unused.load(SeqCst).then(|| self.path.clone());
+        let clean_up = move || {
+            open_files.blocks.forget(in_cache, 0..blocks.len());
+            drop((blocks, filter));
+            let Some(path) = unused else {
+                return;
+            };
+            if let Err(e) = fs::remove_file(&path) {
+                // Only wasted space. The next start tries again.
+                warn!("Could not delete {}: {}", path.display(), e);
+            }
+        };
+        if self.count > MAX_QUICK_DROP {
+            // If there can be no new thread, the file stays until the next start.
+            let _ = thread::Builder::new()
+                .name("file-delete".to_string())
+                .spawn(clean_up);
+        } else {
+            clean_up();
         }
     }
 }
