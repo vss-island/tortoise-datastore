@@ -56,6 +56,34 @@ impl Drop for Redis {
     }
 }
 
+/// Goes on after a login that failed, and says OK if a write after it worked.
+#[tokio::test(flavor = "multi_thread")]
+async fn redis_cli_never_writes_to_main_for_a_branch() {
+    let server = client::Server::start(None).await;
+    let mut main = server.connect().await;
+    main.expect(&["BRANCH.CREATE", "try"], "OK").await;
+    for (user, works) in [("try:x", true), ("try", false), ("gone:x", false)] {
+        let address = format!("redis://{user}@{}", server.address);
+        let ran = tokio::process::Command::new("redis-cli")
+            .args(["-u", &address, "SET", "a", "1"])
+            .env_remove("REDISCLI_AUTH")
+            .output();
+        let output = match ran.await {
+            Ok(output) => output,
+            Err(e) => {
+                let needed = std::env::var_os("TORTOISE_NEED_REDIS").is_some();
+                assert!(!needed, "redis-cli doesn't start: {e}");
+                eprintln!("Skipped, because redis-cli doesn't start: {e}");
+                return;
+            }
+        };
+        let answer = String::from_utf8_lossy(&output.stdout);
+        let expected = if works { "OK" } else { "NOAUTH" };
+        assert!(answer.contains(expected), "{address}: {output:?}");
+        main.expect(&["GET", "a"], "nil").await;
+    }
+}
+
 trait Stream: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin> Stream for T {}
 

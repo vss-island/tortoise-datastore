@@ -316,7 +316,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
     /// Waits for the next command. Before it does, it sends the answers so far.
     async fn next_command(&mut self) -> Result<Command, End> {
         loop {
-            let authenticated = self.session.is_authenticated();
+            let authenticated = !self.session.is_stranger();
             if let Some(command) = self.parser.next(&mut self.input, authenticated)? {
                 self.command_since = None;
                 self.last = self.stopping;

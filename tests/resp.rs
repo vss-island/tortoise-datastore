@@ -1148,3 +1148,33 @@ async fn each_branch_tells_its_own_changes() {
     assert!(agent.read().await.starts_with("-NOBRANCH"));
     agent.expect_error(&["KV.CHANGES"], "NOBRANCH").await;
 }
+
+/// Clients like redis-cli go on after a login that failed, and must not change `main` then.
+#[tokio::test]
+async fn a_failed_login_does_not_lead_to_main() {
+    let server = Server::start(None).await;
+    let mut main = server.connect().await;
+    main.expect(&["BRANCH.CREATE", "try"], "OK").await;
+    for (login, error) in [
+        // What redis-cli makes of redis://try@host.
+        (&["AUTH", "try"][..], "ERR"),
+        (&["AUTH", "gone", "x"], "NOBRANCH"),
+        (&["HELLO", "3", "AUTH", "gone", "x"], "NOBRANCH"),
+    ] {
+        let mut client = server.connect().await;
+        client.expect_error(login, error).await;
+        client.expect_error(&["SET", "a", "1"], "NOAUTH").await;
+        let large = "v".repeat(10_000);
+        client.expect_error(&["SET", "a", &large], "NOAUTH").await;
+        // It can still log in, and a mistake after that changes nothing.
+        client.expect(&["AUTH", "try", "x"], "OK").await;
+        client.expect_error(login, error).await;
+        client.expect(&["SET", "a", "1"], "OK").await;
+    }
+    main.expect(&["GET", "a"], "nil").await;
+    main.expect_error(&["BRANCH.CREATE", "default"], "ERR")
+        .await;
+    // As clients send a password without a user in RESP 3.
+    main.expect(&["AUTH", "default", "x"], "OK").await;
+    main.expect(&["GET", "a"], "nil").await;
+}

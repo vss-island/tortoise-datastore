@@ -29,6 +29,9 @@ type Answer = Result<Reply, Failure>;
 /// The longest time that a client can ask to wait for changes.
 pub const MAX_WAIT: Duration = Duration::from_secs(60 * 60);
 
+/// The user that clients send if they were given only a password.
+const DEFAULT_USER: &str = "default";
+
 /// Label of the metrics for all commands that don't exist.
 const UNKNOWN: &str = "unknown";
 
@@ -172,8 +175,10 @@ impl<'a> Session<'a> {
         }
     }
 
-    pub fn is_authenticated(&self) -> bool {
-        self.caller.is_some()
+    /// Whether this may be somebody without a token, who only gets a little room and time. Without
+    /// tokens, everybody may use the server, also after a login that failed.
+    pub fn is_stranger(&self) -> bool {
+        self.caller.is_none() && self.shared.access.is_enabled()
     }
 
     /// Works out what to do for a command, without doing it yet.
@@ -556,6 +561,12 @@ impl<'a> Session<'a> {
             }
             "BRANCH.CREATE" => {
                 let name = arguments.text()?.parse::<BranchName>()?;
+                if name.as_str() == DEFAULT_USER {
+                    return Err(Failure::new(format!(
+                        "A branch can't be named {DEFAULT_USER}, because that user stands for no \
+                         branch in the address of the server"
+                    )));
+                }
                 let mut parent = self.branch.clone();
                 let mut expires_at = None;
                 while let Some(option) = arguments.option()? {
@@ -811,22 +822,51 @@ impl<'a> Session<'a> {
     }
 
     /// The user is the branch to work on, so that the address of the server is all that a client
-    /// needs. `default` is what clients send if they were given only a password.
+    /// needs, except for `DEFAULT_USER`.
     fn log_in(&mut self, user: Option<String>, token: String) -> Result<(), Failure> {
         self.must_not_watch()?;
+        let logged_in = self.find_login(user, token);
+        match logged_in {
+            Ok((caller, branch)) => {
+                self.branch = branch;
+                self.caller = Some(caller);
+                Ok(())
+            }
+            Err(failure) => {
+                // Without tokens, this client could do everything before it tried. Some go on after
+                // the error, like redis-cli, and would change `main` instead of their branch.
+                if self.caller.as_ref().is_some_and(|c| !c.has_logged_in()) {
+                    self.forget_caller();
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    fn find_login(
+        &self,
+        user: Option<String>,
+        token: String,
+    ) -> Result<(Caller, BranchName), Failure> {
+        if user.is_none() && !self.shared.access.is_enabled() {
+            // From redis://try-1@host, redis-cli sends the branch as a password. Redis refuses
+            // passwords that it doesn't need too.
+            return Err(Failure::new(
+                "This server needs no password. To work on a branch, send its name and any \
+                 password, as in redis://try-1:x@127.0.0.1:8089",
+            ));
+        }
         let caller = Caller::new(&self.shared.access, &self.shared.engine, Some(token));
         let caller = caller.map_err(|_| Failure::with_code("WRONGPASS", "invalid token"))?;
         let branch = match user {
-            Some(name) if !name.is_empty() && name != "default" => {
+            Some(name) if !name.is_empty() && name != DEFAULT_USER => {
                 let name = existing_branch(name)?;
                 caller.branch(&name, Access::Read)?.snapshot()?;
                 name
             }
             _ => caller.only_branch()?.unwrap_or_else(BranchName::main),
         };
-        self.branch = branch;
-        self.caller = Some(caller);
-        Ok(())
+        Ok((caller, branch))
     }
 
     /// Watched keys belong to the current branch, and dropping them without a word would let the

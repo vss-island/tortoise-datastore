@@ -92,7 +92,7 @@ fn links_lead_somewhere() {
     assert!(broken.is_empty(), "broken links: {broken:#?}");
 }
 
-/// Without a password, redis-cli and other clients leave out the branch and write to `main`.
+/// Without a password, some clients leave out the branch and write to `main`.
 #[test]
 fn addresses_with_a_branch_have_a_password() {
     for page in pages() {

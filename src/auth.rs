@@ -461,6 +461,11 @@ impl Caller {
         })
     }
 
+    /// Whether somebody logged in, rather than just connected to a server without tokens.
+    pub(crate) fn has_logged_in(&self) -> bool {
+        self.token.is_some()
+    }
+
     /// Whether the token still works. It can be revoked or expire at any time.
     pub(crate) fn is_valid(&self) -> bool {
         self.access.role(self.token.as_deref()).is_ok()
