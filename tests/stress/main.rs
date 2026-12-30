@@ -20,7 +20,9 @@
 //! What it checks:
 //!
 //! - Workers read, write, scan, branch, merge and drop. Each answer has to be the exact one.
-//! - The same for sets of vectors, which they also search, with each kind of distance.
+//! - The same for sets of vectors, which they also search by similarity, with each kind of
+//!   distance, and by words.
+//! - They ask which keys have changed. None may be missing, also if a client waits for it.
 //! - Now and then a worker sends several at once: a large merge, and changes to both branches.
 //!   Some order of them has to explain all answers and what is there afterwards.
 //! - They also move amounts between shared accounts, which shows lost and half-made updates.
@@ -134,6 +136,10 @@ pub struct Shared {
     pub merges: AtomicU64,
     /// Large merges with other requests at the same time.
     pub races: AtomicU64,
+    /// Changes that a listener has heard of.
+    pub heard: AtomicU64,
+    /// Clients that waited for a change.
+    pub waits: AtomicU64,
     requests: AtomicU64,
     checks: AtomicU64,
     backups: AtomicU64,
@@ -221,6 +227,11 @@ impl Shared {
                 None => thread::sleep(Duration::from_millis(5)),
             }
         }
+    }
+
+    /// How many requests were answered so far.
+    pub fn requests(&self) -> u64 {
+        self.requests.load(SeqCst)
     }
 
     pub fn answered(&self, took: Duration, is_write: bool) {
@@ -395,7 +406,7 @@ fn control(
 fn report(shared: &Shared, totals: &Totals, data: &Path, seconds: u64) {
     let slowest = std::mem::take(&mut *shared.slowest.lock().unwrap());
     println!(
-        "{seconds} s: {} requests, {} merges, {} races, {} transfers, {} kills, {} stops, {} interrupted \
+        "{seconds} s: {} requests, {} merges, {} races, {} transfers, {} changes heard, {} waits, {} kills, {} stops, {} interrupted \
          starts, {} takeovers, {} checks, {} backups, {} of the copy, {} log rewrites, {} data file merges, {} MB of memory at \
          most, {} MB on disk. Longest since the last report: read {:.0?}, write {:.0?}, start \
          {:.0?}, check {:.0?}",
@@ -403,6 +414,8 @@ fn report(shared: &Shared, totals: &Totals, data: &Path, seconds: u64) {
         shared.merges.load(SeqCst),
         shared.races.load(SeqCst),
         shared.transfers(),
+        shared.heard.load(SeqCst),
+        shared.waits.load(SeqCst),
         totals.kills,
         totals.stops,
         totals.interrupted_starts,
@@ -630,6 +643,8 @@ fn answers_match_a_model_through_kills_and_backups() {
         takeovers: AtomicU64::new(0),
         merges: AtomicU64::new(0),
         races: AtomicU64::new(0),
+        heard: AtomicU64::new(0),
+        waits: AtomicU64::new(0),
         requests: AtomicU64::new(0),
         checks: AtomicU64::new(0),
         backups: AtomicU64::new(0),
@@ -721,6 +736,7 @@ fn answers_match_a_model_through_kills_and_backups() {
     assert!(shared.backups.load(SeqCst) > 0);
     assert!(shared.merges.load(SeqCst) > 0 && shared.transfers() > 0);
     assert!(shared.copy_checks.load(SeqCst) > 0);
+    assert!(shared.heard.load(SeqCst) > 0 && shared.waits.load(SeqCst) > 0);
 }
 
 struct FailOnPanic(Arc<Shared>);

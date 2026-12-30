@@ -46,6 +46,15 @@ pub enum Ask {
         start: Option<Text>,
         limit: usize,
     },
+    /// Which keys changed since a position, or only the position of now if there is none.
+    Hear {
+        branch: String,
+        since: Option<Text>,
+        prefix: Option<String>,
+        limit: usize,
+        /// In milliseconds.
+        wait: u64,
+    },
     /// Stores the value, or deletes the key if there is none.
     Set {
         branch: String,
@@ -150,6 +159,7 @@ impl Ask {
             Get { .. }
                 | Scan { .. }
                 | Changes { .. }
+                | Hear { .. }
                 | Branches
                 | Search { .. }
                 | CountVectors { .. }
@@ -180,6 +190,10 @@ pub enum Answer {
     /// A page, and the key that the next one starts with.
     Keys(Vec<Item>, Option<Text>),
     Changes(Vec<Change>, Option<Text>),
+    /// The keys that changed, and the position to go on from.
+    Heard(Text, Vec<Text>),
+    /// The server can't tell what changed since then.
+    OldPosition,
     /// The new version of the key, or `None` if it was deleted.
     Set(Option<Text>),
     Updated(Vec<KeyVersion>),

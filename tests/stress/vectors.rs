@@ -36,7 +36,10 @@ pub enum Target {
 
 #[derive(Debug, Clone)]
 pub struct Query {
-    pub target: Target,
+    /// Words to look for in the attribute `w`. If there is a target too, both results are combined.
+    pub words: Option<Text>,
+    /// There is always at least one of the two.
+    pub target: Option<Target>,
     pub count: usize,
     /// Finds only those whose attribute `n` is below this.
     pub below: Option<u64>,
@@ -331,6 +334,183 @@ fn numbers_of(bytes: &[u8]) -> Vec<f32> {
     numbers.iter().map(|n| f32::from_le_bytes(*n)).collect()
 }
 
+/// The words of a text in lower case. This only knows what the test uses: of all characters that
+/// are words by themselves, these two.
+fn words_of(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    for c in text.chars().chain([' ']) {
+        let is_alone = ['東', '京'].contains(&c);
+        if c.is_alphanumeric() && !is_alone {
+            word.push(c);
+            continue;
+        }
+        if !word.is_empty() {
+            words.push(std::mem::take(&mut word).to_lowercase());
+        }
+        if is_alone {
+            words.push(c.to_string());
+        }
+    }
+    words
+}
+
+/// All words in the attribute `w`, sorted, or `None` if it has no text.
+fn text_of(attributes: &str) -> Option<Vec<String>> {
+    let json = serde_json::from_str::<Json>(attributes).unwrap_or_default();
+    let mut words = match &json["w"] {
+        Json::String(text) => words_of(text),
+        Json::Array(texts) => {
+            let texts: Vec<&str> = texts.iter().filter_map(Json::as_str).collect();
+            if texts.is_empty() {
+                return None;
+            }
+            texts.into_iter().flat_map(words_of).collect()
+        }
+        _ => return None,
+    };
+    words.sort();
+    Some(words)
+}
+
+/// The elements that a search can find.
+type Elements<'a> = BTreeMap<Text, (&'a [u8], &'a str)>;
+
+/// An element with its score. Those with the same `content` have exactly the same score.
+struct Scored {
+    score: f64,
+    content: Vec<u8>,
+}
+
+/// How well each text with one of the words fits, by the formula BM25.
+fn score_words(elements: &Elements, words: &str) -> BTreeMap<Text, Scored> {
+    let texts = elements.iter();
+    let texts = texts.filter_map(|(name, (_, attributes))| Some((name, text_of(attributes)?)));
+    let texts: Vec<(&Text, Vec<String>)> = texts.collect();
+    let count = texts.len() as f64;
+    let average = texts.iter().map(|(_, text)| text.len()).sum::<usize>() as f64 / count;
+    let mut wanted = words_of(words);
+    wanted.sort();
+    wanted.dedup();
+    let mut scores = BTreeMap::new();
+    for word in wanted {
+        let having = texts.iter().filter(|(_, text)| text.contains(&word));
+        let having = having.count() as f64;
+        let weight = (1.0 + (count - having + 0.5) / (having + 0.5)).ln();
+        for (name, text) in &texts {
+            let times = text.iter().filter(|other| **other == word).count() as f64;
+            if times > 0.0 {
+                let length = 0.25 + 0.75 * text.len() as f64 / average;
+                let score = scores.entry(Text::clone(name)).or_insert_with(|| Scored {
+                    score: 0.0,
+                    content: text.join(" ").into(),
+                });
+                score.score += weight * times * 2.2 / (times + 1.2 * length);
+            }
+        }
+    }
+    scores
+}
+
+/// The first and the last place that each can have when the best is first. Those with exactly the
+/// same score come in the order of their names, but the test can't tell scores apart that differ
+/// by less than the rounding.
+fn places(scores: &BTreeMap<Text, Scored>) -> BTreeMap<&Text, (usize, usize)> {
+    let place = |name: &Text, own: &Scored| {
+        let (mut first, mut last) = (1, 1);
+        for (other_name, other) in scores {
+            let (surely, maybe) = if other.content == own.content {
+                (other_name < name, other_name < name)
+            } else {
+                let more = other.score - own.score;
+                (more > 2.0 * TOLERANCE, more >= -2.0 * TOLERANCE)
+            };
+            first += usize::from(surely);
+            last += usize::from(maybe);
+        }
+        (first, last)
+    };
+    let places = scores.iter();
+    places.map(|(name, own)| (name, place(name, own))).collect()
+}
+
+/// Checks the answer to a search by words and by a vector. Each gives an element points for its
+/// place among the best ones.
+fn check_combined(
+    elements: &Elements,
+    searches: &[BTreeMap<Text, Scored>],
+    count: usize,
+    hits: &[Hit],
+) -> Result<(), String> {
+    let deep = (4 * count).max(100);
+    let points = |place: usize| match place <= deep {
+        true => 1.0 / (60.0 + place as f64),
+        false => 0.0,
+    };
+    // The fewest and the most points.
+    let mut expected: BTreeMap<&Text, (f64, f64)> = BTreeMap::new();
+    for scores in searches {
+        for (name, (first, last)) in places(scores) {
+            let sum = expected.entry(name).or_default();
+            sum.0 += points(last);
+            sum.1 += points(first);
+        }
+    }
+    // Far less than what one place makes.
+    let rounding = 1e-9;
+    let mut last: Option<(f64, &Text)> = None;
+    for hit in hits {
+        let score: f64 = (hit.score.parse()).map_err(|_| format!("the score {}", hit.score))?;
+        let element = &hit.element;
+        // Taken out, so finding it twice is an error too.
+        let (least, most) = expected.remove(element).unwrap_or_default();
+        if score <= 0.0 || score < least - rounding || score > most + rounding {
+            return Err(format!(
+                "{element:?} has the score {score}, expected {least} to {most}"
+            ));
+        }
+        check_attributes(hit, elements[element].1)?;
+        check_order(last, (score, element))?;
+        last = Some((score, element));
+    }
+    if hits.len() > count {
+        return Err(format!("found {}, which are too many", hits.len()));
+    }
+    let worst = last.filter(|_| hits.len() == count);
+    let worst = worst.map_or(0.0, |(score, _)| score);
+    match expected.iter().find(|(_, (s, _))| *s > worst + rounding) {
+        Some((name, (score, _))) => Err(format!("{name:?} with the score {score} is missing")),
+        None => Ok(()),
+    }
+}
+
+fn check_attributes(hit: &Hit, expected: &str) -> Result<(), String> {
+    if hit.attributes.as_deref().unwrap_or("") == expected {
+        return Ok(());
+    }
+    let Hit {
+        element,
+        attributes,
+        ..
+    } = hit;
+    Err(format!(
+        "{element:?} has {attributes:?}, expected {expected:?}"
+    ))
+}
+
+/// Highest score first, then by name.
+fn check_order(last: Option<(f64, &Text)>, next: (f64, &Text)) -> Result<(), String> {
+    let in_order = last.is_none_or(|(score, name)| match score.total_cmp(&next.0) {
+        Ordering::Greater => true,
+        Ordering::Equal => name < next.1,
+        Ordering::Less => false,
+    });
+    match in_order {
+        true => Ok(()),
+        false => Err(format!("{:?} is not in order", next.1)),
+    }
+}
+
 /// Checks the answer to a search. Vectors whose scores differ by less than the rounding can come
 /// in any order.
 pub fn check_search(
@@ -347,14 +527,16 @@ pub fn check_search(
         return same(Answer::Hits(Vec::new()));
     };
     let target = match &query.target {
-        Target::Numbers(numbers) => numbers.clone(),
-        Target::Element(element) => match values.get(&set.key(element)) {
-            Some(held) => numbers_of(split(&held.value).0),
+        None => None,
+        Some(Target::Numbers(numbers)) => Some(numbers.clone()),
+        Some(Target::Element(element)) => match values.get(&set.key(element)) {
+            Some(held) => Some(numbers_of(split(&held.value).0)),
             None => return same(Answer::NoElement),
         },
     };
     let distance = set.shape.distance;
-    if target.len() != set.shape.dimensions {
+    let is_wrong = |target: &Vec<f32>| target.len() != set.shape.dimensions;
+    if target.as_ref().is_some_and(is_wrong) {
         return same(Answer::WrongDimensions);
     }
     let least = match (distance, query.epsilon) {
@@ -364,15 +546,14 @@ pub fn check_search(
         (Distance::Euclidean, Some(epsilon)) => 0.0 - epsilon,
     };
     // Below, higher is always better.
-    let sign = if distance == Distance::Euclidean {
-        -1.0
-    } else {
-        1.0
+    let sign = match (&target, distance) {
+        (Some(_), Distance::Euclidean) => -1.0,
+        _ => 1.0,
     };
     let Answer::Hits(hits) = answer else {
         return Err(format!("got {answer:?}, expected vectors"));
     };
-    let mut expected: BTreeMap<Text, (f64, &str)> = set
+    let elements: Elements = set
         .elements(values)
         .filter(|(_, _, attributes)| {
             query.below.is_none_or(|below| {
@@ -380,55 +561,57 @@ pub fn check_search(
                 json["n"].as_u64().is_some_and(|n| n < below)
             })
         })
-        .map(|(name, numbers, attributes)| {
-            let score = score(distance, &target, &numbers_of(numbers));
-            (name, (sign * score, attributes))
-        })
+        .map(|(name, numbers, attributes)| (name, (numbers, attributes)))
         .collect();
+    let similar = target.map(|target| {
+        let scored = elements.iter().map(|(name, (numbers, _))| {
+            let score = sign * score(distance, &target, &numbers_of(numbers));
+            let content = numbers.to_vec();
+            (name.clone(), Scored { score, content })
+        });
+        scored.collect::<BTreeMap<_, _>>()
+    });
+    let by_words = query.words.as_ref();
+    let by_words = by_words.map(|words| score_words(&elements, words));
+    let mut searches: Vec<_> = by_words.into_iter().chain(similar).collect();
+    if searches.len() > 1 {
+        return check_combined(&elements, &searches, query.count, hits);
+    }
+    let mut expected = searches.pop().expect("there are words or a target");
     let mut last: Option<(f64, &Text)> = None;
-    for Hit {
-        element,
-        score,
-        attributes,
-    } in hits
-    {
+    let mut last_content = Vec::new();
+    for hit in hits {
+        let (element, score) = (&hit.element, &hit.score);
         let found: f64 = score.parse().map_err(|_| format!("the score {score}"))?;
         let found = 0.0 + sign * found;
         // Taken out, so finding it twice is an error too.
-        let Some((right, right_attributes)) = expected.remove(element) else {
+        let Some(Scored { score, content }) = expected.remove(element) else {
             return Err(format!("found {element:?}, which should not be there"));
         };
-        if (found - right).abs() > TOLERANCE || right < least - TOLERANCE {
+        if (found - score).abs() > TOLERANCE || score < least - TOLERANCE {
             return Err(format!(
-                "{element:?} has the score {found}, expected {right}, at least {least}"
+                "{element:?} has the score {found}, expected {score}, at least {least}"
             ));
         }
-        if attributes.as_deref().unwrap_or("") != right_attributes {
-            return Err(format!(
-                "{element:?} has {attributes:?}, expected {right_attributes:?}"
-            ));
-        }
-        let in_order = last.is_none_or(|(score, name)| match score.total_cmp(&found) {
-            Ordering::Greater => true,
-            Ordering::Equal => name < element,
-            Ordering::Less => false,
-        });
-        if !in_order {
-            return Err(format!("{element:?} is not in order"));
-        }
+        check_attributes(hit, elements[element].1)?;
+        check_order(last, (found, element))?;
         last = Some((found, element));
+        last_content = content;
     }
     if hits.len() > query.count {
         return Err(format!("found {}, which are too many", hits.len()));
     }
     // All others are worse than the last one, or not good enough.
-    let worst = match last {
-        Some((score, _)) if hits.len() == query.count => score.max(least),
-        _ => least,
-    };
-    let missing = expected.iter().find(|(_, (s, _))| *s > worst + TOLERANCE);
+    let last = last.filter(|_| hits.len() == query.count);
+    let worst = last.map_or(least, |(score, _)| score.max(least));
+    let missing = expected.iter().find(|(name, other)| {
+        let is_before = last.is_some_and(|(_, last)| *name < last);
+        other.score > worst + TOLERANCE || (is_before && other.content == last_content)
+    });
     match missing {
-        Some((name, (score, _))) => Err(format!("{name:?} with the score {score} is missing")),
+        Some((name, Scored { score, .. })) => {
+            Err(format!("{name:?} with the score {score} is missing"))
+        }
         None => Ok(()),
     }
 }
