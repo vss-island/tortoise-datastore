@@ -98,6 +98,8 @@ struct State {
     failed: usize,
     /// What the first operation was that failed, to explain a failed test.
     first_failure: Option<String>,
+    /// How many bytes fit on it, if that is limited. Writing more doesn't fail.
+    size: Option<u64>,
 }
 
 #[derive(Default, Clone)]
@@ -174,6 +176,11 @@ impl Disk {
         let mut state = self.state();
         state.failing = None;
         state.failed
+    }
+
+    /// From here on, `free_space` tells how much is left of this many bytes.
+    pub fn leave_space(&self, bytes: u64) {
+        self.state().size = Some(used_space(&self.root) + bytes);
     }
 
     /// How many operations there were, reads included.
@@ -733,6 +740,28 @@ fn change(
     change()?;
     note(&mut state);
     Ok(())
+}
+
+pub fn free_space(dir: &Path) -> Option<u64> {
+    let Some(disk) = disk_of(dir) else {
+        return super::space::free_space(dir);
+    };
+    let Some(size) = disk.state().size else {
+        return super::space::free_space(dir);
+    };
+    Some(size.saturating_sub(used_space(&disk.root)))
+}
+
+fn used_space(dir: &Path) -> u64 {
+    let entries = real::read_dir(dir).unwrap().map(|entry| entry.unwrap());
+    let used = entries.map(|entry| match entry.path().is_dir() {
+        true => used_space(&entry.path()),
+        // Copies for tests, see `Table::delete_when_unused`.
+        false if entry.path().extension().is_some_and(|e| e == "deleted") => 0,
+        // It can be deleted at any time.
+        false => entry.metadata().map_or(0, |file| file.len()),
+    });
+    used.sum()
 }
 
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {

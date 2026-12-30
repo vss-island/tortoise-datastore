@@ -25,6 +25,7 @@ use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
+use std::thread;
 
 use tracing::warn;
 
@@ -52,6 +53,9 @@ const MAX_RATIO: u64 = 255;
 /// memory together for searches, and have an index together. Each is a part, numbered by its
 /// stretch.
 const PART_SIZE: u64 = 256 * 1024;
+/// Files with more records than this are deleted on another thread. For hundreds of millions that
+/// takes seconds, and all writes would wait if the thread that saves them was the last to use one.
+const MAX_QUICK_DROP: u64 = 1_000_000;
 const FOOTER_SIZE: usize = 24;
 const CRC_SIZE: usize = 4;
 
@@ -115,7 +119,9 @@ impl Bloom {
         let bits = (expected_keys * BLOOM_BITS_PER_KEY).max(64);
         Bloom {
             hashes: BLOOM_HASHES,
-            bits: vec![0; bits.div_ceil(8) as usize],
+            // From about 3.4 billion keys on there are fewer bits for each, because the length is
+            // stored in 32 bits.
+            bits: vec![0; bits.div_ceil(8).min(u32::MAX.into()) as usize],
         }
     }
 
@@ -175,12 +181,6 @@ impl BlockHandle {
     }
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
-    out.extend_from_slice(&length(bytes)?.to_le_bytes());
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-
 fn length(bytes: &[u8]) -> Result<u32> {
     u32::try_from(bytes.len()).map_err(|_| {
         std::io::Error::new(
@@ -189,6 +189,148 @@ fn length(bytes: &[u8]) -> Result<u32> {
         )
         .into()
     })
+}
+
+/// Writes the part of a file after its records piece by piece. With a billion records it has
+/// gigabytes, too much to put together in memory first.
+struct MetaWriter<'a> {
+    file: &'a mut BufWriter<File>,
+    crc: crc32fast::Hasher,
+    len: u64,
+    unsynced: usize,
+}
+
+impl MetaWriter<'_> {
+    fn put(&mut self, bytes: &[u8]) -> Result<()> {
+        for bytes in bytes.chunks(SYNC_EVERY) {
+            self.crc.update(bytes);
+            self.file.write_all(bytes)?;
+            self.len += bytes.len() as u64;
+            self.unsynced += bytes.len();
+            if self.unsynced >= SYNC_EVERY {
+                self.file.flush()?;
+                self.file.get_ref().sync_data()?;
+                self.unsynced = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn put_prefixed(&mut self, bytes: &[u8]) -> Result<()> {
+        self.put(&length(bytes)?.to_le_bytes())?;
+        self.put(bytes)
+    }
+}
+
+/// Reads that part again, also piece by piece.
+struct MetaReader<'a> {
+    file: &'a File,
+    /// What has been read from the file but not taken yet is `buffer[taken..]`.
+    buffer: Vec<u8>,
+    taken: usize,
+    offset: u64,
+    /// Without the checksum.
+    end: u64,
+    crc: crc32fast::Hasher,
+}
+
+/// Why `MetaReader` can't go on.
+enum Unreadable {
+    Disk(std::io::Error),
+    /// The fields don't fit together. The checksum tells whether the file has been changed.
+    Damaged,
+}
+
+impl From<std::io::Error> for Unreadable {
+    fn from(error: std::io::Error) -> Unreadable {
+        Unreadable::Disk(error)
+    }
+}
+
+impl MetaReader<'_> {
+    const BUFFER: u64 = 256 * 1024;
+
+    /// How many bytes are left to take.
+    fn left(&self) -> u64 {
+        self.end - self.offset + (self.buffer.len() - self.taken) as u64
+    }
+
+    /// Appends the next bytes of the file to the buffer.
+    fn fill(&mut self) -> std::result::Result<(), Unreadable> {
+        let len = (self.end - self.offset).min(Self::BUFFER) as usize;
+        self.buffer.drain(..self.taken);
+        self.taken = 0;
+        let old = self.buffer.len();
+        self.buffer.resize(old + len, 0);
+        read_exact_at(self.file, &mut self.buffer[old..], self.offset)?;
+        self.crc.update(&self.buffer[old..]);
+        self.offset += len as u64;
+        Ok(())
+    }
+
+    fn take(&mut self, len: usize) -> std::result::Result<&[u8], Unreadable> {
+        if len as u64 > self.left() {
+            return Err(Unreadable::Damaged);
+        }
+        while self.buffer.len() - self.taken < len {
+            self.fill()?;
+        }
+        let start = self.taken;
+        self.taken += len;
+        Ok(&self.buffer[start..self.taken])
+    }
+
+    /// Like `take`, but for many bytes, which don't go through the buffer.
+    fn take_many(&mut self, len: usize) -> std::result::Result<Vec<u8>, Unreadable> {
+        if len as u64 > self.left() {
+            return Err(Unreadable::Damaged);
+        }
+        let mut bytes = vec![0; len];
+        let buffered = len.min(self.buffer.len() - self.taken);
+        bytes[..buffered].copy_from_slice(&self.buffer[self.taken..][..buffered]);
+        self.taken += buffered;
+        for part in bytes[buffered..].chunks_mut(SYNC_EVERY) {
+            read_exact_at(self.file, part, self.offset)?;
+            self.crc.update(part);
+            self.offset += part.len() as u64;
+        }
+        Ok(bytes)
+    }
+
+    fn array<const N: usize>(&mut self) -> std::result::Result<[u8; N], Unreadable> {
+        let bytes = self.take(N)?;
+        Ok(bytes.try_into().expect("as many as asked for"))
+    }
+
+    fn u32(&mut self) -> std::result::Result<u32, Unreadable> {
+        self.array().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> std::result::Result<u64, Unreadable> {
+        self.array().map(u64::from_le_bytes)
+    }
+
+    fn u128(&mut self) -> std::result::Result<u128, Unreadable> {
+        self.array().map(u128::from_le_bytes)
+    }
+
+    fn prefixed_string(&mut self) -> std::result::Result<String, Unreadable> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?.to_vec();
+        String::from_utf8(bytes).map_err(|_| Unreadable::Damaged)
+    }
+
+    /// The checksum of everything, also of what hasn't been taken.
+    fn checksum(mut self) -> std::io::Result<u32> {
+        while self.offset < self.end {
+            self.taken = self.buffer.len();
+            match self.fill() {
+                Err(Unreadable::Disk(error)) => return Err(error),
+                Err(Unreadable::Damaged) | Ok(()) => {}
+            }
+        }
+        Ok(self.crc.finalize())
+    }
 }
 
 /// Reads fields off the front of a buffer. `None` means it ended too early.
@@ -224,6 +366,7 @@ impl<'a> Cursor<'a> {
         String::from_utf8(self.take(len)?.to_vec()).ok()
     }
 
+    #[cfg(any(test, fuzzing))]
     fn prefixed_string(&mut self) -> Option<String> {
         let len = self.u32()? as usize;
         self.string(len)
@@ -280,6 +423,15 @@ impl<'a> Cursor<'a> {
             timestamp,
         })
     }
+}
+
+/// A record whose key and value are still where they were read.
+#[derive(Clone, Copy)]
+pub struct BorrowedRecord<'a> {
+    pub key: &'a str,
+    /// `None` if the key was deleted.
+    pub value: Option<&'a [u8]>,
+    pub timestamp: u128,
 }
 
 /// Splits the trailing checksum off `bytes` and verifies it.
@@ -343,7 +495,8 @@ pub struct TableBuilder {
     bloom: Bloom,
     count: u64,
     max_timestamp: u128,
-    last_key: Option<String>,
+    /// Empty before the first record.
+    last_key: String,
 }
 
 impl TableBuilder {
@@ -361,17 +514,22 @@ impl TableBuilder {
             bloom: Bloom::new(expected_keys),
             count: 0,
             max_timestamp: 0,
-            last_key: None,
+            last_key: String::new(),
         })
     }
 
     /// Records must arrive in strictly ascending key order.
     pub fn add(&mut self, record: &Record) -> Result<()> {
-        if self
-            .last_key
-            .as_ref()
-            .is_some_and(|last| *last >= record.key)
-        {
+        self.add_borrowed(BorrowedRecord {
+            key: &record.key,
+            value: record.value.as_ref().map(|value| &value[..]),
+            timestamp: record.timestamp,
+        })
+    }
+
+    pub fn add_borrowed(&mut self, record: BorrowedRecord) -> Result<()> {
+        let is_first = self.count == 0;
+        if !is_first && *self.last_key >= *record.key {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "records for a data file must be sorted by key, without duplicates",
@@ -379,14 +537,14 @@ impl TableBuilder {
             .into());
         }
         let key = record.key.as_bytes();
-        let (kind, value) = match &record.value {
-            Some(value) => (KIND_VALUE, &value[..]),
+        let (kind, value) = match record.value {
+            Some(value) => (KIND_VALUE, value),
             None => (KIND_DELETE, &[][..]),
         };
         let (key_len, value_len) = (length(key)?, length(value)?);
 
         if self.block.is_empty() {
-            self.block_first_key = record.key.clone();
+            self.block_first_key = record.key.to_string();
         }
         self.block.extend_from_slice(&key_len.to_le_bytes());
         self.block.extend_from_slice(&value_len.to_le_bytes());
@@ -396,14 +554,26 @@ impl TableBuilder {
         self.block.extend_from_slice(key);
         self.block.extend_from_slice(value);
 
-        self.bloom.insert(&record.key);
+        self.bloom.insert(record.key);
         self.count += 1;
         self.max_timestamp = self.max_timestamp.max(record.timestamp);
-        self.last_key = Some(record.key.clone());
+        self.last_key.clear();
+        self.last_key.push_str(record.key);
         if self.block.len() >= BLOCK_SIZE {
             self.finish_block()?;
         }
         Ok(())
+    }
+
+    /// How long the file is so far.
+    pub fn len(&self) -> u64 {
+        self.offset
+    }
+
+    /// About how much `finish` adds to that.
+    pub fn len_of_rest(&self) -> u64 {
+        let keys = self.last_key.len() + size_of::<BlockHandle>();
+        (self.bloom.bits.len() + self.block.len() + self.blocks.len() * keys) as u64
     }
 
     fn finish_block(&mut self) -> Result<()> {
@@ -444,35 +614,42 @@ impl TableBuilder {
     pub fn finish(mut self, id: FileId, path: &Path, open_files: &Arc<OpenFiles>) -> Result<Table> {
         self.finish_block()?;
 
-        let mut meta = Vec::new();
+        let mut meta = MetaWriter {
+            file: &mut self.writer,
+            crc: crc32fast::Hasher::new(),
+            len: 0,
+            unsynced: self.unsynced,
+        };
         let is_compressed = self.blocks.iter().any(|block| block.unpacked_len > 0);
         let version = match is_compressed {
             true => VERSION,
             false => VERSION_WITHOUT_COMPRESSION,
         };
-        meta.extend_from_slice(&version.to_le_bytes());
-        meta.extend_from_slice(&self.count.to_le_bytes());
-        meta.extend_from_slice(&self.max_timestamp.to_le_bytes());
-        put_bytes(&mut meta, self.last_key.unwrap_or_default().as_bytes())?;
-        meta.extend_from_slice(&self.bloom.hashes.to_le_bytes());
-        put_bytes(&mut meta, &self.bloom.bits)?;
+        meta.put(&version.to_le_bytes())?;
+        meta.put(&self.count.to_le_bytes())?;
+        meta.put(&self.max_timestamp.to_le_bytes())?;
+        meta.put_prefixed(self.last_key.as_bytes())?;
+        meta.put(&self.bloom.hashes.to_le_bytes())?;
+        meta.put_prefixed(&self.bloom.bits)?;
+        // The file is read again below, and these can take up gigabytes.
+        drop(self.bloom);
         let block_count = u32::try_from(self.blocks.len())
             .map_err(|_| corrupt(path, "too many blocks for one data file"))?;
-        meta.extend_from_slice(&block_count.to_le_bytes());
-        for block in &self.blocks {
-            meta.extend_from_slice(&block.offset.to_le_bytes());
-            meta.extend_from_slice(&block.len.to_le_bytes());
+        meta.put(&block_count.to_le_bytes())?;
+        for block in self.blocks {
+            meta.put(&block.offset.to_le_bytes())?;
+            meta.put(&block.len.to_le_bytes())?;
             if is_compressed {
-                meta.extend_from_slice(&block.unpacked_len.to_le_bytes());
+                meta.put(&block.unpacked_len.to_le_bytes())?;
             }
-            put_bytes(&mut meta, block.first_key.as_bytes())?;
+            meta.put_prefixed(block.first_key.as_bytes())?;
         }
-        let crc = crc32fast::hash(&meta);
-        meta.extend_from_slice(&crc.to_le_bytes());
+        let meta_len = meta.len + CRC_SIZE as u64;
+        let crc = meta.crc.finalize();
 
-        self.writer.write_all(&meta)?;
+        self.writer.write_all(&crc.to_le_bytes())?;
         self.writer.write_all(&self.offset.to_le_bytes())?;
-        self.writer.write_all(&(meta.len() as u64).to_le_bytes())?;
+        self.writer.write_all(&meta_len.to_le_bytes())?;
         self.writer.write_all(MAGIC)?;
         self.writer.flush()?;
         self.writer.get_ref().sync_all()?;
@@ -522,37 +699,55 @@ impl Table {
             return Err(corrupt(path, "footer is damaged"));
         }
 
-        let mut meta = vec![0; meta_len as usize];
-        read_exact_at(&file, &mut meta, meta_offset)?;
-        let meta = checked(&meta).ok_or_else(|| corrupt(path, "index checksum mismatch"))?;
-        let index_crc = crc32fast::hash(meta);
-        let mut meta = Cursor(meta);
-        let has_unpacked_len = match meta.u32() {
-            Some(VERSION) => true,
-            Some(VERSION_WITHOUT_COMPRESSION) => false,
-            _ => return Err(corrupt(path, "unsupported data file version")),
+        let end = (meta_offset + meta_len)
+            .checked_sub(CRC_SIZE as u64)
+            .filter(|end| *end >= meta_offset)
+            .ok_or_else(|| corrupt(path, "footer is damaged"))?;
+        let mut crc = [0; CRC_SIZE];
+        read_exact_at(&file, &mut crc, end)?;
+        let mut meta = MetaReader {
+            file: &file,
+            buffer: Vec::new(),
+            taken: 0,
+            offset: meta_offset,
+            end,
+            crc: crc32fast::Hasher::new(),
         };
-        let parse = |mut meta: Cursor| -> Option<Table> {
+        let mut is_known = true;
+        let mut parse = || -> std::result::Result<Table, Unreadable> {
+            let has_unpacked_len = match meta.u32()? {
+                VERSION => true,
+                VERSION_WITHOUT_COMPRESSION => false,
+                _ => {
+                    is_known = false;
+                    return Err(Unreadable::Damaged);
+                }
+            };
             let count = meta.u64()?;
             let max_timestamp = meta.u128()?;
             let last_key = meta.prefixed_string()?;
             let hashes = meta.u32()?;
             let bloom_len = meta.u32()? as usize;
-            let bits = meta.take(bloom_len)?.to_vec();
+            let bits = meta.take_many(bloom_len)?;
             if bits.is_empty() {
-                return None;
+                return Err(Unreadable::Damaged);
             }
-            let mut blocks: Vec<BlockHandle> = Vec::new();
+            let block_count = meta.u32()?;
+            // Each takes at least 16 bytes, so a wrong number can't ask for much more memory than
+            // the file is long.
+            let most = (meta.left() / 16).min(block_count.into());
+            let mut blocks: Vec<BlockHandle> = Vec::with_capacity(most as usize);
             let mut unpacked_offset = 0u64;
-            for _ in 0..meta.u32()? {
+            for _ in 0..block_count {
                 let offset = meta.u64()?;
                 let len = meta.u32()?;
-                if offset.checked_add(u64::from(len))? > meta_offset {
-                    return None;
+                let block_end = offset.checked_add(u64::from(len));
+                if block_end.is_none_or(|end| end > meta_offset) {
+                    return Err(Unreadable::Damaged);
                 }
                 let unpacked_len = if has_unpacked_len { meta.u32()? } else { 0 };
                 if u64::from(unpacked_len) > u64::from(len) * MAX_RATIO {
-                    return None;
+                    return Err(Unreadable::Damaged);
                 }
                 let block = BlockHandle {
                     offset,
@@ -561,10 +756,12 @@ impl Table {
                     unpacked_offset,
                     first_key: meta.prefixed_string()?,
                 };
-                unpacked_offset = unpacked_offset.checked_add(block.unpacked_size())?;
+                unpacked_offset = unpacked_offset
+                    .checked_add(block.unpacked_size())
+                    .ok_or(Unreadable::Damaged)?;
                 blocks.push(block);
             }
-            Some(Table {
+            Ok(Table {
                 id,
                 path: path.to_path_buf(),
                 open_files: open_files.clone(),
@@ -575,11 +772,27 @@ impl Table {
                 last_key,
                 bloom: Bloom { hashes, bits },
                 blocks,
-                index_crc,
+                index_crc: 0,
                 in_cache: open_files.blocks.new_table(),
             })
         };
-        parse(meta).ok_or_else(|| corrupt(path, "index is damaged"))
+        let table = match parse() {
+            Err(Unreadable::Disk(error)) => return Err(error.into()),
+            Err(Unreadable::Damaged) => None,
+            Ok(table) => Some(table),
+        };
+        let index_crc = meta.checksum()?;
+        if index_crc.to_le_bytes() != crc {
+            return Err(corrupt(path, "index checksum mismatch"));
+        }
+        match table {
+            Some(mut table) => {
+                table.index_crc = index_crc;
+                Ok(table)
+            }
+            None if is_known => Err(corrupt(path, "index is damaged")),
+            None => Err(corrupt(path, "unsupported data file version")),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -817,6 +1030,21 @@ impl Table {
         }
     }
 
+    /// Goes through all records without making a copy of each, for merges.
+    pub fn walk(self: &Arc<Self>) -> Result<Walk> {
+        let mut walk = Walk {
+            table: self.clone(),
+            next_block: 0,
+            block: Vec::new(),
+            key: 0..0,
+            value: None,
+            timestamp: 0,
+            next: 0,
+        };
+        walk.advance()?;
+        Ok(walk)
+    }
+
     /// Streams records from `start` to the end of the file, a block at a time.
     pub fn iter_from(self: &Arc<Self>, start: Bound<String>) -> TableIter {
         let next_block = match &start {
@@ -835,15 +1063,99 @@ impl Table {
 impl Drop for Table {
     fn drop(&mut self) {
         self.open_files.close(self.id);
-        self.block_cache()
-            .forget(self.in_cache, 0..self.blocks.len());
-        if !self.unused.load(SeqCst) {
-            return;
+        let (open_files, in_cache) = (self.open_files.clone(), self.in_cache);
+        let blocks = std::mem::take(&mut self.blocks);
+        let filter = std::mem::take(&mut self.bloom.bits);
+        let unused = self.unused.load(SeqCst).then(|| self.path.clone());
+        let clean_up = move || {
+            open_files.blocks.forget(in_cache, 0..blocks.len());
+            drop((blocks, filter));
+            let Some(path) = unused else {
+                return;
+            };
+            if let Err(e) = fs::remove_file(&path) {
+                // Only wasted space. The next start tries again.
+                warn!("Could not delete {}: {}", path.display(), e);
+            }
+        };
+        if self.count > MAX_QUICK_DROP {
+            // If there can be no new thread, the file stays until the next start.
+            let _ = thread::Builder::new()
+                .name("file-delete".to_string())
+                .spawn(clean_up);
+        } else {
+            clean_up();
         }
-        if let Err(e) = fs::remove_file(&self.path) {
-            // Only wasted space. The next start tries again.
-            warn!("Could not delete {}: {}", self.path.display(), e);
+    }
+}
+
+/// Stands at one record of a file.
+pub struct Walk {
+    table: Arc<Table>,
+    next_block: usize,
+    /// Empty after the last record.
+    block: Vec<u8>,
+    /// Where the record has its key and its value in the block.
+    key: Range<usize>,
+    value: Option<Range<usize>>,
+    timestamp: u128,
+    /// Where the next record starts.
+    next: usize,
+}
+
+impl Walk {
+    pub fn is_done(&self) -> bool {
+        self.block.is_empty()
+    }
+
+    /// The bytes sort like the text.
+    pub fn key(&self) -> &[u8] {
+        &self.block[self.key.clone()]
+    }
+
+    pub fn timestamp(&self) -> u128 {
+        self.timestamp
+    }
+
+    pub fn record(&self) -> Result<BorrowedRecord<'_>> {
+        Ok(BorrowedRecord {
+            key: std::str::from_utf8(self.key()).map_err(|_| self.table.unreadable())?,
+            value: self.value.clone().map(|value| &self.block[value]),
+            timestamp: self.timestamp,
+        })
+    }
+
+    pub fn advance(&mut self) -> Result<()> {
+        // No block is empty, but a damaged one could be.
+        while self.next >= self.block.len() {
+            self.next = 0;
+            self.block.clear();
+            if self.next_block >= self.table.blocks.len() {
+                return Ok(());
+            }
+            self.block = self.table.load_block(self.next_block)?;
+            self.next_block += 1;
         }
+        self.read().ok_or_else(|| self.table.unreadable())
+    }
+
+    fn read(&mut self) -> Option<()> {
+        let mut cursor = Cursor(&self.block[self.next..]);
+        let key_len = cursor.u32()? as usize;
+        let value_len = cursor.u32()? as usize;
+        self.timestamp = cursor.u128()?;
+        let [kind] = cursor.array()?;
+        let key = self.block.len() - cursor.0.len();
+        cursor.take(key_len)?;
+        cursor.take(value_len)?;
+        self.key = key..key + key_len;
+        self.next = self.key.end + value_len;
+        self.value = match kind {
+            KIND_VALUE => Some(self.key.end..self.next),
+            KIND_DELETE if value_len == 0 => None,
+            _ => return None,
+        };
+        Some(())
     }
 }
 
@@ -938,6 +1250,49 @@ mod tests {
                 record("b".into(), None),
                 record("c".into(), Some(b"v".to_vec())),
             ]);
+        }
+    }
+
+    /// What follows the records is written and read in pieces. Here it is much longer than those.
+    #[test]
+    fn reads_long_filters_and_block_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::new(dir.path(), 2, CacheSizes::default());
+        let records: Vec<Record> = (0..100)
+            .map(|i| {
+                record(
+                    format!("{i:03}{}", "k".repeat(16_000)),
+                    Some(vec![b'v'; 5000]),
+                )
+            })
+            .collect();
+        let id = FileId::FIRST;
+        let path = folder.path_of(id);
+        // Sizes that end at different places in the pieces.
+        for keys in [1, 5_000_000, 5_000_001, 5_123_456] {
+            let mut builder = TableBuilder::create(dir.path().join("t.tmp"), keys).unwrap();
+            for record in &records {
+                builder.add(record).unwrap();
+            }
+            let table = Arc::new(builder.finish(id, &path, &folder.open_files).unwrap());
+            table.check().unwrap();
+            assert_eq!(table.count(), 100);
+            for record in &records {
+                assert!(table.get(&record.key).unwrap().as_ref() == Some(record));
+            }
+            drop(table);
+
+            let good = std::fs::read(&path).unwrap();
+            let end = good.len() - FOOTER_SIZE;
+            for back in [1, 5, 300_000, 1_500_000] {
+                let mut bad = good.clone();
+                bad[end - back] ^= 1;
+                std::fs::write(&path, bad).unwrap();
+                folder.open_files.close(id);
+                let error = Table::open(id, &path, &folder.open_files).err().unwrap();
+                assert!(error.to_string().contains("checksum"), "{error}");
+            }
+            folder.open_files.close(id);
         }
     }
 
