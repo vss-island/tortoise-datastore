@@ -2335,10 +2335,17 @@ fn apply_update(batch: &mut Batch, branch: &BranchName, update: Update) -> Outco
     let mut versions = Vec::with_capacity(changes.len());
     let mut records = Vec::with_capacity(changes.len());
     let mut replaced = Vec::new();
+    let now = now();
+    let is_after_files = branch.state.indexes().is_empty() && branch.state.files_end_before(now);
     for change in changes {
         let (key, value) = change.into_parts();
-        let current = branch.state.get(&key)?;
-        let record = record_after(current.as_ref(), key.clone(), value);
+        // A new value has to be newer than what is there, whatever that is. If all files are older,
+        // there is no need to look for the key in them, which can take long in a large store.
+        let current = match value.is_some() && is_after_files {
+            true => branch.state.get_recent(&key),
+            false => branch.state.get(&key)?,
+        };
+        let record = record_at(now, current.as_ref(), key.clone(), value);
         if record.is_some() && !branch.state.indexes().is_empty() {
             replaced.push(current);
         }
@@ -2565,6 +2572,15 @@ pub(super) fn record_after(
     key: String,
     value: Option<Value>,
 ) -> Option<Record> {
+    record_at(now(), current, key, value)
+}
+
+fn record_at(
+    now: u128,
+    current: Option<&Record>,
+    key: String,
+    value: Option<Value>,
+) -> Option<Record> {
     let is_live = current.is_some_and(|record| !record.is_deleted());
     if value.is_none() && !is_live {
         return None;
@@ -2572,15 +2588,19 @@ pub(super) fn record_after(
     Some(Record {
         key,
         value,
-        timestamp: next_timestamp(current),
+        timestamp: next_timestamp(now, current),
     })
 }
 
-fn next_timestamp(current: Option<&Record>) -> u128 {
-    let now = SystemTime::now()
+/// In milliseconds since 1970.
+fn now() -> u128 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("Time went backwards")
-        .as_millis();
+        .as_millis()
+}
+
+fn next_timestamp(now: u128, current: Option<&Record>) -> u128 {
     match current {
         // The current one can be ahead of our clock if the clock was set back, or if an
         // older version stored it with a timestamp from the client.

@@ -139,8 +139,19 @@ impl State {
 
     /// The record for `key`, delete markers included.
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
-        let recent = self.recent.get(key).map(|found| found.record.clone());
-        get_from(&self.files, key, recent)
+        get_from(&self.files, key, self.get_recent(key))
+    }
+
+    /// The record for `key` if it isn't in a file yet.
+    pub fn get_recent(&self, key: &str) -> Option<Record> {
+        self.recent.get(key).map(|found| found.record.clone())
+    }
+
+    /// Whether all records in the files are older than this. Not always, because a record can be
+    /// ahead of the clock.
+    pub fn files_end_before(&self, timestamp: u128) -> bool {
+        takes_shortcuts()
+            && (self.files.iter()).all(|file| file.table().max_timestamp() < timestamp)
     }
 
     /// Like `get`, or `None` if that takes long: if it has to read from disk, or the value has more
