@@ -146,6 +146,7 @@ fn branch_of(ask: &Ask) -> Option<&str> {
     match ask {
         Ask::Get { branch, .. }
         | Ask::Scan { branch, .. }
+        | Ask::Hear { branch, .. }
         | Ask::Set { branch, .. }
         | Ask::Update { branch, .. }
         | Ask::AddVectors { branch, .. }
@@ -306,11 +307,32 @@ fn to_command(ask: &Ask) -> Vec<Bytes> {
             ..
         } => add(&["VSETATTR", set, element, attributes]),
         Ask::DropSet { set, .. } => add(&["VEC.DROP", set]),
+        Ask::Hear {
+            since,
+            prefix,
+            limit,
+            wait,
+            ..
+        } => {
+            add(&["KV.CHANGES", "LIMIT", &limit.to_string()]);
+            for (name, text) in [("SINCE", since.as_deref()), ("PREFIX", prefix.as_deref())] {
+                if let Some(text) = text {
+                    add(&[name, text]);
+                }
+            }
+            if *wait > 0 {
+                add(&["WAIT", &wait.to_string()]);
+            }
+        }
         Ask::Search { set, query, .. } => {
-            add(&["VSIM", set]);
+            match &query.words {
+                Some(words) => add(&["VEC.SEARCH", set, "TEXT", "w", words]),
+                None => add(&["VSIM", set]),
+            }
             match &query.target {
-                Target::Element(element) => add(&["ELE", element]),
-                Target::Numbers(numbers) => {
+                None => {}
+                Some(Target::Element(element)) => add(&["ELE", element]),
+                Some(Target::Numbers(numbers)) => {
                     let numbers = numbers.iter().map(f32::to_string);
                     let numbers: Vec<_> = numbers.collect();
                     add(&["VALUES", &numbers.len().to_string()]);
@@ -351,6 +373,7 @@ fn to_answer(ask: &Ask, reply: Reply) -> Answer {
         return match message.split(' ').next() {
             Some("NOBRANCH") => Answer::NoBranch,
             Some("NOPARENT") => Answer::NoParent,
+            Some("OLDPOSITION") => Answer::OldPosition,
             Some("BRANCHEXISTS") => Answer::BranchExists,
             _ if message.starts_with("ERR The main branch") => Answer::IsMain,
             _ if message.starts_with("ERR Vector dimension") => Answer::WrongDimensions,
@@ -395,6 +418,10 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
                 })
             });
             Answer::Changes(items?, next.optional()?)
+        }
+        Ask::Hear { .. } => {
+            let [position, keys] = reply.items()?;
+            Answer::Heard(position.text()?, keys.each(Reply::shown_key)?)
         }
         Ask::Set { value: Some(_), .. } => match reply.optional()? {
             None => Answer::Refused(Vec::new()),

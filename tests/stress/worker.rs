@@ -1,8 +1,9 @@
 //! Sends random requests, one at a time, and compares each answer with the model.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
@@ -11,11 +12,11 @@ use crate::api::{short, Answer, Ask, Condition, Failure};
 use crate::check::expiring_branch;
 use crate::check::{branches_of, matching, prefix_of, transfer_branch, Accounts, Problem};
 use crate::model::{
-    changes, expiry, first_page, Bytes, Held, Merge, Model, OnConflict, Text, MAIN,
+    changes, expiry, first_page, Bytes, Held, Merge, Model, OnConflict, Text, Values, MAIN,
 };
 use crate::race;
 use crate::resp::Client;
-use crate::vectors::{self, shown_change, Added, Query, Shape, Target, DISTANCES};
+use crate::vectors::{self, shown_change, shown_key, Added, Query, Shape, Target, DISTANCES};
 use crate::{Config, Shared};
 
 /// The limit of the server.
@@ -29,6 +30,30 @@ const MAX_UPDATE_BYTES: usize = 256 * 1024;
 
 /// What the field `t` of some values has in its list.
 const TEXTS: [&str; 4] = ["a", "b", "c", "\u{0}\n\"é"];
+
+/// What the field `w` of some vectors is made of, and what searches look for.
+const WORDS: [&str; 9] = [
+    "soup", "Soup", "E1042", "a", "é", "ÜBER", "東", "京", "deploy",
+];
+/// How long the server waits for a change, in milliseconds. One is always made before that.
+const WAIT: u64 = 20_000;
+/// The server only remembers the latest changes, but always more than those of this many requests.
+const REMEMBERED: u64 = 500;
+
+/// A client that wants to hear about all changes to a branch.
+struct Listener {
+    branch: String,
+    /// Another branch with this name has another one.
+    id: u64,
+    generation: u64,
+    /// Only listens to keys with this.
+    prefix: Option<String>,
+    position: Text,
+    /// How many requests all workers had sent before this.
+    requests: u64,
+    /// What it knows of the branch.
+    seen: Values,
+}
 
 /// Whether a scan for this text finds the value.
 fn has_text(value: &[u8], text: &str) -> bool {
@@ -80,6 +105,9 @@ pub struct Worker {
     connected: Instant,
     /// When the branch that expires soon was made, and for how many seconds.
     expiring: Option<(Instant, u64)>,
+    listener: Option<Listener>,
+    /// Whether the branch of the listener may have been refreshed.
+    may_be_refreshed: bool,
     /// The last requests, to show when something is wrong.
     recent: VecDeque<String>,
 }
@@ -161,6 +189,8 @@ impl Worker {
             last_answer: Instant::now(),
             connected: Instant::now(),
             expiring: None,
+            listener: None,
+            may_be_refreshed: false,
             recent: VecDeque::new(),
         }
     }
@@ -191,7 +221,7 @@ impl Worker {
         if self.rng.gen_ratio(self.config.races, 1000) {
             return self.race();
         }
-        match self.rng.gen_range(0..128) {
+        match self.rng.gen_range(0..134) {
             0..=24 => self.get(),
             25..=44 => self.put_or_delete(),
             45..=61 => self.update(),
@@ -217,6 +247,8 @@ impl Worker {
             124 => self.change_index(),
             125 => self.expire(),
             126..=127 => self.use_expiring(),
+            128..=132 => self.hear(),
+            133 => self.wait_for_change(),
             _ => self.list_vectors(),
         }
     }
@@ -411,6 +443,189 @@ impl Worker {
         })
     }
 
+    /// Begins to listen to a branch, or asks what has changed there. No change may be missing, but
+    /// it can hear of what has changed back again.
+    fn hear(&mut self) -> Checked {
+        let Some(listener) = self.listener.take() else {
+            let branch = self.branch();
+            return self.listen(branch);
+        };
+        let prefix = &listener.prefix;
+        let limit = [1, 10, 1000][self.rng.gen_range(0..3)];
+        let mut position = listener.position.clone();
+        let mut heard = HashSet::new();
+        loop {
+            let ask = Ask::Hear {
+                branch: listener.branch.clone(),
+                since: Some(position.clone()),
+                prefix: prefix.clone(),
+                limit,
+                wait: 0,
+            };
+            let generation = self.generation;
+            let requests = self.shared.requests() - listener.requests;
+            let may_be_old = self.may_be_refreshed || requests > REMEMBERED;
+            let mut next = None;
+            self.read(ask, |model, answer| {
+                let branch = model.branches.get(&listener.branch);
+                let must_be_old = listener.generation != generation
+                    || branch.is_some_and(|branch| branch.id != listener.id);
+                match answer {
+                    Answer::NoBranch if branch.is_none() => Ok(()),
+                    Answer::OldPosition if must_be_old || may_be_old => Ok(()),
+                    Answer::Heard(position, keys) if !must_be_old && branch.is_some() => {
+                        next = Some((position.clone(), keys.clone()));
+                        Ok(())
+                    }
+                    _ => wrong(answer),
+                }
+            })?;
+            if self.generation != generation {
+                return Ok(());
+            }
+            let Some((after, keys)) = next else {
+                let is_there = self.model.branches.contains_key(&listener.branch);
+                return match is_there {
+                    true => self.listen(listener.branch),
+                    false => Ok(()),
+                };
+            };
+            if keys.is_empty() {
+                break;
+            }
+            if keys.len() > limit {
+                return Err(format!("heard of {} keys, which are too many", keys.len()));
+            }
+            // An element can be listed twice if its set was dropped and made again.
+            let mut others: Vec<_> = keys.iter().filter(|k| k.starts_with('w')).collect();
+            others.sort();
+            if let Some(twice) = others.windows(2).find(|pair| pair[0] == pair[1]) {
+                return Err(format!("heard twice of {:?}", twice[0]));
+            }
+            if let Some(prefix) = prefix {
+                if let Some(key) = keys.iter().find(|key| !key.starts_with(prefix)) {
+                    return Err(format!("heard of {key:?}, which doesn't start with that"));
+                }
+            }
+            position = after;
+            heard.extend(keys);
+        }
+        let values = &self.model.branches[&listener.branch].values;
+        for change in changes(&listener.seen, values) {
+            let is_wanted = prefix.as_ref().is_none_or(|p| change.key.starts_with(p));
+            if is_wanted && !heard.contains(&shown_key(&change.key)) {
+                return Err(format!("did not hear of the change of {:?}", change.key));
+            }
+        }
+        self.shared.heard.fetch_add(heard.len() as u64, SeqCst);
+        if self.rng.gen_bool(0.2) {
+            // Now and then another branch.
+            return Ok(());
+        }
+        self.listener = Some(Listener {
+            position,
+            requests: self.shared.requests(),
+            seen: values.clone(),
+            ..listener
+        });
+        self.may_be_refreshed = false;
+        Ok(())
+    }
+
+    fn listen(&mut self, branch: String) -> Checked {
+        if !self.model.unknown.is_empty() {
+            // Learning the generation of a set would look like a change.
+            return Ok(());
+        }
+        let ask = Ask::Hear {
+            branch: branch.clone(),
+            since: None,
+            prefix: None,
+            limit: 1000,
+            wait: 0,
+        };
+        // Main has the changes of others too.
+        let of_mine = branch == MAIN || self.rng.gen();
+        let prefix = of_mine.then(|| prefix_of(self.number));
+        let requests = self.shared.requests();
+        let mut position = None;
+        self.read(ask, |model, answer| match answer {
+            Answer::NoBranch if !model.branches.contains_key(&branch) => Ok(()),
+            Answer::Heard(now, keys) if keys.is_empty() => {
+                position = Some(now.clone());
+                Ok(())
+            }
+            _ => wrong(answer),
+        })?;
+        self.listener = position.and_then(|position| {
+            let held = self.model.branches.get(&branch)?;
+            Some(Listener {
+                id: held.id,
+                seen: held.values.clone(),
+                generation: self.generation,
+                prefix,
+                position,
+                requests,
+                branch,
+            })
+        });
+        self.may_be_refreshed = false;
+        Ok(())
+    }
+
+    /// Changes a key while another client waits for that.
+    fn wait_for_change(&mut self) -> Checked {
+        let branch = self.branch();
+        self.listen(branch.clone())?;
+        let Some(listener) = self.listener.take() else {
+            return Ok(());
+        };
+        let key = self.key();
+        let prefix = match self.rng.gen() {
+            true => key.to_string(),
+            false => prefix_of(self.number),
+        };
+        let ask = Ask::Hear {
+            branch: branch.clone(),
+            since: Some(listener.position),
+            prefix: Some(prefix),
+            limit: 1000,
+            wait: WAIT,
+        };
+        let address = self.address.clone();
+        let started = Instant::now();
+        let waiting = thread::spawn(move || {
+            let answer = Client::new(address).ask(&ask);
+            (answer, started.elapsed())
+        });
+        // Mostly it is waiting by then.
+        thread::sleep(Duration::from_millis(self.rng.gen_range(0..3)));
+        let value = self.value();
+        let written = self.set_key(branch, key.clone(), Some(value), None);
+        let answer = waiting.join();
+        written?;
+        let (answer, took) = answer.map_err(|_| "the waiting client panicked".to_string())?;
+        if self.generation != listener.generation {
+            return Ok(());
+        }
+        self.shared.waits.fetch_add(1, SeqCst);
+        match answer {
+            // The server was killed after the change.
+            Err(_) => Ok(()),
+            // Or it was told to stop, which it does without waiting for this.
+            Ok(Answer::Unexpected(message)) if message.starts_with("CLOSED ") => Ok(()),
+            Ok(Answer::Heard(_, keys))
+                if keys == [key.clone()] && took < Duration::from_millis(WAIT) =>
+            {
+                Ok(())
+            }
+            Ok(answer) => Err(format!(
+                "waited {took:?} for a change of {key:?} and got {}",
+                short(&answer, 300)
+            )),
+        }
+    }
+
     // Sets of vectors.
 
     fn set(&mut self) -> String {
@@ -442,8 +657,26 @@ impl Worker {
     fn attributes(&mut self) -> Text {
         match self.rng.gen_bool(0.2) {
             true => "".into(),
-            false => format!(r#"{{"n": {}}}"#, self.rng.gen_range(0..100)).into(),
+            false => {
+                let n = self.rng.gen_range(0..100);
+                let words = match self.rng.gen_range(0..10) {
+                    0..=2 => return format!(r#"{{"n": {n}}}"#).into(),
+                    3 => serde_json::json!(n),
+                    4 => serde_json::json!([self.words(3), n, self.words(3)]),
+                    _ => self.words(12).into(),
+                };
+                serde_json::json!({ "n": n, "w": words }).to_string().into()
+            }
         }
+    }
+
+    fn words(&mut self, most: usize) -> String {
+        let mut text = String::new();
+        for _ in 0..self.rng.gen_range(0..=most) {
+            text += WORDS.choose(&mut self.rng).unwrap();
+            text += [" ", ", ", "-", "\n"].choose(&mut self.rng).unwrap();
+        }
+        text
     }
 
     /// The number of dimensions that a vector must have, or now and then a wrong one.
@@ -627,13 +860,20 @@ impl Worker {
             true => Target::Element(self.element()),
             false => Target::Numbers(self.numbers(dimensions)),
         };
+        let words = self.rng.gen::<bool>().then(|| {
+            // Without a word, it would be an error.
+            let word = WORDS.choose(&mut self.rng).unwrap();
+            Text::from(self.words(3) + word)
+        });
+        let has_words = words.is_some();
         let query = Query {
-            target,
+            words,
+            target: (!has_words || self.rng.gen()).then_some(target),
             count: [1, 10, 1000][self.rng.gen_range(0..3)],
             below: self.rng.gen_bool(0.3).then(|| self.rng.gen_range(0..100)),
             epsilon: self
                 .rng
-                .gen_bool(0.2)
+                .gen_bool(if has_words { 0.0 } else { 0.2 })
                 .then(|| [0.5, 3.0][self.rng.gen_range(0..2)]),
         };
         let ask = Ask::Search {
@@ -704,6 +944,16 @@ impl Worker {
             true => self.condition(&branch, &key),
             false => None,
         };
+        self.set_key(branch, key, value, condition)
+    }
+
+    fn set_key(
+        &mut self,
+        branch: String,
+        key: Text,
+        value: Option<Bytes>,
+        condition: Option<Condition>,
+    ) -> Checked {
         let ask = Ask::Set {
             branch: branch.clone(),
             key: key.clone(),
@@ -982,6 +1232,7 @@ impl Worker {
                 if refresh {
                     // It can bring back a version that the branch had before.
                     self.old_versions.retain(|(branch, _, _)| *branch != name);
+                    self.may_be_refreshed = true;
                 }
                 self.change(ask, after, Answer::Merged(count))
             }
@@ -1149,6 +1400,7 @@ impl Worker {
         self.shared.races.fetch_add(1, SeqCst);
         // Which of the versions are still current isn't known.
         self.old_versions.clear();
+        self.may_be_refreshed = true;
         if !self.shared.is_watched() {
             history.clear();
         } else if let Some(last) = history.last_mut() {

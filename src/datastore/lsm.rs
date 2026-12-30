@@ -1521,7 +1521,7 @@ impl Writer {
                 answer,
             } => {
                 let outcome = create(batch, name, &parent, expires_at);
-                if parent == BranchName::main() {
+                if outcome.is_ok() && parent == BranchName::main() {
                     self.has_new_child = true;
                     // Checks whether it is due.
                     batch.written.push(BranchId::MAIN);
@@ -2523,6 +2523,9 @@ pub(super) mod tests {
             data_files(dir.path()).len()
         };
         write_keys(&engine, 500).await;
+        assert_eq!(files().await, 0);
+        // There is such a branch, so none is made.
+        assert!(main.create_branch(named("main")).await.is_err());
         assert_eq!(files().await, 0);
         // Else each branch would keep all of these in memory, and write them to a file of its own.
         main.create_branch(named("b")).await.unwrap();
