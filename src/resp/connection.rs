@@ -522,6 +522,34 @@ mod tests {
         assert_eq!(call(&mut client, &set(1)).await, "+OK\r\n");
     }
 
+    /// A client that goes on after the error must not change `main` instead of its branch.
+    #[tokio::test]
+    async fn a_login_that_is_refused_while_busy_leads_nowhere() {
+        let server = Server::new(None, LONG);
+        let auth = "*3\r\n$4\r\nAUTH\r\n$4\r\nmain\r\n$1\r\nx\r\n";
+        let hello = "*5\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$4\r\nmain\r\n$1\r\nx\r\n";
+        for login in [auth, hello] {
+            let mut client = server.connect();
+            let place = server.shared.limits.try_start().unwrap();
+            assert!(call(&mut client, login).await.starts_with("-BUSY"));
+            drop(place);
+            assert!(call(&mut client, &set(1)).await.starts_with("-NOAUTH"));
+            assert_eq!(call(&mut client, auth).await, "+OK\r\n");
+            // It has logged in now, so another attempt that fails changes nothing.
+            let place = server.shared.limits.try_start().unwrap();
+            assert!(call(&mut client, login).await.starts_with("-BUSY"));
+            drop(place);
+            assert_eq!(call(&mut client, &set(1)).await, "+OK\r\n");
+        }
+        // Without a branch or token, there is nothing to get wrong.
+        let mut client = server.connect();
+        let place = server.shared.limits.try_start().unwrap();
+        let hello = "*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n";
+        assert!(call(&mut client, hello).await.starts_with("-BUSY"));
+        drop(place);
+        assert_eq!(call(&mut client, &set(1)).await, "+OK\r\n");
+    }
+
     #[tokio::test]
     async fn large_commands_share_a_limited_room() {
         let server = Server::new(None, LONG);

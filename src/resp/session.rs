@@ -350,6 +350,7 @@ impl<'a> Session<'a> {
 
     /// Does anything but a write.
     pub async fn run(&mut self, name: &'static str, task: Task) -> Reply {
+        let logs_in = matches!(&task, Task::Run(arguments) if is_login(name, arguments));
         let place = self.shared.limits.try_start();
         let reply = match task {
             Task::Reply(reply) => return reply,
@@ -369,6 +370,12 @@ impl<'a> Session<'a> {
                 self.answer(name, arguments).await
             }
         };
+        // Without tokens, this client could do everything before it tried to log in. Some go on
+        // after any error, like redis-cli, and would change `main` instead of their branch.
+        let is_first = self.caller.as_ref().is_some_and(|c| !c.has_logged_in());
+        if logs_in && reply.is_err() && is_first {
+            self.forget_caller();
+        }
         self.finish(reply)
     }
 
@@ -825,29 +832,6 @@ impl<'a> Session<'a> {
     /// needs, except for `DEFAULT_USER`.
     fn log_in(&mut self, user: Option<String>, token: String) -> Result<(), Failure> {
         self.must_not_watch()?;
-        let logged_in = self.find_login(user, token);
-        match logged_in {
-            Ok((caller, branch)) => {
-                self.branch = branch;
-                self.caller = Some(caller);
-                Ok(())
-            }
-            Err(failure) => {
-                // Without tokens, this client could do everything before it tried. Some go on after
-                // the error, like redis-cli, and would change `main` instead of their branch.
-                if self.caller.as_ref().is_some_and(|c| !c.has_logged_in()) {
-                    self.forget_caller();
-                }
-                Err(failure)
-            }
-        }
-    }
-
-    fn find_login(
-        &self,
-        user: Option<String>,
-        token: String,
-    ) -> Result<(Caller, BranchName), Failure> {
         if user.is_none() && !self.shared.access.is_enabled() {
             // From redis://try-1@host, redis-cli sends the branch as a password. Redis refuses
             // passwords that it doesn't need too.
@@ -866,7 +850,9 @@ impl<'a> Session<'a> {
             }
             _ => caller.only_branch()?.unwrap_or_else(BranchName::main),
         };
-        Ok((caller, branch))
+        self.branch = branch;
+        self.caller = Some(caller);
+        Ok(())
     }
 
     /// Watched keys belong to the current branch, and dropping them without a word would let the
@@ -1108,6 +1094,18 @@ fn merge_options(
     let limit = PageLimit::for_client(items).map_err(Failure::new)?;
     let page = (start.unwrap_or_default(), limit);
     Ok((options, preview.then_some(page)))
+}
+
+/// Whether the client sends a token or the name of a branch. HELLO can also do without.
+fn is_login(name: &str, arguments: &Arguments) -> bool {
+    match name {
+        "AUTH" => true,
+        "HELLO" => {
+            let mut arguments = arguments.clone();
+            std::iter::from_fn(|| arguments.bytes().ok()).any(|a| a.eq_ignore_ascii_case(b"AUTH"))
+        }
+        _ => false,
+    }
 }
 
 /// Whether the merge or refresh changes nothing.

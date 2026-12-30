@@ -1160,6 +1160,8 @@ async fn a_failed_login_does_not_lead_to_main() {
         (&["AUTH", "try"][..], "ERR"),
         (&["AUTH", "gone", "x"], "NOBRANCH"),
         (&["HELLO", "3", "AUTH", "gone", "x"], "NOBRANCH"),
+        (&["HELLO", "9", "AUTH", "try", "x"], "NOPROTO"),
+        (&["AUTH", "try", "x", "more"], "ERR"),
     ] {
         let mut client = server.connect().await;
         client.expect_error(login, error).await;

@@ -50,9 +50,9 @@ agent = redis.from_url("redis://try-1:x@127.0.0.1:8089", decode_responses=True)
 agent.set("user:1", "Ada Lovelace")
 print(store.get("user:1"))  # Ada
 
-store.execute_command("BRANCH.MERGE", "try-1")
+if store.execute_command("BRANCH.MERGE", "try-1")[0] == "MERGED":
+    store.execute_command("BRANCH.DROP", "try-1")
 print(store.get("user:1"))  # Ada Lovelace
-store.execute_command("BRANCH.DROP", "try-1")
 ```
 
 The user in the address, here `try-1`, is the branch that commands work on. The `x` stands for a password, which can be anything as long as the server has [no tokens](docs/access.md). Don't leave it out: some clients then [write to `main`](docs/commands.md#connect) without saying so.
