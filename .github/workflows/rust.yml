@@ -37,6 +37,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Enough for line numbers in backtraces, and much faster to build than all of it.
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
     - uses: actions/checkout@v7
     - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
