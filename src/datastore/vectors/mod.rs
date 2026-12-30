@@ -19,6 +19,7 @@
 mod cache;
 mod code;
 mod filter;
+mod packed;
 mod search;
 mod vector;
 mod words;

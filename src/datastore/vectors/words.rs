@@ -397,6 +397,8 @@ pub fn search_words(
                 found.sort_unstable();
             }
             let mut found = found.into_iter().peekable();
+            let filter = query.filter.as_ref();
+            let mut filter = filter.map(|filter| filter.on(part.packed()));
             for place in part.places_with(&prefix) {
                 // For each one, because a complex filter can take long.
                 if stop.load(Relaxed) {
@@ -423,9 +425,9 @@ pub fn search_words(
                         }
                     }
                 }
-                let filter = query.filter.as_ref();
+                let filter = filter.as_mut();
                 if counted.has_text
-                    && filter.is_none_or(|filter| filter.accepts(vector.attributes))
+                    && filter.is_none_or(|filter| filter.accepts(vector.index, vector.attributes))
                     && sources.is_current(entry, source)?
                 {
                     tally.add(&entry.key[prefix.len()..], counted);

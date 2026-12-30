@@ -142,6 +142,7 @@ impl Bloom {
 }
 
 /// A part of a file, and which blocks it has.
+#[derive(Clone)]
 pub struct PartPlace {
     pub part: u64,
     blocks: Range<usize>,
@@ -244,6 +245,21 @@ impl<'a> Cursor<'a> {
             self.0 = next.0;
         }
         Some(())
+    }
+
+    /// The value of the next record. The inner `None` means that the key was deleted.
+    fn value(&mut self) -> Option<Option<&'a [u8]>> {
+        let key_len = self.u32()? as usize;
+        let value_len = self.u32()? as usize;
+        self.take(size_of::<u128>())?;
+        let [kind] = self.array()?;
+        self.take(key_len)?;
+        let value = self.take(value_len)?;
+        match kind {
+            KIND_VALUE => Some(Some(value)),
+            KIND_DELETE if value.is_empty() => Some(None),
+            _ => None,
+        }
     }
 
     fn record(&mut self) -> Option<Record> {
@@ -676,6 +692,29 @@ impl Table {
             Some(block) => self.find_in(&self.cached_block(block)?, key),
             None => Ok(None),
         }
+    }
+
+    /// Hands the value of a key to `read`, without a copy. `near` is the place of the part that has
+    /// the key. Returns `None` if there is no value.
+    pub fn read_value<T>(
+        &self,
+        near: &PartPlace,
+        key: &str,
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>> {
+        let blocks = &self.blocks[near.blocks()];
+        let after = blocks.partition_point(|block| block.first_key.as_str() <= key);
+        let Some(index) = after.checked_sub(1) else {
+            return Ok(None);
+        };
+        let block = self.cached_block(near.blocks.start + index)?;
+        let mut cursor = Cursor(&block);
+        cursor.find(key).ok_or_else(|| self.unreadable())?;
+        if cursor.0.is_empty() {
+            return Ok(None);
+        }
+        let value = cursor.value().ok_or_else(|| self.unreadable())?;
+        Ok(value.map(read))
     }
 
     /// Like `get`, or `None` if that has to read from disk.
