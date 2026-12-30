@@ -320,6 +320,9 @@ async fn vectors_have_branches_transactions_and_conflicts() {
         "[nil [[[s a] [{one} nil] [{one} {{}}]] [[s b] nil ["
     )));
 
+    let preview = main.call(&["BRANCH.MERGE", "b", "PREVIEW"]).await;
+    assert_eq!(preview, changes.replacen('[', "[PREVIEW ", 1));
+
     // The page can end between two vectors.
     let page = main.call(&["BRANCH.CHANGES", "b", "LIMIT", "1"]).await;
     let next = page[1..].split(' ').next().unwrap();

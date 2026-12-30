@@ -681,6 +681,70 @@ async fn merges_can_combine_fields() {
 }
 
 #[tokio::test]
+async fn merges_and_refreshes_can_be_previewed() {
+    let server = Server::start(None).await;
+    let mut main = server.connect().await;
+    let mut agent = server.connect().await;
+    let (old, high) = (r#"{"p":1,"who":null}"#, r#"{"p":2,"who":null}"#);
+    main.expect(&["MSET", "a", "1", "b", "1", "t", old], "OK")
+        .await;
+    main.expect(&["BRANCH.CREATE", "try"], "OK").await;
+    agent.expect(&["BRANCH.USE", "try"], "OK").await;
+    agent.expect(&["MSET", "a", "2", "t", high], "OK").await;
+    agent.expect(&["DEL", "b"], "1").await;
+    let ana = r#"{"p":1,"who":"ana"}"#;
+    main.expect(&["MSET", "t", ana, "new", "1"], "OK").await;
+
+    let refused = main.call(&["BRANCH.MERGE", "try", "PREVIEW"]).await;
+    let real = main.call(&["BRANCH.MERGE", "try"]).await;
+    assert!(refused.starts_with("[CONFLICTS 1 [[t "), "{refused}");
+    assert_eq!(refused, real);
+    let outdated = ["BRANCH.MERGE", "try", "IFCURRENT", "PREVIEW"];
+    main.expect(&outdated, "[OUTDATED]").await;
+
+    let both = r#"{"p":2,"who":"ana"}"#;
+    let shown = format!("[PREVIEW nil [[a 1 2] [b 1 nil] [t {ana} {both}]]]");
+    let merge = ["BRANCH.MERGE", "try", "FIELDS", "PREVIEW"];
+    main.expect(&merge, &shown).await;
+    let first = [&merge[..], &["LIMIT", "2"]].concat();
+    main.expect(&first, "[PREVIEW t [[a 1 2] [b 1 nil]]]").await;
+    let rest = [&merge[..], &["START", "t"]].concat();
+    let shown = format!("[PREVIEW nil [[t {ana} {both}]]]");
+    main.expect(&rest, &shown).await;
+    // For the branch, other things are new.
+    let refresh = ["BRANCH.REFRESH", "try", "PREVIEW", "FIELDS"];
+    let shown = format!("[PREVIEW nil [[new nil 1] [t {high} {both}]]]");
+    main.expect(&refresh, &shown).await;
+
+    // Nothing has changed so far.
+    main.expect(&["MGET", "a", "b", "t"], &format!("[1 1 {ana}]"))
+        .await;
+    agent
+        .expect(
+            &["MGET", "a", "b", "t", "new"],
+            &format!("[2 nil {high} nil]"),
+        )
+        .await;
+    main.expect(&["BRANCH.MERGE", "try", "FIELDS"], "[MERGED 3]")
+        .await;
+    main.expect(&merge, "[PREVIEW nil []]").await;
+
+    for wrong in [
+        &["LIMIT", "2"][..],
+        &["START", "a"],
+        &["PREVIEW", "LIMIT", "0"],
+        &["PREVIEW", "START"],
+    ] {
+        let command = [&["BRANCH.MERGE", "try"], wrong].concat();
+        main.expect_error(&command, "ERR").await;
+    }
+    main.expect_error(&["BRANCH.MERGE", "main", "PREVIEW"], "ERR")
+        .await;
+    main.expect_error(&["BRANCH.MERGE", "none", "PREVIEW"], "NOBRANCH")
+        .await;
+}
+
+#[tokio::test]
 async fn conflicts_can_be_resolved_one_by_one() {
     let server = Server::start(None).await;
     let mut main = server.connect().await;

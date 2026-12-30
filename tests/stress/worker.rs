@@ -1406,6 +1406,14 @@ impl Worker {
             }
         }
 
+        let brings_any = |ask: &Ask| {
+            matches!(
+                ask,
+                Ask::Drop { .. } | Ask::Create { .. } | Ask::Merge { refresh: true, .. }
+            )
+        };
+        let is_unsure = lanes.iter().flatten().any(brings_any);
+
         // A backup that ends now has to wait, to get all states that it may show.
         let shared_history = self.history.clone();
         let mut history = shared_history.lock().unwrap();
@@ -1441,6 +1449,9 @@ impl Worker {
         // All requests were answered, so this is the same for all states.
         let from = explained.after[0].from;
         self.settle(after)?;
+        if is_unsure {
+            self.model.forget_news();
+        }
         if self.generation == generation {
             // Only one of them was right, and the next request goes on from that one.
             let mut history = shared_history.lock().unwrap();
@@ -1808,6 +1819,8 @@ impl Worker {
                         history.clear();
                     }
                     self.model = found.swap_remove(0);
+                    // Whether the last request was a refresh that still happened isn't known.
+                    self.model.forget_news();
                     history.push(Moment {
                         model: self.model.clone(),
                         from,

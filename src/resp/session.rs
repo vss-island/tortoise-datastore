@@ -19,8 +19,8 @@ use crate::datastore::MAX_KEY_LEN;
 use crate::error::DatastoreError;
 use crate::limits::MAX_KEYS;
 use crate::{
-    first_page, Branch, BranchName, Checked, Expected, Indexed, Key, MergeOptions, Merged,
-    OnConflict, PageLimit, Position, SetName, Side, Stage,
+    first_page, Branch, BranchName, Checked, Conflict, Expected, Indexed, Key, MergeOptions,
+    Merged, OnConflict, PageLimit, Position, Preview, SetName, Side, Stage,
 };
 
 type Answer = Result<Reply, Failure>;
@@ -581,20 +581,8 @@ impl<'a> Session<'a> {
             }
             "KV.CHANGES" => self.changed_keys(arguments).await,
             "BRANCH.CHANGES" => self.changes(arguments).await,
-            "BRANCH.MERGE" => {
-                let name = arguments.branch()?;
-                let options = merge_options(&mut arguments, false)?;
-                // This changes the parent too, so access to the branch isn't enough.
-                let engine = self.caller()?.store(Access::Write)?;
-                merged("MERGED", engine.branch(name).merge(options).await?)
-            }
-            "BRANCH.REFRESH" => {
-                let name = arguments.branch()?;
-                let options = merge_options(&mut arguments, true)?;
-                // This shows what is in the parent, so access to the branch isn't enough.
-                let engine = self.caller()?.store(Access::Write)?;
-                merged("REFRESHED", engine.branch(name).refresh(options).await?)
-            }
+            "BRANCH.MERGE" => self.merge(arguments, false).await,
+            "BRANCH.REFRESH" => self.merge(arguments, true).await,
             "COPY.FOLLOW" => {
                 let protocol: u64 = arguments.number()?;
                 arguments.end()?;
@@ -963,6 +951,38 @@ impl<'a> Session<'a> {
             Reply::List(changes.collect()),
         ]))
     }
+
+    async fn merge(&self, mut arguments: Arguments, refresh: bool) -> Answer {
+        let name = arguments.branch()?;
+        let (options, preview) = merge_options(&mut arguments, refresh)?;
+        let caller = self.caller()?;
+        let Some((start, limit)) = preview else {
+            // A merge changes the parent, and a refresh shows what is in it, so access to the
+            // branch isn't enough.
+            let branch = caller.store(Access::Write)?.branch(name);
+            return match refresh {
+                true => merged("REFRESHED", branch.refresh(options).await?),
+                false => merged("MERGED", branch.merge(options).await?),
+            };
+        };
+        let branch = caller.store(Access::Read)?.branch(name);
+        let preview = match refresh {
+            true => branch.preview_refresh(options, start, limit).await?,
+            false => branch.preview_merge(options, start, limit).await?,
+        };
+        match preview {
+            Preview::Changes(page) => {
+                let changes = page.items.into_iter().map(vectors::shown_change);
+                Ok(Reply::List(vec![
+                    Reply::Status("PREVIEW"),
+                    page.next.into(),
+                    Reply::List(changes.collect()),
+                ]))
+            }
+            Preview::Conflicts { first, total } => Ok(shown_conflicts(first, total)),
+            Preview::Outdated => Ok(outdated()),
+        }
+    }
 }
 
 fn unknown_command(name: &[u8]) -> Failure {
@@ -981,8 +1001,16 @@ fn busy() -> Failure {
     Failure::with_code("BUSY", "Too many requests at once, try again later")
 }
 
-fn merge_options(arguments: &mut Arguments, refresh: bool) -> Result<MergeOptions, Failure> {
+/// Where a preview starts, and how much of it to show.
+type PreviewPage = (String, PageLimit);
+
+/// How to merge, and if that is only a preview, which page of it.
+fn merge_options(
+    arguments: &mut Arguments,
+    refresh: bool,
+) -> Result<(MergeOptions, Option<PreviewPage>), Failure> {
     let mut options = MergeOptions::from(OnConflict::Fail);
+    let (mut preview, mut start, mut items) = (false, None, None);
     while let Some(option) = arguments.option()? {
         match option.as_str() {
             "ONCONFLICT" => {
@@ -994,6 +1022,9 @@ fn merge_options(arguments: &mut Arguments, refresh: bool) -> Result<MergeOption
                 }
             }
             "FIELDS" => options.by_field = true,
+            "PREVIEW" => preview = true,
+            "START" => start = Some(arguments.text()?),
+            "LIMIT" => items = Some(arguments.number()?),
             // A refresh takes in what is new in the parent, so there it makes no sense.
             "IFCURRENT" if !refresh => options.if_current = true,
             "RESOLVE" => {
@@ -1021,7 +1052,12 @@ fn merge_options(arguments: &mut Arguments, refresh: bool) -> Result<MergeOption
             _ => return Err(arguments.unknown_option(&option)),
         }
     }
-    Ok(options)
+    if !preview && (start.is_some() || items.is_some()) {
+        return Err(Failure::new("START and LIMIT need PREVIEW"));
+    }
+    let limit = PageLimit::for_client(items).map_err(Failure::new)?;
+    let page = (start.unwrap_or_default(), limit);
+    Ok((options, preview.then_some(page)))
 }
 
 fn merged(done: &'static str, merged: Merged) -> Answer {
@@ -1032,18 +1068,26 @@ fn merged(done: &'static str, merged: Merged) -> Answer {
                 Reply::Number(count as u64),
             ]))
         }
-        Merged::Outdated => return Ok(Reply::List(vec![Reply::Status("OUTDATED")])),
+        Merged::Outdated => return Ok(outdated()),
         Merged::Conflicts(conflicts) => conflicts,
     };
-    let total = conflicts.len() as u64;
+    let total = conflicts.len();
     // Only the first ones, because there can be as many as the branch has changes.
     let page = first_page(conflicts.into_iter().map(Ok), PageLimit::MAX)?;
-    let conflicts = page.items.into_iter().map(vectors::shown_conflict);
-    Ok(Reply::List(vec![
+    Ok(shown_conflicts(page.items, total))
+}
+
+fn outdated() -> Reply {
+    Reply::List(vec![Reply::Status("OUTDATED")])
+}
+
+fn shown_conflicts(first: Vec<Conflict>, total: usize) -> Reply {
+    let first = first.into_iter().map(vectors::shown_conflict);
+    Reply::List(vec![
         Reply::Status("CONFLICTS"),
-        Reply::Number(total),
-        Reply::List(conflicts.collect()),
-    ]))
+        Reply::Number(total as u64),
+        Reply::List(first.collect()),
+    ])
 }
 
 fn new_token(arguments: &mut Arguments) -> Result<NewToken, Failure> {
