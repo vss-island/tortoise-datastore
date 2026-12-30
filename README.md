@@ -179,7 +179,7 @@ redis-cli -p 8089 VEC.SEARCH facts TEXT text "what does E1042 mean" VALUES 3 0.2
 - **The attribute** must hold a text or a list of texts. Elements without one are only found by their vector.
 - **Filters** and branches work as in `VSIM`. With a filter, only the elements that it lets through count when it comes to how rare a word is.
 
-Nothing has to be set up, and writes don't get slower. The first search in an attribute counts the words of all texts, and keeps that in memory for the next ones, together with the vectors and up to the same limit. On a machine with 4 cores and with 100,000 texts of about 40 words, later searches took 6 ms by words, and 11 ms by words and vectors together, compared to 3 ms by vectors alone. The words took up 23 MB. Without room for them, a search by words took 27 ms.
+Nothing has to be set up, and writes don't get slower. The first search in an attribute counts the words of all texts, and keeps that in memory for the next ones, together with the vectors. The words can have up to a quarter of `TORTOISE_VECTOR_MEMORY_MB`. On a machine with 4 cores and with 100,000 texts of about 40 words, later searches took 6 ms by words, and 11 ms by words and vectors together, compared to 3 ms by vectors alone. The words took up 23 MB. Without room for them, a search by words took 27 ms.
 
 ### Differences from Redis
 

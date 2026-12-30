@@ -320,7 +320,7 @@ const REST: u64 = (1 << (ENTRY_BITS + COUNT_BITS)) - 1;
 
 impl PartWords {
     /// `None` if there are too many entries.
-    fn count(part: &Part, field: &str) -> Option<PartWords> {
+    pub fn count(part: &Part, field: &str) -> Option<PartWords> {
         let entries = part.entries();
         if entries.len() > 1 << ENTRY_BITS {
             return None;
