@@ -116,15 +116,15 @@ Merging data files needs room for the new file until the old ones are deleted, a
 
 ## Large stores
 
-We filled a store with a billion small rows, with keys of 15 characters and values of 11, on a machine with 4 cores and 15 GB of memory. At a billion rows:
+We filled a store with 2 billion small rows, with keys of 15 characters and values of 11, on a machine with 4 cores and 15 GB of memory.
 
-| | |
-| --- | --- |
-| Disk | 22 GB, and as much again while the largest files are merged |
-| Memory | 2.3 GB between merges |
-| Writing | about 300,000 rows a second, in commands of 1,000 rows from 4 clients |
-| Reading single random keys | about 34,000 a second with 16 clients |
-| Reading everything in order | 1.35 million rows a second with 3 clients |
-| Starting | 1.7 seconds |
+| | 1 billion rows | 2 billion rows |
+| --- | --- | --- |
+| Disk | 22 GB | 45 GB |
+| Memory between merges | 2.3 GB | 4.4 GB |
+| Reading single random keys, with 16 clients | 34,000 a second | 32,000 a second |
+| Starting | 1.7 seconds | 3 seconds |
 
-Plan memory by the number of keys: about 2 GB for each billion, besides the memory that the settings above allow. It is for the filters and block lists of the data files, which are always in memory. While files are merged, the new file needs as much again for its own.
+Writing went at about 200,000 to 400,000 rows a second all the way, in commands of 1,000 rows from 4 clients. Slower times were while other programs ran on the same machine.
+
+Plan memory by the number of keys: about 2 GB for each billion, besides the memory that the settings above allow. It is for the filters and block lists of the data files, which are always in memory. While files are merged, the new file needs memory of its own, so we saw up to 7 GB. The disk had 60 GB, too little for a copy of all data, so the largest files weren't merged at the end.
