@@ -54,7 +54,6 @@ const MAX_MERGES: usize = 3;
 const SMALL_FOR_SPACE: u64 = 16;
 /// After a failed merge, one that may not fit on the disk waits this many times as long as that took.
 const MERGE_PAUSE: u32 = 10;
-const MIN_MERGE_PAUSE: Duration = Duration::from_secs(10);
 const SPACE_WARNING_EVERY: Duration = Duration::from_secs(60);
 /// How many large merges of branches are prepared at once.
 const MAX_PLANS: usize = 2;
@@ -87,6 +86,8 @@ pub struct Options {
     /// Merges of a branch with more changes than this, or more than 1 KiB for each of them, are
     /// prepared on another thread, so that they don't hold up other writes for long.
     pub max_quick_merge: usize,
+    /// After a merge of data files has failed, large ones wait at least this long.
+    pub min_merge_pause: Duration,
     /// Open a store with a damaged log anyway, without the changes in the damaged parts.
     pub recover: bool,
 }
@@ -112,6 +113,7 @@ impl Default for Options {
             max_vector_bytes: 1024 * 1024 * 1024,
             max_block_bytes: 128 * 1024 * 1024,
             max_quick_merge: 1000,
+            min_merge_pause: Duration::from_secs(10),
             recover: false,
         }
     }
@@ -389,6 +391,8 @@ enum Command {
     Flushed(FileId),
     /// The new log is ready to replace the old one, or could not be written.
     Rewritten,
+    /// The pause of large merges may be over.
+    RetryMerges,
     Stop,
     /// Answers once no data file or log is being written and no merge of data files is running or due.
     #[cfg(test)]
@@ -540,6 +544,7 @@ impl LsmEngine {
             merging: Vec::new(),
             waits_for_merge: BTreeSet::new(),
             large_merges_paused_until: None,
+            will_retry_merges: false,
             lacked_space: None,
             planning: Vec::new(),
             waiting: VecDeque::new(),
@@ -1362,6 +1367,8 @@ struct Writer {
     waits_for_merge: BTreeSet<BranchId>,
     /// Set after a merge failed. Until then, only those that surely fit on the disk are started.
     large_merges_paused_until: Option<Instant>,
+    /// Whether a `RetryMerges` is on its way.
+    will_retry_merges: bool,
     /// When the log last said that the disk has no room for a merge.
     lacked_space: Option<Instant>,
     /// Large merges of branches, and those that wait for their turn.
@@ -1744,12 +1751,14 @@ impl Writer {
                     Err(e) => {
                         self.metrics.data_file_failures.inc();
                         warn!("Could not merge data files: {}", e);
-                        // What failed after long shouldn't start again soon.
                         let took = merging.map_or(Duration::ZERO, |m| m.started.elapsed());
-                        let pause = (took * MERGE_PAUSE).max(MIN_MERGE_PAUSE);
-                        self.large_merges_paused_until = Some(Instant::now() + pause);
+                        self.pause_large_merges(took);
                     }
                 }
+            }
+            Command::RetryMerges => {
+                self.will_retry_merges = false;
+                self.check_for_merges.append(&mut self.waits_for_merge);
             }
             Command::Apply {
                 batch: saved,
@@ -2173,34 +2182,46 @@ impl Writer {
             let taken: HashSet<FileId> = (self.merging.iter())
                 .flat_map(|merging| merging.inputs.iter().copied())
                 .collect();
-            let Some((inputs, newer)) = self.branches.pick_merge(branch, &taken) else {
-                if !taken.is_empty() {
-                    self.waits_for_merge.insert(branch);
-                }
-                continue;
+            // It can work without enough space for all, because old values and deleted keys don't
+            // take up space any more afterwards. That is the only way to free the space of those,
+            // so it is worth a try, and stops in time. But not all the time.
+            let pause = (self.large_merges_paused_until)
+                .map(|until| until.saturating_duration_since(Instant::now()))
+                .filter(|pause| !pause.is_zero());
+            let numbers = |inputs: &[Arc<DataFile>]| -> Vec<FileId> {
+                inputs.iter().map(|file| file.id).collect()
             };
-            let numbers: Vec<FileId> = inputs.iter().map(|file| file.id).collect();
-            if self.not_worth_merging.contains(&numbers) {
-                continue;
-            }
-            // The next new file or finished merge of the branch leads here again.
-            // It can still work, because old values and deleted keys don't take up space any more
-            // afterwards. That is the only way to free the space of those, so it is worth a try,
-            // and stops in time. But not all the time.
-            let is_paused = (self.large_merges_paused_until).is_some_and(|at| Instant::now() < at);
-            if is_paused && !self.has_space_for(&inputs) {
+            let mut lacks_space_for = None;
+            let picked = self.branches.pick_merge(branch, &taken, |inputs| {
+                if self.not_worth_merging.contains(&numbers(inputs)) {
+                    return false;
+                }
+                let has_space = pause.is_none() || self.has_space_for(inputs);
+                if !has_space {
+                    lacks_space_for = Some(inputs.len());
+                }
+                has_space
+            });
+            if let Some(files) = lacks_space_for {
                 let last = self.lacked_space;
                 if last.is_none_or(|last| last.elapsed() > SPACE_WARNING_EVERY) {
                     warn!(
                         "Not enough free disk space to merge {} data files. Reads and writes get \
                          slower until there is",
-                        inputs.len()
+                        files
                     );
                     self.lacked_space = Some(Instant::now());
                 }
-                self.waits_for_merge.insert(branch);
-                continue;
+                self.retry_merges_after(pause.unwrap_or_default());
             }
+            let Some((inputs, newer)) = picked else {
+                // The next new file of the branch leads here again, too.
+                if !taken.is_empty() || lacks_space_for.is_some() {
+                    self.waits_for_merge.insert(branch);
+                }
+                continue;
+            };
+            let numbers = numbers(&inputs);
             // Stays true, because branches only ever get files after those that they have.
             let drop_deleted = self.branches.is_oldest_run(&numbers);
             let id = self.new_file_id();
@@ -2240,6 +2261,36 @@ impl Writer {
                 }
                 Err(e) => warn!("Could not start merging data files: {}", e),
             }
+        }
+    }
+
+    /// What failed after long shouldn't start again soon. Another one that fails quickly doesn't
+    /// make that shorter.
+    fn pause_large_merges(&mut self, took: Duration) {
+        let pause = (took * MERGE_PAUSE).max(self.options.min_merge_pause);
+        let until = Some(Instant::now() + pause);
+        self.large_merges_paused_until = self.large_merges_paused_until.max(until);
+    }
+
+    /// Without this, a store that nobody writes to any more would never get to the merges that
+    /// it put off. If the pause has become longer by then, it leads here again.
+    fn retry_merges_after(&mut self, pause: Duration) {
+        if self.will_retry_merges {
+            return;
+        }
+        // Weak, so that it doesn't matter if the store is closed before.
+        let commands = self.commands.downgrade();
+        let thread = thread::Builder::new()
+            .name("merge-retry".to_string())
+            .spawn(move || {
+                thread::sleep(pause);
+                if let Some(commands) = commands.upgrade() {
+                    let _ = commands.send(Command::RetryMerges);
+                }
+            });
+        match thread {
+            Ok(_) => self.will_retry_merges = true,
+            Err(e) => warn!("Could not plan to merge data files later: {}", e),
         }
     }
 
@@ -2615,6 +2666,7 @@ pub(super) mod tests {
     use std::fs;
 
     const RECOVER: Options = Options {
+        min_merge_pause: Duration::from_secs(10),
         max_recent_records: 1000,
         max_recent_in_main: 1000,
         max_recent_bytes: 1024 * 1024,
@@ -3282,6 +3334,7 @@ pub(super) mod tests {
     }
 
     pub const SMALL: Options = Options {
+        min_merge_pause: Duration::from_secs(10),
         max_recent_records: 20,
         max_recent_in_main: 40,
         max_recent_bytes: 2_000,
@@ -3629,6 +3682,7 @@ pub(super) mod tests {
     async fn many_branches_together_stay_within_the_memory_limit() {
         let dir = tempfile::tempdir().unwrap();
         const FEW: Options = Options {
+            min_merge_pause: Duration::from_secs(10),
             max_recent_records: 100,
             max_recent_in_main: 100,
             max_recent_bytes: 1024 * 1024,
@@ -4789,6 +4843,39 @@ pub(super) mod tests {
         assert!(used() < before / 4, "{} of {before} bytes", used());
         for i in 0..10 {
             assert!(read(&engine, &format!("large{i}")).await.is_some());
+        }
+    }
+
+    /// Also if nobody writes any more, so that no new file leads to it.
+    #[tokio::test]
+    async fn merges_that_lacked_space_start_once_the_pause_is_over() {
+        let options = Options {
+            max_recent_records: 100,
+            max_recent_in_main: 100,
+            max_log_growth: u64::MAX / 2,
+            min_merge_pause: Duration::from_secs(3),
+            ..Options::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Disk::watch(dir.path());
+        let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+        disk.leave_space(0);
+        let main = engine.main();
+        // The fourth file leads to a merge that fails, and the fifth to one that has to wait.
+        for file in 0..5 {
+            for i in 0..101 {
+                let key = to_key(format!("{file}-{i}"));
+                main.put(key, noise(1000).into()).await.unwrap();
+            }
+            engine.settle().await;
+        }
+        let files = || data_files(dir.path()).len();
+        assert_eq!(files(), 5);
+        disk.leave_space(1 << 30);
+        let started = Instant::now();
+        while files() > 1 {
+            assert!(started.elapsed() < Duration::from_secs(20), "no merge");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 

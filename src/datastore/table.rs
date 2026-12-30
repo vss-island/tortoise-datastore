@@ -492,6 +492,8 @@ pub struct TableBuilder {
     block: Vec<u8>,
     block_first_key: String,
     blocks: Vec<BlockHandle>,
+    /// About how much space the list of blocks takes up in the file.
+    blocks_len: usize,
     bloom: Bloom,
     count: u64,
     max_timestamp: u128,
@@ -511,6 +513,7 @@ impl TableBuilder {
             block: Vec::new(),
             block_first_key: String::new(),
             blocks: Vec::new(),
+            blocks_len: 0,
             bloom: Bloom::new(expected_keys),
             count: 0,
             max_timestamp: 0,
@@ -572,8 +575,7 @@ impl TableBuilder {
 
     /// About how much `finish` adds to that.
     pub fn len_of_rest(&self) -> u64 {
-        let keys = self.last_key.len() + size_of::<BlockHandle>();
-        (self.bloom.bits.len() + self.block.len() + self.blocks.len() * keys) as u64
+        (self.bloom.bits.len() + self.block.len() + self.blocks_len) as u64
     }
 
     fn finish_block(&mut self) -> Result<()> {
@@ -598,6 +600,7 @@ impl TableBuilder {
         };
         self.offset += u64::from(block.len);
         self.unpacked_offset += block.unpacked_size();
+        self.blocks_len += size_of::<BlockHandle>() + block.first_key.len();
         self.blocks.push(block);
         self.unsynced += self.block.len();
         self.block.clear();
@@ -1254,6 +1257,27 @@ mod tests {
     }
 
     /// What follows the records is written and read in pieces. Here it is much longer than those.
+    #[test]
+    fn knows_how_much_is_left_to_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::new(dir.path(), 2, CacheSizes::default());
+        let mut builder = TableBuilder::create(dir.path().join("t.tmp"), 200).unwrap();
+        // The last key says nothing about how long the others are.
+        for i in 0..200 {
+            let key = match i < 100 {
+                true => format!("a{i:03}{}", "k".repeat(16_000)),
+                false => format!("b{i:03}"),
+            };
+            builder.add(&record(key, Some(vec![b'v'; 5000]))).unwrap();
+        }
+        let (len, rest) = (builder.len(), builder.len_of_rest());
+        let id = FileId::FIRST;
+        let table = builder.finish(id, &folder.path_of(id), &folder.open_files);
+        let left = table.unwrap().size() - len;
+        assert!(left > 1_600_000);
+        assert!(rest.abs_diff(left) < left / 50, "{rest} instead of {left}");
+    }
+
     #[test]
     fn reads_long_filters_and_block_lists() {
         let dir = tempfile::tempdir().unwrap();

@@ -3,6 +3,7 @@
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::disk as fs;
 use super::folder::{CacheSizes, Folder};
@@ -13,6 +14,7 @@ use super::{LsmEngine, Options, Record};
 use crate::Result;
 
 const SMALL: Options = Options {
+    min_merge_pause: Duration::from_secs(10),
     max_recent_records: 5,
     max_recent_in_main: 15,
     max_recent_bytes: 2_000,
