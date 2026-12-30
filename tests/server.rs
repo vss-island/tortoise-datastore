@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -536,9 +537,11 @@ fn a_server_that_is_stopped_passes_on_every_confirmed_write() {
         let copy = Server::start(&[("TORTOISE_FOLLOW", &address)]);
         leader.commands(&[&["SET", "ready", "yes"]]);
         wait_for(&copy, &[&["GET", "ready"]], |answer| answer.contains("yes"));
+        let counts: Arc<[AtomicI32; 4]> = Default::default();
         let writers: Vec<_> = (0..4)
             .map(|writer| {
                 let mut stream = leader.send_resp("");
+                let counts = counts.clone();
                 std::thread::spawn(move || {
                     for i in 0.. {
                         let set = command(&["SET", &format!("w{writer}"), &i.to_string()]);
@@ -548,12 +551,19 @@ fn a_server_that_is_stopped_passes_on_every_confirmed_write() {
                             return i;
                         }
                         assert_eq!(&answer, b"+OK\r\n");
+                        counts[writer].store(i + 1, SeqCst);
                     }
                     unreachable!()
                 })
             })
             .collect();
         std::thread::sleep(Duration::from_millis(300));
+        // On a busy disk, few writes are confirmed in that time.
+        let started = Instant::now();
+        while counts.iter().any(|count| count.load(SeqCst) <= 5) {
+            assert!(started.elapsed() < Duration::from_secs(20), "{counts:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let started = Instant::now();
         leader.signal("-TERM");
         let confirmed: Vec<i32> = writers.into_iter().map(|w| w.join().unwrap()).collect();
