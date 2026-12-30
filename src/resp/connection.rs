@@ -463,7 +463,8 @@ mod tests {
                 backups: None,
                 transactions: Semaphore::new(1000),
                 arriving: Semaphore::new(100_000),
-                searches: crate::resp::Searches::new(),
+                searches: crate::resp::Turns::new(),
+                comparisons: crate::resp::Turns::new(),
                 longest_wait: LONG,
             });
             Server {

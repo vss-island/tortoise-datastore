@@ -1,5 +1,6 @@
 mod auth;
 mod backups;
+mod blocking;
 mod copying;
 mod datastore;
 mod error;

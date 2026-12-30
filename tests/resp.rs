@@ -3,6 +3,7 @@
 mod client;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use client::{command, Client, Server};
 use tokio::io::{
@@ -742,6 +743,63 @@ async fn merges_and_refreshes_can_be_previewed() {
         .await;
     main.expect_error(&["BRANCH.MERGE", "none", "PREVIEW"], "NOBRANCH")
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn comparing_branches_stops_when_the_client_leaves() {
+    let server = Server::start(None).await;
+    let mut main = server.connect().await;
+    let mut agent = server.connect().await;
+    main.expect(&["BRANCH.CREATE", "try"], "OK").await;
+    agent.expect(&["BRANCH.USE", "try"], "OK").await;
+    for i in 0..60 {
+        let keys: Vec<_> = (0..1000).map(|j| format!("k{i}-{j}")).collect();
+        let pairs = keys.iter().flat_map(|key| [key.as_str(), "1"]);
+        let set: Vec<_> = std::iter::once("MSET").chain(pairs).collect();
+        agent.expect(&set, "OK").await;
+    }
+    for compare in [
+        &["BRANCH.CHANGES", "try", "LIMIT", "1"][..],
+        &["BRANCH.MERGE", "try", "PREVIEW", "LIMIT", "1"],
+        &["BRANCH.REFRESH", "try", "PREVIEW", "LIMIT", "1"],
+    ] {
+        let started = Instant::now();
+        assert!(!main.call(compare).await.starts_with('-'));
+        let one = started.elapsed();
+        for _ in 0..200 {
+            let mut leaving = server.connect().await;
+            leaving.send(&command(compare)).await;
+        }
+        let started = Instant::now();
+        // This has to wait for its turn, behind all those that are still there.
+        while main.call(compare).await.starts_with("-BUSY") {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Allows half the time that they would take on all cores.
+        let took = started.elapsed();
+        let cores = std::thread::available_parallelism().unwrap().get() as u32;
+        let limit = one * (100 / cores).max(4);
+        assert!(took < limit, "{compare:?}: {took:?}, and one takes {one:?}");
+    }
+
+    // A merge isn't a preview only because a key has that name, so it is still made.
+    let merge = [
+        "BRANCH.MERGE",
+        "try",
+        "RESOLVE",
+        "PREVIEW",
+        "MISSING",
+        "BRANCH",
+    ];
+    let mut leaving = server.connect().await;
+    leaving.send(&command(&merge)).await;
+    drop(leaving);
+    let started = Instant::now();
+    while main.call(&["GET", "k0-0"]).await != "1" {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]

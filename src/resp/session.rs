@@ -14,6 +14,7 @@ use super::reply::{Failure, Protocol, Reply};
 use super::vectors::{self, VectorCommand};
 use super::Shared;
 use crate::auth::{expiry, Access, AccessError, Caller, NewToken, TokenFeed, TokenInfo};
+use crate::blocking::run_blocking;
 use crate::copying::PROTOCOL;
 use crate::datastore::MAX_KEY_LEN;
 use crate::error::DatastoreError;
@@ -326,7 +327,9 @@ impl<'a> Session<'a> {
     pub fn only_reads(&self, name: &str, task: &Task) -> bool {
         match task {
             Task::Read(_) => true,
-            Task::Run(_) if name == "KV.CHANGES" => true,
+            Task::Run(_) if ["KV.CHANGES", "BRANCH.CHANGES"].contains(&name) => true,
+            Task::Run(arguments) if name == "BRANCH.MERGE" => is_preview(arguments, false),
+            Task::Run(arguments) if name == "BRANCH.REFRESH" => is_preview(arguments, true),
             Task::Run(_) => name == "EXEC" && self.queueing && !self.transaction.writes(),
             Task::Reply(_) => false,
         }
@@ -411,6 +414,11 @@ impl<'a> Session<'a> {
                 .ok_or_else(busy),
             false => Ok(None),
         }
+    }
+
+    /// The same for finding out what a branch changed.
+    async fn start_comparison(&self) -> Result<[SemaphorePermit<'_>; 2], Failure> {
+        self.shared.comparisons.start().await.ok_or_else(busy)
     }
 
     fn finish(&mut self, reply: Answer) -> Reply {
@@ -649,7 +657,7 @@ impl<'a> Session<'a> {
                 let limit = PageLimit::for_client(items).map_err(Failure::new)?;
                 let branch = self.caller()?.branch(&self.branch, Access::Read)?;
                 let snapshot = branch.snapshot()?;
-                keys::run_blocking(move |stop| {
+                run_blocking(move |stop| {
                     vectors::list(&mut View::new(&snapshot, stop), &start, limit)
                 })
                 .await?
@@ -944,6 +952,7 @@ impl<'a> Session<'a> {
         }
         let limit = PageLimit::for_client(items).map_err(Failure::new)?;
         let branch = self.caller()?.branch(&name, Access::Read)?;
+        let _turn = self.start_comparison().await?;
         let page = branch.changes_page(Bound::Included(start), limit).await?;
         let changes = page.items.into_iter().map(vectors::shown_change);
         Ok(Reply::List(vec![
@@ -966,6 +975,7 @@ impl<'a> Session<'a> {
             };
         };
         let branch = caller.store(Access::Read)?.branch(name);
+        let _turn = self.start_comparison().await?;
         let preview = match refresh {
             true => branch.preview_refresh(options, start, limit).await?,
             false => branch.preview_merge(options, start, limit).await?,
@@ -1058,6 +1068,13 @@ fn merge_options(
     let limit = PageLimit::for_client(items).map_err(Failure::new)?;
     let page = (start.unwrap_or_default(), limit);
     Ok((options, preview.then_some(page)))
+}
+
+/// Whether the merge or refresh changes nothing.
+fn is_preview(arguments: &Arguments, refresh: bool) -> bool {
+    let mut arguments = arguments.clone();
+    let _branch = arguments.branch();
+    matches!(merge_options(&mut arguments, refresh), Ok((_, Some(_))))
 }
 
 fn merged(done: &'static str, merged: Merged) -> Answer {

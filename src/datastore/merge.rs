@@ -63,7 +63,7 @@ impl MergePlan {
             in_indexes: Vec::new(),
             rechecked: BTreeSet::new(),
         };
-        plan.outdated = plan.options.if_current && has_news(base, parent)?;
+        plan.outdated = plan.options.if_current && has_news(base, parent, &AtomicBool::new(false))?;
         if plan.outdated {
             return Ok(plan);
         }
@@ -227,14 +227,15 @@ fn settle(options: &MergeOptions, change: Change, current: Option<&Record>) -> S
 }
 
 /// Whether the parent has something else than what the branch started from.
-fn has_news(base: &State, parent: &State) -> Result<bool> {
-    let mut news = parent.changes_since(base, Bound::Unbounded)?;
+fn has_news(base: &State, parent: &State, stop: &AtomicBool) -> Result<bool> {
+    let mut news = parent.changes_until(base, Bound::Unbounded, stop)?;
     Ok(news.next().transpose()?.is_some())
 }
 
 /// What a merge would change in the parent, or a refresh in the branch, from the key `start` on.
 /// Looks at all changes of the branch, because any of them can be a conflict, but only keeps those
-/// that it returns.
+/// that it returns. Gives up with an error once `stop` is set.
+#[allow(clippy::too_many_arguments)]
 pub fn preview(
     branch: &State,
     base: &State,
@@ -243,8 +244,9 @@ pub fn preview(
     refresh: bool,
     start: &str,
     limit: PageLimit,
+    stop: &AtomicBool,
 ) -> Result<Preview> {
-    if options.if_current && has_news(base, parent)? {
+    if options.if_current && has_news(base, parent, stop)? {
         return Ok(Preview::Outdated);
     }
     let mut changes = Filling::new(limit);
@@ -252,9 +254,9 @@ pub fn preview(
     let mut total = 0;
     // A refresh also brings over what only the parent changed.
     let from_start = || Bound::Included(start.to_string());
-    let news = refresh.then(|| parent.changes_since(base, from_start()));
+    let news = refresh.then(|| parent.changes_until(base, from_start(), stop));
     let mut news = news.transpose()?.into_iter().flatten().peekable();
-    for own in branch.changes_since(base, Bound::Unbounded)? {
+    for own in branch.changes_until(base, Bound::Unbounded, stop)? {
         let own = own?;
         while !changes.is_full() {
             // An error is taken too, and returned.

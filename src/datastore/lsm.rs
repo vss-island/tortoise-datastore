@@ -33,6 +33,7 @@ use super::tables::{
 use super::update::{Edit, Expected, KeyVersion, Update, Updated, Version};
 use super::vectors::{self, Definition, Hit, Mentions, Nearest, SetName, VectorSet};
 use super::wal::{add_line, sync_parent_dir, Contents, Entries, Entry, Wal, WrittenLog};
+use crate::blocking::run_blocking;
 use crate::datastore::{Record, Value};
 use crate::error::DatastoreError;
 use crate::Result;
@@ -918,8 +919,9 @@ impl Branch {
         limit: PageLimit,
     ) -> Result<Page<Change>> {
         let data = self.data()?;
-        tokio::task::spawn_blocking(move || {
-            first_page(data.state.changes_since(&data.base, start)?, limit)
+        run_blocking(move |stop| {
+            let changes = data.state.changes_until(&data.base, start, stop)?;
+            first_page(changes, limit)
         })
         .await?
     }
@@ -970,9 +972,10 @@ impl Branch {
             let id = branches.find(&self.name)?.id;
             to_merge(&branches, id, &self.name)?
         };
-        tokio::task::spawn_blocking(move || {
+        run_blocking(move |stop| {
             let (state, base) = (&branch.state, &branch.base);
-            preview(state, base, &parent.state, &options, refresh, &start, limit)
+            let parent = &parent.state;
+            preview(state, base, parent, &options, refresh, &start, limit, stop)
         })
         .await?
     }
@@ -4030,6 +4033,35 @@ pub(super) mod tests {
             done > 200 && refused > 100,
             "{done} done, {refused} refused"
         );
+    }
+
+    #[tokio::test]
+    async fn comparing_branches_ends_once_it_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(dir.path()).unwrap();
+        let child = engine.main().create_branch(named("child")).await.unwrap();
+        child.put(to_key("a"), "1".into()).await.unwrap();
+        let (child, main) = (child.data().unwrap(), engine.main().data().unwrap());
+        let (state, base) = (&child.state, &child.base);
+        let count = |stop: &AtomicBool| {
+            let changes = state.changes_until(base, Bound::Unbounded, stop)?;
+            changes.collect::<Result<Vec<_>>>()
+        };
+        let preview = |stop: &AtomicBool| {
+            let options = OnConflict::Fail.into();
+            let limit = PageLimit::MAX;
+            preview(state, base, &main.state, &options, false, "", limit, stop)
+        };
+        let stop = AtomicBool::new(false);
+        assert_eq!(count(&stop).unwrap().len(), 1);
+        assert!(preview(&stop).is_ok());
+        let halfway = state.changes_until(base, Bound::Unbounded, &stop);
+        let mut halfway = halfway.unwrap();
+        stop.store(true, SeqCst);
+        let is_stopped = |e| matches!(e, DatastoreError::Stopped);
+        assert!(is_stopped(halfway.next().unwrap().unwrap_err()));
+        assert!(is_stopped(count(&stop).unwrap_err()));
+        assert!(is_stopped(preview(&stop).unwrap_err()));
     }
 
     /// Each agent takes in what is new, counts up in its branch, and merges only if that is still

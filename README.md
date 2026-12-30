@@ -304,6 +304,8 @@ redis-cli -p 8089 BRANCH.MERGE try-1 FIELDS PREVIEW
 
 The answer has `PREVIEW`, the key that the next page starts with, or null, and for each key that would change, the value in the parent now and the one after the merge. If the merge would be refused, the answer is the same as that of the merge. To see the rest despite conflicts, add `ONCONFLICT PARENT`. With `BRANCH.REFRESH`, the values are those of the branch.
 
+Previews and `BRANCH.CHANGES` take time in proportion to what the branch changed, about a second for 300,000 keys. As many run at once as there are cores, and others wait. If too many wait, they get a `BUSY` error. They stop if their client closes the connection.
+
 Both sides can change after the preview, and pages are not all from the same moment. To merge just what you saw, let nobody write to the branch, and use `IFCURRENT` for all pages of the preview and for the merge.
 
 ### When both sides changed

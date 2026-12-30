@@ -10,6 +10,7 @@ use super::parser::MAX_COMMAND_BYTES;
 use super::reply::{Failure, Reply};
 use super::run_in_order;
 use super::vectors::VectorCommand;
+use crate::blocking::run_blocking;
 use crate::datastore::{key_range, Record};
 use crate::limits::MAX_KEYS;
 use crate::{
@@ -608,22 +609,6 @@ fn answer_first(
 fn with_version(record: Record) -> Reply {
     let version = record.version();
     Reply::List(vec![record.value.into(), version.into()])
-}
-
-/// Runs something that reads files or takes long. It is told to stop if the answer isn't awaited
-/// any more.
-pub async fn run_blocking<T: Send + 'static>(
-    work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
-) -> Result<T> {
-    struct StopOnDrop(Arc<AtomicBool>);
-    impl Drop for StopOnDrop {
-        fn drop(&mut self) {
-            self.0.store(true, Relaxed);
-        }
-    }
-    let awaited = StopOnDrop(Arc::default());
-    let stop = awaited.0.clone();
-    Ok(tokio::task::spawn_blocking(move || work(&stop)).await?)
 }
 
 /// A snapshot with changes on top that have not been made yet.

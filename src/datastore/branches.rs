@@ -13,7 +13,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::{Bound, Deref};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use imbl::ordmap::DiffItem;
@@ -233,10 +233,26 @@ impl State {
         base: &'a State,
         start: Bound<String>,
     ) -> Result<impl Iterator<Item = Result<Change>> + 'a> {
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        self.changes_until(base, start, &NEVER)
+    }
+
+    /// The same, but gives up with an error once `stop` is set.
+    pub fn changes_until<'a>(
+        &'a self,
+        base: &'a State,
+        start: Bound<String>,
+        stop: &'a AtomicBool,
+    ) -> Result<impl Iterator<Item = Result<Change>> + 'a> {
+        let go_on = || match stop.load(Relaxed) {
+            true => Err(DatastoreError::Stopped),
+            false => Ok(()),
+        };
         let mut candidates: BTreeSet<String> = BTreeSet::new();
         for (one, other) in [(self, base), (base, self)] {
             let unshared: Vec<_> = one.files_not_in(other).cloned().collect();
             for record in Scan::new(&unshared, start.clone(), Bound::Unbounded) {
+                go_on()?;
                 let key = record?.key;
                 if !is_entry(&key) {
                     candidates.insert(key);
@@ -244,6 +260,7 @@ impl State {
             }
         }
         for item in base.recent.diff(&self.recent) {
+            go_on()?;
             let (DiffItem::Add(key, _)
             | DiffItem::Remove(key, _)
             | DiffItem::Update { new: (key, _), .. }) = item;
@@ -256,7 +273,8 @@ impl State {
                 candidates.insert(key.to_string());
             }
         }
-        let change = |key: String| {
+        let change = move |key: String| {
+            go_on()?;
             let (before, after) = (base.value(&key)?, self.value(&key)?);
             Ok((before != after).then_some(Change { key, before, after }))
         };
