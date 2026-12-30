@@ -8,8 +8,9 @@ use super::reply::{Failure, Reply};
 use crate::datastore::key_range;
 use crate::limits::MAX_VALUE_LEN;
 use crate::{
-    Attributes, Branch, Change, Conflict, Definition, Distance, Edit, Element, Expected, Filter,
-    Nearest, PageLimit, ReservedKey, SetName, Shape, Update, Updated, Value, Vector, VectorSet,
+    combine, Attributes, Branch, Change, Conflict, Definition, Distance, Edit, Element, Expected,
+    Filter, Hit, Mentions, Nearest, PageLimit, ReservedKey, SetName, Shape, Update, Updated, Value,
+    Vector, VectorSet, Words,
 };
 
 type Answer = Result<Reply, Failure>;
@@ -17,6 +18,11 @@ type Answer = Result<Reply, Failure>;
 /// The most elements that one command finds or lists.
 const MAX_COUNT: usize = PageLimit::MAX.items;
 const DEFAULT_COUNT: usize = 10;
+/// How many elements each of two searches finds before their results are combined, in relation to
+/// how many are wanted, and at least. With more, an element that is far down in both can still
+/// come before one that is high up in one of them.
+const TO_COMBINE: usize = 4;
+const MIN_TO_COMBINE: usize = 100;
 
 #[derive(Debug)]
 pub struct VectorCommand {
@@ -47,6 +53,16 @@ enum Action {
         with_scores: bool,
         with_attributes: bool,
     },
+    /// Finds elements by the words in an attribute, and by a vector too if there is one.
+    SearchWords {
+        words: Words,
+        field: String,
+        target: Option<Target>,
+        count: usize,
+        filter: Option<Filter>,
+        with_scores: bool,
+        with_attributes: bool,
+    },
     Count,
     Describe,
     Dimensions,
@@ -67,6 +83,28 @@ enum Target {
     Element(String),
 }
 
+impl Target {
+    /// Roughly what it takes up in memory.
+    fn bytes(&self) -> usize {
+        match self {
+            Target::Vector(vector) => size_of_val(vector.numbers()),
+            Target::Element(element) => element.len(),
+        }
+    }
+
+    fn vector(&self, view: &mut View, set: &VectorSet) -> Result<Vector, Failure> {
+        let vector = match self {
+            Target::Vector(vector) => vector.clone(),
+            Target::Element(element) => match get(view, set, element)? {
+                Some(found) => found.vector,
+                None => return Err(Failure::new("element not found in set")),
+            },
+        };
+        check_dimensions(set, &vector)?;
+        Ok(vector)
+    }
+}
+
 impl VectorCommand {
     /// Returns `None` for other commands.
     pub fn parse(name: &str, arguments: &mut Arguments) -> Result<Option<VectorCommand>, Failure> {
@@ -75,6 +113,7 @@ impl VectorCommand {
             "VCARD",
             "VDIM",
             "VEC.CREATE",
+            "VEC.SEARCH",
             "VEMB",
             "VGETATTR",
             "VINFO",
@@ -93,6 +132,7 @@ impl VectorCommand {
             "VADD" => parse_add(arguments)?,
             "VSIM" => parse_search(arguments)?,
             "VEC.CREATE" => Action::Create(parse_shape(arguments)?),
+            "VEC.SEARCH" => parse_word_search(arguments)?,
             "VRANGE" => parse_range(arguments)?,
             "VREM" => Action::Remove(arguments.text()?),
             "VSETATTR" => {
@@ -140,7 +180,7 @@ impl VectorCommand {
     pub fn is_search(&self) -> bool {
         matches!(
             self.action,
-            Action::Search { .. } | Action::Count | Action::Describe
+            Action::Search { .. } | Action::SearchWords { .. } | Action::Count | Action::Describe
         )
     }
 
@@ -164,12 +204,18 @@ impl VectorCommand {
             }
             Action::SetAttributes(element, attributes) => element.len() + attributes.len(),
             Action::Search { target, filter, .. } => {
+                filter.as_ref().map_or(0, Filter::bytes) + target.bytes()
+            }
+            Action::SearchWords {
+                words,
+                field,
+                target,
+                filter,
+                ..
+            } => {
                 let filter = filter.as_ref().map_or(0, Filter::bytes);
-                filter
-                    + match target {
-                        Target::Vector(vector) => vector_len(vector),
-                        Target::Element(element) => element.len(),
-                    }
+                let target = target.as_ref().map_or(0, Target::bytes);
+                filter + target + words.bytes() + field.len()
             }
             Action::Remove(element)
             | Action::GetVector(element)
@@ -231,7 +277,9 @@ impl VectorCommand {
                 | Action::Remove(_)
                 | Action::Drop
                 | Action::Contains(_) => Reply::Flag(false),
-                Action::Search { .. } | Action::Range { .. } => Reply::List(Vec::new()),
+                Action::Search { .. } | Action::SearchWords { .. } | Action::Range { .. } => {
+                    Reply::List(Vec::new())
+                }
                 Action::Count => Reply::Number(0),
                 Action::Dimensions => return Err(Failure::new("key does not exist")),
                 _ => Reply::Null,
@@ -266,14 +314,7 @@ impl VectorCommand {
                 with_scores,
                 with_attributes,
             } => {
-                let vector = match target {
-                    Target::Vector(vector) => vector.clone(),
-                    Target::Element(element) => match get(view, &set, element)? {
-                        Some(found) => found.vector,
-                        None => return Err(Failure::new("element not found in set")),
-                    },
-                };
-                check_dimensions(&set, &vector)?;
+                let vector = target.vector(view, &set)?;
                 let distance = set.shape.distance;
                 let min_score = epsilon.map(|epsilon| min_score(distance, epsilon));
                 let query = Nearest {
@@ -282,23 +323,45 @@ impl VectorCommand {
                     min_score: min_score.transpose()?,
                     filter: filter.clone(),
                 };
-                let hits = view.snapshot.nearest(&set, &query, view.stop)?;
-                let mut found = Vec::with_capacity(hits.len());
-                for hit in hits {
-                    let mut details = Vec::new();
-                    let mut bytes = hit.element.len();
-                    if *with_scores {
-                        details.push(Reply::Decimal(shown_score(distance, hit.score)));
-                    }
-                    if *with_attributes {
-                        bytes += hit.attributes.len();
-                        let attributes = Some(hit.attributes).filter(|text| !text.is_empty());
-                        details.push(attributes.into());
-                    }
-                    view.count_bytes(bytes)?;
-                    found.push((hit.element, details));
+                let mut hits = view.snapshot.nearest(&set, &query, view.stop)?;
+                for hit in &mut hits {
+                    hit.score = shown_score(distance, hit.score);
                 }
-                Reply::About(found)
+                shown_hits(view, hits, *with_scores, *with_attributes)?
+            }
+            Action::SearchWords {
+                words,
+                field,
+                target,
+                count,
+                filter,
+                with_scores,
+                with_attributes,
+            } => {
+                let vector = target.as_ref().map(|target| target.vector(view, &set));
+                let vector = vector.transpose()?;
+                let to_find = match vector {
+                    Some(_) => (count * TO_COMBINE).max(MIN_TO_COMBINE),
+                    None => *count,
+                };
+                let query = Mentions {
+                    words: words.clone(),
+                    field: field.clone(),
+                    count: to_find,
+                    filter: filter.clone(),
+                };
+                let mut hits = view.snapshot.mentions(&set, &query, view.stop)?;
+                if let Some(vector) = vector {
+                    let query = Nearest {
+                        vector,
+                        count: to_find,
+                        min_score: None,
+                        filter: query.filter,
+                    };
+                    let similar = view.snapshot.nearest(&set, &query, view.stop)?;
+                    hits = combine(vec![hits, similar], *count);
+                }
+                shown_hits(view, hits, *with_scores, *with_attributes)?
             }
             Action::Count => Reply::Number(view.snapshot.count_vectors(&set, view.stop)?),
             Action::Describe => {
@@ -336,6 +399,25 @@ impl VectorCommand {
         view.changes.insert(self.set.key(), value);
         set
     }
+}
+
+fn shown_hits(view: &mut View, hits: Vec<Hit>, scores: bool, attributes: bool) -> Answer {
+    let mut found = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let mut details = Vec::new();
+        let mut bytes = hit.element.len();
+        if scores {
+            details.push(Reply::Decimal(hit.score));
+        }
+        if attributes {
+            bytes += hit.attributes.len();
+            let attributes = Some(hit.attributes).filter(|text| !text.is_empty());
+            details.push(attributes.into());
+        }
+        view.count_bytes(bytes)?;
+        found.push((hit.element, details));
+    }
+    Ok(Reply::About(found))
 }
 
 /// The score that clients see.
@@ -501,25 +583,65 @@ fn parse_add(arguments: &mut Arguments) -> Result<Action, Failure> {
     })
 }
 
-fn parse_search(arguments: &mut Arguments) -> Result<Action, Failure> {
-    let target = match arguments.text()?.to_ascii_uppercase().as_str() {
-        "ELE" => Target::Element(arguments.text()?),
-        kind => Target::Vector(parse_vector(arguments, kind)?),
+fn parse_target(arguments: &mut Arguments, kind: &str) -> Result<Target, Failure> {
+    match kind {
+        "ELE" => arguments.text().map(Target::Element),
+        kind => parse_vector(arguments, kind).map(Target::Vector),
+    }
+}
+
+fn parse_count(arguments: &mut Arguments) -> Result<usize, Failure> {
+    let count = arguments.number()?;
+    match (1..=MAX_COUNT).contains(&count) {
+        true => Ok(count),
+        false => Err(Failure::new(format!(
+            "invalid COUNT: it must be between 1 and {MAX_COUNT}"
+        ))),
+    }
+}
+
+fn parse_word_search(arguments: &mut Arguments) -> Result<Action, Failure> {
+    let (mut text, mut target) = (None, None);
+    let (mut count, mut filter) = (DEFAULT_COUNT, None);
+    let (mut with_scores, mut with_attributes) = (false, false);
+    while let Some(option) = arguments.option()? {
+        match option.as_str() {
+            "TEXT" => text = Some((arguments.text()?, Words::new(&arguments.text()?)?)),
+            "ELE" | "FP32" | "VALUES" => target = Some(parse_target(arguments, &option)?),
+            "WITHSCORES" => with_scores = true,
+            "WITHATTRIBS" => with_attributes = true,
+            "COUNT" => count = parse_count(arguments)?,
+            "FILTER" => filter = Some(arguments.text()?.parse()?),
+            _ => return Err(arguments.unknown_option(&option)),
+        }
+    }
+    let Some((field, words)) = text else {
+        return Err(Failure::new(
+            "VEC.SEARCH needs TEXT with an attribute and the words to look for in it. VSIM only \
+             searches by a vector",
+        ));
     };
+    Ok(Action::SearchWords {
+        words,
+        field,
+        target,
+        count,
+        filter,
+        with_scores,
+        with_attributes,
+    })
+}
+
+fn parse_search(arguments: &mut Arguments) -> Result<Action, Failure> {
+    let kind = arguments.text()?.to_ascii_uppercase();
+    let target = parse_target(arguments, &kind)?;
     let (mut count, mut epsilon, mut filter) = (DEFAULT_COUNT, None, None);
     let (mut with_scores, mut with_attributes) = (false, false);
     while let Some(option) = arguments.option()? {
         match option.as_str() {
             "WITHSCORES" => with_scores = true,
             "WITHATTRIBS" => with_attributes = true,
-            "COUNT" => {
-                count = arguments.number()?;
-                if !(1..=MAX_COUNT).contains(&count) {
-                    return Err(Failure::new(format!(
-                        "invalid COUNT: it must be between 1 and {MAX_COUNT}"
-                    )));
-                }
-            }
+            "COUNT" => count = parse_count(arguments)?,
             "EPSILON" => {
                 let most: f64 = arguments.number()?;
                 if most.is_nan() || most <= 0.0 {

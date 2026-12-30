@@ -25,7 +25,7 @@ type Answer = Result<Reply, Failure>;
 const UNKNOWN: &str = "unknown";
 
 /// Every command except for those about the connection, and so all that count as work.
-const DATA_COMMANDS: [&str; 46] = [
+const DATA_COMMANDS: [&str; 47] = [
     "BACKUP.CREATE",
     "BACKUP.LIST",
     "BRANCH.CHANGES",
@@ -61,6 +61,7 @@ const DATA_COMMANDS: [&str; 46] = [
     "VEC.CREATE",
     "VEC.DROP",
     "VEC.LIST",
+    "VEC.SEARCH",
     "VEMB",
     "VGETATTR",
     "VINFO",

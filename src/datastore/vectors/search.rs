@@ -270,7 +270,7 @@ pub fn search(
     Ok(best.into_hits())
 }
 
-fn text(attributes: &[u8]) -> String {
+pub(super) fn text(attributes: &[u8]) -> String {
     String::from_utf8_lossy(attributes).into_owned()
 }
 
@@ -450,17 +450,17 @@ pub fn count(sources: &Sources, set: &VectorSet, stop: &AtomicBool) -> Result<u6
 }
 
 /// A vector in one of the sources. It can be outdated.
-struct Found<'a> {
-    entry: &'a Entry,
-    vector: Stored<'a>,
+pub(super) struct Found<'a> {
+    pub entry: &'a Entry,
+    pub vector: Stored<'a>,
     /// The number of the file, or the number of files for a recent record.
-    source: usize,
+    pub source: usize,
 }
 
 impl Sources<'_> {
     /// Goes through the vectors on one or more threads. Each has a result of its own, which begins
     /// as `start` makes it. Returns them all.
-    fn each_vector<T: Send>(
+    pub(super) fn each_vector<T: Send>(
         &self,
         prefix: &str,
         stop: &AtomicBool,
@@ -563,7 +563,7 @@ impl Sources<'_> {
 
     /// Whether this is the record that a read of its key returns. The rule is that of `get_from`:
     /// the highest timestamp wins, and on a tie the later source.
-    fn is_current(&self, entry: &Entry, source: usize) -> Result<bool> {
+    pub(super) fn is_current(&self, entry: &Entry, source: usize) -> Result<bool> {
         let replaced_by = |timestamp: u128, other: usize| {
             (timestamp, other) > (entry.timestamp, source) && other != source
         };

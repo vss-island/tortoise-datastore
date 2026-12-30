@@ -21,6 +21,7 @@ mod code;
 mod filter;
 mod search;
 mod vector;
+mod words;
 
 use std::fmt;
 
@@ -31,6 +32,7 @@ pub use self::cache::{Part, PartCache};
 pub use self::filter::Filter;
 pub use self::search::{count, search, Hit, Nearest, Sources};
 pub use self::vector::{Attributes, Element, Vector};
+pub use self::words::{combine, search_words, Mentions, Words};
 use crate::datastore::key::{Key, MAX_KEY_LEN};
 use crate::datastore::Value;
 use crate::error::DatastoreError;

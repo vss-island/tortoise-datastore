@@ -1,0 +1,7 @@
+VADD s VALUES 2 1 0 a SETATTR {"t":"Über-key","n":1}
+VADD s VALUES 2 0 1 b SETATTR {"t":["key",1,{"t":"x"},"我key"]}
+VEC.SEARCH s TEXT t key
+VEC.SEARCH s TEXT t über我 ELE a WITHSCORES WITHATTRIBS COUNT 1
+VEC.SEARCH s TEXT n 1 VALUES 2 1 1 FILTER .n==1
+VEC.SEARCH s TEXT t ??
+VEC.SEARCH s ELE a

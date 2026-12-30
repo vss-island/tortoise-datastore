@@ -30,7 +30,7 @@ use super::tables::{
     remove_temporary_files, write_guard, write_table, DataFile,
 };
 use super::update::{Edit, KeyVersion, Update, Updated};
-use super::vectors::{self, Definition, Hit, Nearest, SetName, VectorSet};
+use super::vectors::{self, Definition, Hit, Mentions, Nearest, SetName, VectorSet};
 use super::wal::{add_line, sync_parent_dir, Contents, Entries, Entry, Wal, WrittenLog};
 use crate::datastore::{Record, Value};
 use crate::error::DatastoreError;
@@ -199,6 +199,18 @@ impl Snapshot {
     /// vectors of the set and reads files too, so it can take long. Setting `stop` ends it.
     pub fn nearest(&self, set: &VectorSet, query: &Nearest, stop: &AtomicBool) -> Result<Vec<Hit>> {
         vectors::search(&self.data.state.sources(), set, query, stop)
+    }
+
+    /// The elements that fit the words in the query best, best first. Like `nearest`, this goes
+    /// through the whole set.
+    pub fn mentions(
+        &self,
+        set: &VectorSet,
+        query: &Mentions,
+        stop: &AtomicBool,
+    ) -> Result<Vec<Hit>> {
+        let get = |key: &str| self.get(key);
+        vectors::search_words(&self.data.state.sources(), set, query, get, stop)
     }
 
     /// How many vectors are in the set. This also goes through all of them.

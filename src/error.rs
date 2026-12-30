@@ -52,6 +52,12 @@ pub enum DatastoreError {
     #[error("syntax error in FILTER expression near: {0}")]
     InvalidFilter(String),
 
+    #[error(
+        "The text to search for must have 1 to {} different words",
+        crate::Words::MAX
+    )]
+    InvalidWords,
+
     #[error("Vector dimension mismatch - got {got} but set has {expected}")]
     Dimensions { got: usize, expected: usize },
 
