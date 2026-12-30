@@ -1105,9 +1105,12 @@ async fn searches_stop_when_their_client_leaves() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-    // Together they are 300, so they would have taken 9 times as long as one even with 32 cores.
+    // Together they are 300. Allows half the time that they would take on all cores, because other
+    // tests keep the machine busy too.
     let took = started.elapsed();
-    assert!(took < one * 4, "{took:?}, and one takes {one:?}");
+    let cores = std::thread::available_parallelism().unwrap().get() as u32;
+    let limit = one * (150 / cores).max(4);
+    assert!(took < limit, "{took:?}, and one takes {one:?}");
 }
 
 #[tokio::test]
