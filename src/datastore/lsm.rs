@@ -50,6 +50,7 @@ const INDEX_STEP: usize = 1000;
 const INDEX_STEP_BYTES: usize = 4 * 1024 * 1024;
 /// How many merges of data files go on at once.
 const MAX_MERGES: usize = 3;
+const SPACE_WARNING_EVERY: Duration = Duration::from_secs(60);
 /// Merged files with more records than this are deleted on another thread. That can take a second
 /// for hundreds of millions, and writes would wait for it.
 const MAX_QUICK_DELETE: u64 = 1_000_000;
@@ -536,7 +537,7 @@ impl LsmEngine {
             to_flush: VecDeque::new(),
             merging: Vec::new(),
             waits_for_merge: BTreeSet::new(),
-            lacks_space: false,
+            lacked_space: None,
             merged: Vec::new(),
             planning: Vec::new(),
             waiting: VecDeque::new(),
@@ -1357,8 +1358,8 @@ struct Writer {
     merging: Vec<Merging>,
     /// Branches with nothing to merge as long as those go on.
     waits_for_merge: BTreeSet<BranchId>,
-    /// Whether the last merge that was due didn't fit on the disk.
-    lacks_space: bool,
+    /// When the log last said that the disk has no room for a merge.
+    lacked_space: Option<Instant>,
     /// Files that were merged into others, until no branch has them any more.
     merged: Vec<Arc<DataFile>>,
     /// Large merges of branches, and those that wait for their turn.
@@ -2152,7 +2153,9 @@ impl Writer {
             let written = fs::metadata(&merging.output).map_or(0, |file| file.len());
             merging.size.saturating_sub(written)
         });
-        free >= size + others.sum::<u64>() + self.options.max_recent_memory
+        // Something is left for the log and for new files. Small merges need less, because without
+        // them reads and writes would soon get slow.
+        free >= size + others.sum::<u64>() + size.min(self.options.max_recent_memory)
     }
 
     /// Starts merging data files if that is due, but only a few merges at once. A large one can take
@@ -2176,15 +2179,16 @@ impl Writer {
                 continue;
             }
             // The next new file or finished merge of the branch leads here again.
-            let lacks_space = !self.has_space_for(&inputs);
-            if lacks_space && !self.lacks_space {
-                warn!(
-                    "Not enough free disk space to merge {} data files",
-                    inputs.len()
-                );
-            }
-            self.lacks_space = lacks_space;
-            if lacks_space {
+            if !self.has_space_for(&inputs) {
+                let last = self.lacked_space;
+                if last.is_none_or(|last| last.elapsed() > SPACE_WARNING_EVERY) {
+                    warn!(
+                        "Not enough free disk space to merge {} data files. Reads and writes get \
+                         slower until there is",
+                        inputs.len()
+                    );
+                    self.lacked_space = Some(Instant::now());
+                }
                 self.waits_for_merge.insert(branch);
                 continue;
             }
