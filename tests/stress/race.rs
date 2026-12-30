@@ -94,10 +94,12 @@ pub fn apply(ask: &Ask, model: &mut Model) -> Answer {
             name,
             on_conflict,
             refresh,
-        } => match model.merge(name, *on_conflict, *refresh) {
+            if_current,
+        } => match model.merge(name, *on_conflict, *refresh, *if_current) {
             Merge::Done(count) => Answer::Merged(count),
             Merge::Conflicts(listed, total) => Answer::Conflicts(listed, total),
             Merge::NoParent => Answer::NoParent,
+            Merge::Outdated => Answer::Outdated,
         },
         Ask::Drop { name } => match model.branches.remove(name) {
             Some(_) => Answer::Dropped,

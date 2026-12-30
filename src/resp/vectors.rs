@@ -861,5 +861,7 @@ pub fn shown_conflict(conflict: Conflict) -> Reply {
     let values = [conflict.base, conflict.branch, conflict.parent];
     let values = values.map(|value| shown_value(key, value));
     let key = shown_key(conflict.key);
-    Reply::List(std::iter::once(key).chain(values).collect())
+    let version = conflict.version.map(|version| version.to_string());
+    let version = std::iter::once(version.into());
+    Reply::List(std::iter::once(key).chain(values).chain(version).collect())
 }

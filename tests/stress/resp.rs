@@ -276,6 +276,7 @@ fn to_command(ask: &Ask) -> Vec<Bytes> {
             name,
             on_conflict,
             refresh,
+            if_current,
         } => {
             let what = match refresh {
                 true => "BRANCH.REFRESH",
@@ -287,6 +288,9 @@ fn to_command(ask: &Ask) -> Vec<Bytes> {
                 OnConflict::Parent => "PARENT",
             };
             add(&[what, name, "ONCONFLICT", on_conflict]);
+            if *if_current {
+                add(&["IFCURRENT"]);
+            }
         }
         Ask::Drop { name } => add(&["BRANCH.DROP", name]),
         Ask::Branches => add(&["BRANCH.LIST"]),
@@ -475,6 +479,10 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
             let Reply::List(mut parts) = reply else {
                 return None;
             };
+            if parts.len() == 1 {
+                let [what] = Reply::List(parts).items()?;
+                return (&*what.text()? == "OUTDATED").then_some(Answer::Outdated);
+            }
             let done = if *refresh { "REFRESHED" } else { "MERGED" };
             let conflicts = (parts.len() == 3).then(|| parts.pop()).flatten();
             let [what, count] = Reply::List(parts).items()?;
@@ -485,7 +493,7 @@ fn understand(ask: &Ask, reply: Reply) -> Option<Answer> {
                 (what, None) if what == done => Answer::Merged(count),
                 ("CONFLICTS", Some(conflicts)) => {
                     let conflicts = conflicts.each(|conflict| {
-                        let [key, base, branch, parent] = conflict.items()?;
+                        let [key, base, branch, parent, _version] = conflict.items()?;
                         Some(Conflict {
                             key: key.shown_key()?,
                             base: base.shown_value()?,

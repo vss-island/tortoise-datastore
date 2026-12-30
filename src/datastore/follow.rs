@@ -617,9 +617,9 @@ pub(super) mod tests {
                 let mut feed = connect(&leader, &mut follower, max).await.unwrap();
                 if rng.gen_bool(0.3) {
                     // The connection breaks somewhere on the way.
-                    for _ in 0..rng.gen_range(0..8) {
+                    for step in 900..900 + rng.gen_range(0..8) {
                         // Until there are changes, there is always a next part.
-                        random_step(&leader, &mut model, &mut rng, round * 1000 + 900).await;
+                        random_step(&leader, &mut model, &mut rng, round * 1000 + step).await;
                         let Some(Ok(Some(part))) = feed.next().now_or_never() else {
                             continue;
                         };

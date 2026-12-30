@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
 use super::branches::{Change, State};
-use super::lsm::{next_record, Conflict, OnConflict};
+use super::fields::{combine, Combined};
+use super::lsm::{record_after, Conflict, MergeOptions, Merged, OnConflict, Side};
 use super::stored_index::{self, Stage, StoredIndex};
 use super::Record;
 use crate::error::DatastoreError;
@@ -16,7 +17,10 @@ use crate::Result;
 /// What happens to each key that the branch changed. It is made from one moment of both
 /// branches. For keys written after that, `recheck` brings it up to date.
 pub struct MergePlan {
-    on_conflict: OnConflict,
+    options: Arc<MergeOptions>,
+    /// Whether the parent has something else than what the branch started from. Only looked at
+    /// if that matters.
+    outdated: bool,
     steps: BTreeMap<String, Step>,
     /// The indexes of the parent.
     indexes: Arc<Vec<StoredIndex>>,
@@ -47,16 +51,24 @@ impl MergePlan {
         branch: &State,
         base: &State,
         parent: &State,
-        on_conflict: OnConflict,
+        options: Arc<MergeOptions>,
         stop: &AtomicBool,
     ) -> Result<MergePlan> {
         let mut plan = MergePlan {
-            on_conflict,
+            options,
+            outdated: false,
             steps: BTreeMap::new(),
             indexes: parent.shared_indexes().clone(),
             in_indexes: Vec::new(),
             rechecked: BTreeSet::new(),
         };
+        if plan.options.if_current {
+            let mut news = parent.changes_since(base, Bound::Unbounded)?;
+            plan.outdated = news.next().transpose()?.is_some();
+            if plan.outdated {
+                return Ok(plan);
+            }
+        }
         for change in branch.changes_since(base, Bound::Unbounded)? {
             check_stop(stop)?;
             plan.add(change?, parent)?;
@@ -118,28 +130,56 @@ impl MergePlan {
     }
 
     fn add(&mut self, change: Change, parent: &State) -> Result<()> {
+        let record = parent.get(&change.key)?;
+        let current = record.as_ref().and_then(|record| record.value.clone());
         let key = change.key.clone();
-        let current = parent.value(&key)?;
-        let conflicts = current != change.before && current != change.after;
-        let step = match self.on_conflict {
-            _ if current == change.after => Step::Nothing,
-            OnConflict::UseParent if conflicts => Step::Nothing,
-            OnConflict::Fail if conflicts => Step::Conflict(Conflict {
-                key: change.key,
-                base: change.before,
-                branch: change.after,
-                parent: current,
-            }),
-            _ => next_record(parent, change.key, change.after)?.map_or(Step::Nothing, Step::Write),
+        let step = if current == change.after {
+            Step::Nothing
+        } else if let Some((expected, side)) = self.options.resolved.get(&change.key) {
+            // Even if this is no conflict any more. Who resolved it has seen something else.
+            match (
+                expected.holds(record.as_ref().and_then(Record::version)),
+                side,
+            ) {
+                (true, Side::Branch) => write(record.as_ref(), change),
+                (true, Side::Parent) => Step::Nothing,
+                (false, _) => conflict(record.as_ref(), change),
+            }
+        } else if current == change.before {
+            write(record.as_ref(), change)
+        } else {
+            self.settle(change, record.as_ref())
         };
         self.steps.insert(key, step);
         Ok(())
     }
 
-    /// Whether the branch changed the key. A write to any other key of the parent makes no
-    /// difference to the merge.
-    pub fn has(&self, key: &str) -> bool {
-        self.steps.contains_key(key)
+    /// What to do with a key that both changed to different values, given what the parent has.
+    fn settle(&self, change: Change, current: Option<&Record>) -> Step {
+        let on_conflict = self.options.on_conflict;
+        let parent = current.and_then(|record| record.value.as_ref());
+        // Tortoise's own records can be JSON objects too, but their fields belong together.
+        let by_field = self.options.by_field && !change.key.starts_with('\0');
+        if let (true, Some(after), Some(parent)) = (by_field, &change.after, parent) {
+            match combine(change.before.as_ref(), after, parent, on_conflict) {
+                Combined::Parent => return Step::Nothing,
+                Combined::Both(value) => {
+                    let after = Some(value);
+                    return write(current, Change { after, ..change });
+                }
+                Combined::No => {}
+            }
+        }
+        match on_conflict {
+            OnConflict::UseParent => Step::Nothing,
+            OnConflict::UseBranch => write(current, change),
+            OnConflict::Fail => conflict(current, change),
+        }
+    }
+
+    /// Whether a write to this key of the parent makes a difference to the merge.
+    pub fn depends_on(&self, key: &str) -> bool {
+        self.options.if_current || self.steps.contains_key(key)
     }
 
     /// Looks at a key again, because it was written in the branch or its parent.
@@ -152,6 +192,9 @@ impl MergePlan {
     ) -> Result<()> {
         self.steps.remove(&key);
         let (before, after) = (base.value(&key)?, branch.value(&key)?);
+        if self.options.if_current && !stored_index::is_entry(&key) {
+            self.outdated |= parent.value(&key)? != before;
+        }
         if before != after {
             let key = key.clone();
             self.add(Change { key, before, after }, parent)?;
@@ -161,8 +204,11 @@ impl MergePlan {
     }
 
     /// The records to write to the parent, first those of the keys and then those of indexes. Or
-    /// else the conflicts, if there are any.
-    pub fn finish(self) -> std::result::Result<(Vec<Record>, Vec<Record>), Vec<Conflict>> {
+    /// else why nothing can be merged.
+    pub fn finish(self) -> std::result::Result<(Vec<Record>, Vec<Record>), Merged> {
+        if self.outdated {
+            return Err(Merged::Outdated);
+        }
         let mut records = Vec::new();
         let mut conflicts = Vec::new();
         for step in self.steps.into_values() {
@@ -175,9 +221,24 @@ impl MergePlan {
         if conflicts.is_empty() {
             Ok((records, self.in_indexes))
         } else {
-            Err(conflicts)
+            Err(Merged::Conflicts(conflicts))
         }
     }
+}
+
+/// Makes the change in the parent, given what that has.
+fn write(current: Option<&Record>, change: Change) -> Step {
+    record_after(current, change.key, change.after).map_or(Step::Nothing, Step::Write)
+}
+
+fn conflict(current: Option<&Record>, change: Change) -> Step {
+    Step::Conflict(Conflict {
+        key: change.key,
+        base: change.before,
+        branch: change.after,
+        parent: current.and_then(|record| record.value.clone()),
+        version: current.and_then(Record::version),
+    })
 }
 
 fn check_stop(stop: &AtomicBool) -> Result<()> {

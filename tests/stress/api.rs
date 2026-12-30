@@ -84,6 +84,8 @@ pub enum Ask {
         on_conflict: OnConflict,
         /// Takes in the changes of the parent, instead of changing it.
         refresh: bool,
+        /// Only if the parent has nothing new. Not for a refresh.
+        if_current: bool,
     },
     Drop {
         name: String,
@@ -202,6 +204,7 @@ pub enum Answer {
     Created,
     /// How many keys changed in the parent, or how many changes are left after a refresh.
     Merged(usize),
+    Outdated,
     /// The first conflicts, and how many there are.
     Conflicts(Vec<Conflict>, usize),
     Dropped,

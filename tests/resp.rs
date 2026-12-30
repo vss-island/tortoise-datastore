@@ -4,7 +4,7 @@ mod client;
 
 use std::sync::Arc;
 
-use client::{command, Server};
+use client::{command, Client, Server};
 use tokio::io::{
     AsyncBufReadExt, {AsyncReadExt, AsyncWriteExt},
 };
@@ -606,9 +606,10 @@ async fn branches_can_be_compared_merged_refreshed_and_dropped() {
         .await;
 
     main.expect(&["MSET", "a", "3", "c", "3"], "OK").await;
-    let conflict = "[CONFLICTS 1 [[a 1 2 3]]]";
-    main.expect(&["BRANCH.MERGE", "try"], conflict).await;
-    main.expect(&["BRANCH.REFRESH", "try"], conflict).await;
+    let version = version_of(&mut main, "a").await;
+    let conflict = format!("[CONFLICTS 1 [[a 1 2 3 {version}]]]");
+    main.expect(&["BRANCH.MERGE", "try"], &conflict).await;
+    main.expect(&["BRANCH.REFRESH", "try"], &conflict).await;
     main.expect(
         &["BRANCH.REFRESH", "try", "ONCONFLICT", "branch"],
         "[REFRESHED 2]",
@@ -632,6 +633,156 @@ async fn branches_can_be_compared_merged_refreshed_and_dropped() {
     agent.expect_error(&["AUTH", "none", ""], "NOBRANCH").await;
     main.expect_error(&["TOKEN.LIST"], "ERR").await;
     main.expect_error(&["BACKUP.CREATE"], "ERR").await;
+}
+
+async fn version_of(client: &mut Client, key: &str) -> String {
+    let held = client.call(&["KV.GET", key]).await;
+    held.trim_end_matches(']')
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn merges_can_combine_fields() {
+    let server = Server::start(None).await;
+    let mut main = server.connect().await;
+    let mut agent = server.connect().await;
+    let ticket = r#"{"priority":null,"assignee":null}"#;
+    main.expect(&["MSET", "t:1", ticket, "t:2", ticket], "OK")
+        .await;
+    main.expect(&["BRANCH.CREATE", "try"], "OK").await;
+    agent.expect(&["BRANCH.USE", "try"], "OK").await;
+    let high = r#"{"priority":"high","assignee":null}"#;
+    agent
+        .expect(&["MSET", "t:1", high, "t:2", high], "OK")
+        .await;
+    let ana = r#"{"priority":null,"assignee":"ana"}"#;
+    let low = r#"{"priority":"low","assignee":"ana"}"#;
+    main.expect(&["MSET", "t:1", ana, "t:2", low], "OK").await;
+
+    let refused = main.call(&["BRANCH.MERGE", "try"]).await;
+    assert!(refused.starts_with("[CONFLICTS 2 "), "{refused}");
+    let refused = main.call(&["BRANCH.MERGE", "try", "FIELDS"]).await;
+    assert!(refused.starts_with("[CONFLICTS 1 [[t:2 "), "{refused}");
+    main.expect(&["GET", "t:1"], ana).await;
+
+    // The branch gets a mix of both, and its parent then gets the same.
+    let both = r#"{"priority":"high","assignee":"ana"}"#;
+    let refresh = ["BRANCH.REFRESH", "try", "FIELDS", "ONCONFLICT", "PARENT"];
+    main.expect(&refresh, "[REFRESHED 1]").await;
+    agent
+        .expect(&["MGET", "t:1", "t:2"], &format!("[{both} {low}]"))
+        .await;
+    main.expect(&["BRANCH.MERGE", "try", "IFCURRENT"], "[MERGED 1]")
+        .await;
+    main.expect(&["GET", "t:1"], both).await;
+}
+
+#[tokio::test]
+async fn conflicts_can_be_resolved_one_by_one() {
+    let server = Server::start(None).await;
+    let mut main = server.connect().await;
+    let mut agent = server.connect().await;
+    main.expect(&["MSET", "a", "1", "b", "1", "c", "1"], "OK")
+        .await;
+    main.expect(&["BRANCH.CREATE", "try"], "OK").await;
+    agent.expect(&["BRANCH.USE", "try"], "OK").await;
+    agent
+        .expect(&["MSET", "a", "2", "b", "2", "c", "2"], "OK")
+        .await;
+    main.expect(&["MSET", "a", "3", "b", "3"], "OK").await;
+    main.expect(&["DEL", "c"], "1").await;
+    let a = version_of(&mut main, "a").await;
+    let b = version_of(&mut main, "b").await;
+    let conflicts = format!("[CONFLICTS 3 [[a 1 2 3 {a}] [b 1 2 3 {b}] [c 1 2 nil nil]]]");
+    main.expect(&["BRANCH.MERGE", "try"], &conflicts).await;
+
+    // Another write in between, which the agent hasn't seen, is not overwritten.
+    agent.expect(&["SET", "a", "2+3"], "OK").await;
+    main.expect(&["SET", "a", "4"], "OK").await;
+    let merge = |a: String| {
+        let options = ["RESOLVE", "a", &a, "BRANCH", "RESOLVE", "b", &b, "PARENT"];
+        let last = ["RESOLVE", "c", "missing", "BRANCH"];
+        let all = ["BRANCH.MERGE", "try"].iter().chain(&options).chain(&last);
+        all.map(|text| text.to_string()).collect::<Vec<_>>()
+    };
+    let now = version_of(&mut main, "a").await;
+    let old: Vec<String> = merge(a);
+    let old: Vec<&str> = old.iter().map(String::as_str).collect();
+    main.expect(&old, &format!("[CONFLICTS 1 [[a 1 2+3 4 {now}]]]"))
+        .await;
+    main.expect(&["MGET", "a", "b", "c"], "[4 3 nil]").await;
+    // No other option takes over then, and it doesn't matter that this is no conflict any more.
+    let last = ["FIELDS", "ONCONFLICT", "BRANCH"];
+    let stale = [&old[..], &last].concat();
+    let refused = main.call(&stale).await;
+    assert!(refused.starts_with("[CONFLICTS 1 [[a "), "{refused}");
+    main.expect(&["SET", "a", "1"], "OK").await;
+    let refused = main.call(&old).await;
+    assert!(
+        refused.starts_with("[CONFLICTS 1 [[a 1 2+3 1 "),
+        "{refused}"
+    );
+    main.expect(&["SET", "a", "4"], "OK").await;
+    let now = version_of(&mut main, "a").await;
+    let new: Vec<String> = merge(now);
+    let new: Vec<&str> = new.iter().map(String::as_str).collect();
+    main.expect(&new, "[MERGED 2]").await;
+    main.expect(&["MGET", "a", "b", "c"], "[2+3 3 2]").await;
+
+    // This can also leave out a change that is no conflict.
+    main.expect(&["BRANCH.REFRESH", "try"], "[REFRESHED 0]")
+        .await;
+    agent.expect(&["MSET", "a", "5", "b", "5"], "OK").await;
+    let b = version_of(&mut main, "b").await;
+    let merge = ["BRANCH.MERGE", "try", "RESOLVE", "b", &b, "PARENT"];
+    main.expect(&merge, "[MERGED 1]").await;
+    main.expect(&["MGET", "a", "b"], "[5 3]").await;
+
+    for wrong in [
+        &["RESOLVE", "\0v", "MISSING", "BRANCH"][..],
+        &["RESOLVE", "a", "x", "BRANCH"],
+        &["RESOLVE", "a", "MISSING", "FAIL"],
+        &["RESOLVE", "a", "MISSING"],
+        &[
+            "RESOLVE", "a", "MISSING", "BRANCH", "RESOLVE", "a", "MISSING", "PARENT",
+        ],
+        &["FIELD"],
+    ] {
+        let command = [&["BRANCH.MERGE", "try"], wrong].concat();
+        main.expect_error(&command, "ERR").await;
+    }
+}
+
+#[tokio::test]
+async fn a_merge_can_depend_on_a_parent_without_news() {
+    let server = Server::start(None).await;
+    let mut main = server.connect().await;
+    let mut agent = server.connect().await;
+    main.expect(&["SET", "open", "5"], "OK").await;
+    for branch in ["one", "two"] {
+        main.expect(&["BRANCH.CREATE", branch], "OK").await;
+        agent.expect(&["BRANCH.USE", branch], "OK").await;
+        agent
+            .expect(&["MSET", "open", "4", branch, "closed"], "OK")
+            .await;
+    }
+    main.expect(&["BRANCH.MERGE", "one", "IFCURRENT"], "[MERGED 2]")
+        .await;
+    // Without the option this would merge, because both wrote the same number.
+    main.expect(&["BRANCH.MERGE", "two", "IFCURRENT"], "[OUTDATED]")
+        .await;
+    main.expect(&["GET", "two"], "nil").await;
+    main.expect(&["BRANCH.REFRESH", "two"], "[REFRESHED 1]")
+        .await;
+    agent.expect(&["SET", "open", "3"], "OK").await;
+    main.expect(&["BRANCH.MERGE", "two", "IFCURRENT"], "[MERGED 2]")
+        .await;
+    main.expect(&["GET", "open"], "3").await;
+    main.expect_error(&["BRANCH.REFRESH", "two", "IFCURRENT"], "ERR")
+        .await;
 }
 
 #[tokio::test]

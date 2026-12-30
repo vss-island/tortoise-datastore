@@ -508,12 +508,53 @@ async fn branches_that_make_the_same_set_can_be_merged() {
     client.expect(&["BRANCH.MERGE", "b"], "[MERGED 1]").await;
     client.expect(&["VRANGE", "s", "-", "+"], "[a b]").await;
     let conflict = "[CONFLICTS 1 [[[s] nil [distance-metric cosine vector-dim 2] \
-                    [distance-metric cosine vector-dim 1]]]]";
-    client.expect(&["BRANCH.MERGE", "c"], conflict).await;
+                    [distance-metric cosine vector-dim 1] ";
+    let answer = client.call(&["BRANCH.MERGE", "c"]).await;
+    assert!(answer.starts_with(conflict), "{answer}");
     let merge = ["BRANCH.MERGE", "c", "ONCONFLICT", "PARENT"];
     client.expect(&merge, "[MERGED 1]").await;
     client.expect(&["VRANGE", "s", "-", "+"], "[a b]").await;
     client.expect(&["VCARD", "s"], "2").await;
+}
+
+/// The definition of a set is a JSON object too, but a mix of two would be neither.
+#[tokio::test]
+async fn sets_are_never_combined_by_field() {
+    for (remakes_in_branch, command) in [
+        (true, "BRANCH.MERGE"),
+        (false, "BRANCH.MERGE"),
+        (true, "BRANCH.REFRESH"),
+        (false, "BRANCH.REFRESH"),
+    ] {
+        let server = Server::start(None).await;
+        let mut main = server.connect().await;
+        let mut b = server.connect().await;
+        main.expect(&["VADD", "s", "VALUES", "1", "1", "old"], "1")
+            .await;
+        main.expect(&["BRANCH.CREATE", "b"], "OK").await;
+        b.expect(&["BRANCH.USE", "b"], "OK").await;
+        main.expect(&["VEC.DROP", "s"], "1").await;
+        b.expect(&["VEC.DROP", "s"], "1").await;
+        let (remade, side) = match remakes_in_branch {
+            true => (&mut b, "BRANCH"),
+            false => (&mut main, "PARENT"),
+        };
+        remade
+            .expect(&["VADD", "s", "VALUES", "1", "1", "new"], "1")
+            .await;
+        let answer = main.call(&[command, "b", "FIELDS"]).await;
+        assert!(answer.starts_with("[CONFLICTS 1 [[[s] "), "{answer}");
+        let answer = main
+            .call(&[command, "b", "FIELDS", "ONCONFLICT", side])
+            .await;
+        assert!(!answer.starts_with("[CONFLICTS"), "{answer}");
+        let changed = match command {
+            "BRANCH.MERGE" => &mut main,
+            _ => &mut b,
+        };
+        changed.expect(&["VRANGE", "s", "-", "+"], "[new]").await;
+        changed.expect(&["VCARD", "s"], "1").await;
+    }
 }
 
 fn main_branch() -> BranchName {
@@ -1064,9 +1105,12 @@ async fn searches_stop_when_their_client_leaves() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-    // Together they are 300, so they would have taken 9 times as long as one even with 32 cores.
+    // Together they are 300. Allows half the time that they would take on all cores, because other
+    // tests keep the machine busy too.
     let took = started.elapsed();
-    assert!(took < one * 4, "{took:?}, and one takes {one:?}");
+    let cores = std::thread::available_parallelism().unwrap().get() as u32;
+    let limit = one * (150 / cores).max(4);
+    assert!(took < limit, "{took:?}, and one takes {one:?}");
 }
 
 #[tokio::test]

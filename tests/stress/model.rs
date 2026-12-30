@@ -131,6 +131,9 @@ pub fn hash_of(key: &str, value: &[u8]) -> u64 {
 
 #[derive(Clone)]
 pub struct Branch {
+    /// Which state of `main` it has. That also has keys of other workers, which are not in this
+    /// model, so only branches with the same one differ just in what the model knows.
+    pub main_state: u64,
     pub id: u64,
     pub parent: Option<u64>,
     pub values: Values,
@@ -172,6 +175,7 @@ pub enum Merge {
     /// Those that the server lists, and how many there are.
     Conflicts(Vec<Conflict>, usize),
     NoParent,
+    Outdated,
 }
 
 #[derive(Clone)]
@@ -191,6 +195,7 @@ pub struct Model {
 impl Model {
     pub fn new() -> Model {
         let main = Branch {
+            main_state: 0,
             id: 0,
             parent: None,
             values: Values::default(),
@@ -238,6 +243,11 @@ impl Model {
         let parent = &self.branches[from];
         let in_main = from == MAIN;
         let branch = Branch {
+            main_state: if in_main {
+                self.next_id
+            } else {
+                parent.main_state
+            },
             id: self.next_id,
             parent: Some(parent.id),
             values: parent.values.clone(),
@@ -254,8 +264,25 @@ impl Model {
         self.branches.insert(name.to_string(), branch);
     }
 
+    /// Whether the model knows everything that the parent of the branch has and its base hasn't.
+    /// Nobody can tell that about `main`, because all workers write to it.
+    pub fn knows_news(&self, name: &str) -> bool {
+        let Some(branch) = self.branches.get(name) else {
+            return true;
+        };
+        let mut others = self.branches.values();
+        let parent = others.find(|other| Some(other.id) == branch.parent);
+        parent.is_none_or(|parent| parent.main_state == branch.main_state)
+    }
+
     /// Merges the branch into its parent, or takes in the changes of the parent.
-    pub fn merge(&mut self, name: &str, on_conflict: OnConflict, refresh: bool) -> Merge {
+    pub fn merge(
+        &mut self,
+        name: &str,
+        on_conflict: OnConflict,
+        refresh: bool,
+        if_current: bool,
+    ) -> Merge {
         let branch = self.branches[name].clone();
         let mut parents = self.branches.iter();
         let Some((parent, _)) = parents.find(|(_, other)| Some(other.id) == branch.parent) else {
@@ -263,6 +290,9 @@ impl Model {
         };
         let parent = parent.clone();
         let mut values = self.branches[&parent].values.clone();
+        if if_current && !changes(&branch.base, &values).is_empty() {
+            return Merge::Outdated;
+        }
         let (mut conflicts, mut count) = (Vec::new(), 0);
         for change in changes(&branch.base, &branch.values) {
             let current = values.get(&change.key).map(|held| held.value.clone());

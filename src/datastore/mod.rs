@@ -38,6 +38,7 @@ mod blocks;
 mod branches;
 mod change_log;
 mod disk;
+mod fields;
 mod folder;
 mod follow;
 #[cfg(any(test, fuzzing))]
@@ -68,7 +69,9 @@ pub(crate) use self::history::{hex, random_hex};
 pub use self::index::Condition;
 pub use self::key::Key;
 pub(crate) use self::key::MAX_KEY_LEN;
-pub use self::lsm::{Branch, Conflict, LsmEngine, Merged, OnConflict, Options, Snapshot};
+pub use self::lsm::{
+    Branch, Conflict, LsmEngine, MergeOptions, Merged, OnConflict, Options, Side, Snapshot,
+};
 pub use self::name::BranchName;
 pub use self::page::{first_page, key_range, Page, PageLimit};
 pub use self::stored_index::{Indexed, Stage, StoredIndex};
