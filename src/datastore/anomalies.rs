@@ -29,6 +29,7 @@ use crate::error::DatastoreError;
 use crate::{check_store, Result};
 
 const TINY: Options = Options {
+    min_merge_pause: Duration::from_secs(10),
     max_recent_records: 4,
     max_recent_in_main: 12,
     max_recent_bytes: 2_000,

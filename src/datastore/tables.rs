@@ -283,31 +283,37 @@ pub fn merge_files(
     let size = inputs.iter().map(|input| input.table().size()).sum::<u64>();
     let min_free = (size / 16).min(MIN_FREE);
     let check_every = (size / 64).min(CHECK_SPACE_EVERY);
-    let mut next_check = check_every;
+    // How large the new file gets isn't known before, nor what is written meanwhile. So this ends
+    // early enough that no write fails for it.
+    let check_space = |rest: u64| {
+        if fs::free_space(&folder.path).is_some_and(|free| free < min_free + rest) {
+            let reason = "stopped, to leave some disk space for writes";
+            return Err(std::io::Error::new(ErrorKind::StorageFull, reason));
+        }
+        Ok(())
+    };
+    let mut next_check = 0;
     while let Some(&first) = order.first() {
         if stop.load(SeqCst) {
             return Ok(None);
-        }
-        // How large the new file gets isn't known before, nor what is written meanwhile. So this
-        // ends early enough that no write fails for it.
-        if builder.len() > next_check {
-            next_check = builder.len() + check_every;
-            let needed = min_free + builder.len_of_rest();
-            if fs::free_space(&folder.path).is_some_and(|free| free < needed) {
-                let reason = "stopped, to leave some disk space for writes";
-                return Err(std::io::Error::new(ErrorKind::StorageFull, reason).into());
-            }
         }
         // Older copies of the same key.
         while (order.get(1)).is_some_and(|second| files[*second].key() == files[first].key()) {
             advance(&mut files, &mut order, 1)?;
         }
         let record = files[first].record()?;
+        // A single value can be larger than what is written between two checks.
+        let next = record.value.map_or(0, |value| value.len() as u64);
+        if builder.len() + next >= next_check {
+            check_space(builder.len_of_rest() + next)?;
+            next_check = builder.len() + check_every;
+        }
         if !(drop_deleted && record.value.is_none()) {
             builder.add_borrowed(record)?;
         }
         advance(&mut files, &mut order, 0)?;
     }
+    check_space(builder.len_of_rest())?;
     let merged = builder.finish(id, &folder.path_of(id), &folder.open_files)?;
     info!(
         "Merged {} data files into {}: {} records, {} bytes",
@@ -862,6 +868,23 @@ mod tests {
         assert_eq!(file_names(&dir), ["1.sst", "2.sst"]);
         disk.leave_space(size * 5 / 4);
         assert_eq!(merge(4).unwrap().unwrap().table().count(), 400);
+    }
+
+    /// Even one that is over before the first block is written.
+    #[test]
+    fn a_merge_into_a_single_large_value_checks_the_space_too() {
+        let dir = tempdir().unwrap();
+        let disk = Disk::watch(dir.path());
+        let value: String = (0..100_000).map(|_| rand::random::<char>()).collect();
+        let files = [1, 2].map(|id| file(&dir, id, &[record("k", &value, id.into())]));
+        let merge = |id| {
+            let stop = AtomicBool::new(false);
+            merge_files(&folder(&dir), FileId::new(id), &files, false, &stop)
+        };
+        disk.leave_space(value.len() as u64 / 2);
+        assert!(merge(3).is_err());
+        disk.leave_space(value.len() as u64 * 2);
+        assert_eq!(merge(4).unwrap().unwrap().table().count(), 1);
     }
 
     #[test]

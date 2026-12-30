@@ -984,16 +984,19 @@ impl Branches {
 
     /// Files of the branch to merge into one. With the position of the newer ones if that is
     /// only worth it if these replace much of the others, see `is_stale`. Never any of the files
-    /// that are `taken` by another merge, nor files from both sides of those.
+    /// that are `taken` by another merge, nor files from both sides of those, nor files that
+    /// `accept` turns down.
     pub fn pick_merge(
         &self,
         branch: BranchId,
         taken: &HashSet<FileId>,
+        mut accept: impl FnMut(&[Arc<DataFile>]) -> bool,
     ) -> Option<(Vec<Arc<DataFile>>, Option<usize>)> {
         let files = &self.by_id.get(&branch)?.state.files;
         files
             .split(|file| taken.contains(&file.id))
-            .find_map(|files| self.pick_merge_of(files))
+            .filter_map(|files| self.pick_merge_of(files))
+            .find(|(inputs, _)| accept(inputs))
     }
 
     fn pick_merge_of(
@@ -1565,6 +1568,40 @@ impl Saver {
 mod tests {
     use super::*;
     use crate::datastore::folder::CacheSizes;
+    use crate::datastore::table::TableBuilder;
+
+    #[test]
+    fn looks_for_files_to_merge_on_both_sides_of_a_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::new(dir.path(), 2, CacheSizes::default());
+        let mut branches = Branches::new(&folder);
+        let ids: Vec<FileId> = (1..=9).map(FileId::new).collect();
+        for id in &ids {
+            let temporary = dir.path().join("t.tmp");
+            let mut builder = TableBuilder::create(temporary, 1).unwrap();
+            let record = Record {
+                key: "k".to_string(),
+                value: Some(b"v".to_vec().into()),
+                timestamp: 1,
+            };
+            builder.add(&record).unwrap();
+            let table = builder.finish(*id, &folder.path_of(*id), &folder.open_files);
+            branches.add_file(Arc::new(table.unwrap().into()));
+            let entry = Entry::Flush {
+                branch: BranchId::MAIN,
+                file: *id,
+            };
+            branches.apply(entry).unwrap();
+        }
+        let taken = HashSet::from([ids[4]]);
+        let pick = |refused: FileId| {
+            let accept = |files: &[Arc<DataFile>]| files[0].id != refused;
+            let (files, _) = branches.pick_merge(BranchId::MAIN, &taken, accept)?;
+            Some(files.iter().map(|file| file.id).collect::<Vec<_>>())
+        };
+        assert_eq!(pick(ids[4]).unwrap(), ids[..4]);
+        assert_eq!(pick(ids[0]).unwrap(), ids[5..]);
+    }
 
     #[test]
     fn refuses_entries_that_use_a_file_twice() {
