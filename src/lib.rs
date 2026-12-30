@@ -19,8 +19,8 @@ pub use datastore::{
     Change, ChangedKeys, Checked, Condition, Conflict, Definition, Distance, Edit, Element,
     Expected, Feed, FileStamp, FileToSend, Filter, Follower, Held, Hit, Indexed, Key, KeyVersion,
     LsmEngine, Mentions, MergeOptions, Merged, Nearest, OnConflict, Operations, Options, Page,
-    PageLimit, Part, Position, ReservedKey, SavedBatch, SetName, Shape, Side, Snapshot, Stage,
-    StoredIndex, Update, Updated, Value, Vector, VectorSet, Version, Words,
+    PageLimit, Part, Position, Preview, ReservedKey, SavedBatch, SetName, Shape, Side, Snapshot,
+    Stage, StoredIndex, Update, Updated, Value, Vector, VectorSet, Version, Words,
 };
 pub use error::Result;
 pub use limits::Limits;

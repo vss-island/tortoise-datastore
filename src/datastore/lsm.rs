@@ -20,7 +20,7 @@ use super::history::History;
 use super::ids::{BranchId, FileId};
 use super::index::{Condition, Matches};
 use super::key::Key;
-use super::merge::MergePlan;
+use super::merge::{preview, MergePlan};
 use super::metrics::EngineMetrics;
 use super::name::BranchName;
 use super::page::{first_page, key_range, Page, PageLimit};
@@ -275,6 +275,17 @@ pub enum Merged {
     /// Nothing was merged, because of these keys.
     Conflicts(Vec<Conflict>),
     /// Nothing was merged, because of `MergeOptions::if_current`.
+    Outdated,
+}
+
+/// What a merge or a refresh would do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Preview {
+    /// What would change, in the parent or, by a refresh, in the branch.
+    Changes(Page<Change>),
+    /// Nothing, because of these keys and maybe others, `total` in all.
+    Conflicts { first: Vec<Conflict>, total: usize },
+    /// Nothing, because of `MergeOptions::if_current`.
     Outdated,
 }
 
@@ -925,6 +936,45 @@ impl Branch {
     /// changes stay, and `Merged::Done` has their number. Nothing changes in the other branch.
     pub async fn refresh(&self, options: impl Into<MergeOptions>) -> Result<Merged> {
         self.combine(options.into(), true).await
+    }
+
+    /// What `merge` would change in the parent right now, from the key `start` on.
+    pub async fn preview_merge(
+        &self,
+        options: impl Into<MergeOptions>,
+        start: String,
+        limit: PageLimit,
+    ) -> Result<Preview> {
+        self.preview(options.into(), false, start, limit).await
+    }
+
+    /// What `refresh` would change in this branch right now, from the key `start` on.
+    pub async fn preview_refresh(
+        &self,
+        options: impl Into<MergeOptions>,
+        start: String,
+        limit: PageLimit,
+    ) -> Result<Preview> {
+        self.preview(options.into(), true, start, limit).await
+    }
+
+    async fn preview(
+        &self,
+        options: MergeOptions,
+        refresh: bool,
+        start: String,
+        limit: PageLimit,
+    ) -> Result<Preview> {
+        let (branch, parent) = {
+            let branches = self.engine.branches.read().unwrap();
+            let id = branches.find(&self.name)?.id;
+            to_merge(&branches, id, &self.name)?
+        };
+        tokio::task::spawn_blocking(move || {
+            let (state, base) = (&branch.state, &branch.base);
+            preview(state, base, &parent.state, &options, refresh, &start, limit)
+        })
+        .await?
     }
 
     async fn combine(&self, options: MergeOptions, refresh: bool) -> Result<Merged> {
@@ -3839,6 +3889,147 @@ pub(super) mod tests {
             }
         }
         panic!("the merge never noticed the write");
+    }
+
+    /// All pages of a preview.
+    async fn whole_preview(
+        branch: &Branch,
+        options: &MergeOptions,
+        refresh: bool,
+        items: usize,
+    ) -> std::result::Result<Vec<Change>, Merged> {
+        let limit = PageLimit {
+            items,
+            ..PageLimit::MAX
+        };
+        let (mut start, mut changes) = (String::new(), Vec::new());
+        loop {
+            let options = options.clone();
+            let preview = match refresh {
+                true => branch.preview_refresh(options, start, limit).await,
+                false => branch.preview_merge(options, start, limit).await,
+            };
+            match preview.unwrap() {
+                Preview::Changes(page) => {
+                    assert!(page.items.len() <= items);
+                    changes.extend(page.items);
+                    match page.next {
+                        Some(next) => start = next,
+                        None => return Ok(changes),
+                    }
+                }
+                Preview::Conflicts { first, total } => {
+                    assert_eq!(first.len(), total);
+                    return Err(Merged::Conflicts(first));
+                }
+                Preview::Outdated => return Err(Merged::Outdated),
+            }
+        }
+    }
+
+    /// A preview changes nothing, and the merge or refresh after it does exactly what it showed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn previews_show_what_merges_and_refreshes_do() {
+        let (mut done, mut refused) = (0, 0);
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let options = Options {
+                max_recent_records: 10,
+                max_recent_in_main: 10,
+                max_quick_merge: [0, 100_000][seed as usize % 2],
+                ..Options::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+            let main = engine.main();
+            if seed % 3 == 0 {
+                main.create_index(Indexed::new("a".to_string(), String::new()).unwrap())
+                    .await
+                    .unwrap();
+            }
+            let count = rng.gen_range(1..15);
+            for i in 0..30 {
+                let value = r#"{"a":0,"b":0}"#;
+                main.put(to_key(format!("k{i:02}")), value.into())
+                    .await
+                    .unwrap();
+            }
+            let child = main.create_branch(named("child")).await.unwrap();
+            for round in 0..3 {
+                for _ in 0..count {
+                    let branch = [&main, &child][rng.gen_range(0..2)];
+                    let key = format!("k{:02}", rng.gen_range(0..40));
+                    let (a, b) = (rng.gen_range(0..2), rng.gen_range(0..2));
+                    match rng.gen_range(0..5) {
+                        0 => drop(branch.delete(key).await.unwrap()),
+                        1 => branch.put(to_key(key), "text".into()).await.unwrap(),
+                        _ => {
+                            let value = format!(r#"{{"a":{a},"b":{b}}}"#);
+                            branch.put(to_key(key), value.into()).await.unwrap()
+                        }
+                    }
+                }
+                let refresh = rng.gen_bool(0.5);
+                let on_conflict = [
+                    OnConflict::Fail,
+                    OnConflict::UseBranch,
+                    OnConflict::UseParent,
+                ];
+                let mut options = MergeOptions::from(on_conflict[rng.gen_range(0..3)]);
+                options.by_field = rng.gen_bool(0.5);
+                options.if_current = !refresh && rng.gen_bool(0.2);
+                for _ in 0..rng.gen_range(0..4) {
+                    let key = format!("k{:02}", rng.gen_range(0..40));
+                    let record = main.data().unwrap().state.get(&key).unwrap();
+                    let version = record.as_ref().and_then(Record::version);
+                    let expected = match version {
+                        Some(_) if rng.gen_bool(0.1) => Expected::Missing,
+                        Some(version) => Expected::Version(version),
+                        None => Expected::Missing,
+                    };
+                    let side = [Side::Branch, Side::Parent][rng.gen_range(0..2)];
+                    options.resolved.insert(key, (expected, side));
+                }
+
+                let earlier = [child.data().unwrap(), main.data().unwrap()];
+                let items = rng.gen_range(1..12);
+                let preview = whole_preview(&child, &options, refresh, items).await;
+                let merged = match refresh {
+                    true => child.refresh(options).await.unwrap(),
+                    false => child.merge(options).await.unwrap(),
+                };
+                let changed = |branch: &Branch, earlier: &BranchData| {
+                    let now = branch.data().unwrap();
+                    let changes = now.state.changes_since(&earlier.state, Bound::Unbounded);
+                    changes.unwrap().collect::<Result<Vec<_>>>().unwrap()
+                };
+                let changes = [changed(&child, &earlier[0]), changed(&main, &earlier[1])];
+                let context = format!("seed {seed}, round {round}, refresh {refresh}");
+                match (preview, merged) {
+                    (Ok(shown), Merged::Done(count)) => {
+                        let expected = match refresh {
+                            true => [shown, Vec::new()],
+                            false => {
+                                assert_eq!(shown.len(), count, "{context}");
+                                [Vec::new(), shown]
+                            }
+                        };
+                        assert_eq!(changes, expected, "{context}");
+                        done += 1;
+                    }
+                    (Err(shown), merged) => {
+                        assert_eq!(shown, merged, "{context}");
+                        assert_eq!(changes, [Vec::new(), Vec::new()], "{context}");
+                        refused += 1;
+                    }
+                    (Ok(_), refused) => panic!("{context}: {refused:?}"),
+                }
+            }
+        }
+        assert!(
+            done > 200 && refused > 100,
+            "{done} done, {refused} refused"
+        );
     }
 
     /// Each agent takes in what is new, counts up in its branch, and merges only if that is still

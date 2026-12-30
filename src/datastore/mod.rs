@@ -70,7 +70,7 @@ pub use self::index::Condition;
 pub use self::key::Key;
 pub(crate) use self::key::MAX_KEY_LEN;
 pub use self::lsm::{
-    Branch, Conflict, LsmEngine, MergeOptions, Merged, OnConflict, Options, Side, Snapshot,
+    Branch, Conflict, LsmEngine, MergeOptions, Merged, OnConflict, Options, Preview, Side, Snapshot,
 };
 pub use self::name::BranchName;
 pub use self::page::{first_page, key_range, Page, PageLimit};

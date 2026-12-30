@@ -97,23 +97,59 @@ impl Item for Conflict {
     }
 }
 
+/// A page that is being filled, in key order.
+pub struct Filling<T> {
+    page: Page<T>,
+    bytes: usize,
+    limit: PageLimit,
+}
+
+impl<T: Item> Filling<T> {
+    pub fn new(limit: PageLimit) -> Filling<T> {
+        Filling {
+            page: Page::EMPTY,
+            bytes: 0,
+            limit,
+        }
+    }
+
+    /// Whether an item had no more space. From then on, others are left out too.
+    pub fn is_full(&self) -> bool {
+        self.page.next.is_some()
+    }
+
+    pub fn add(&mut self, item: T) {
+        if self.is_full() {
+            return;
+        }
+        self.bytes += item.bytes();
+        let items = &mut self.page.items;
+        let is_over = items.len() >= self.limit.items || self.bytes > self.limit.bytes;
+        if !items.is_empty() && is_over {
+            self.page.next = Some(item.into_key());
+        } else {
+            items.push(item);
+        }
+    }
+
+    pub fn finish(self) -> Page<T> {
+        self.page
+    }
+}
+
 /// Reads no further than one item past the page.
 pub fn first_page<T: Item>(
     list: impl Iterator<Item = Result<T>>,
     limit: PageLimit,
 ) -> Result<Page<T>> {
-    let mut items = Vec::new();
-    let mut bytes = 0;
+    let mut page = Filling::new(limit);
     for item in list {
-        let item = item?;
-        bytes += item.bytes();
-        if !items.is_empty() && (items.len() >= limit.items || bytes > limit.bytes) {
-            let next = Some(item.into_key());
-            return Ok(Page { items, next });
+        page.add(item?);
+        if page.is_full() {
+            break;
         }
-        items.push(item);
     }
-    Ok(Page { items, next: None })
+    Ok(page.finish())
 }
 
 /// The keys that start with `prefix` and are between `start`, inclusive, and `end`, exclusive.

@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use super::branches::{Change, State};
 use super::fields::{combine, Combined};
-use super::lsm::{record_after, Conflict, MergeOptions, Merged, OnConflict, Side};
+use super::lsm::{record_after, Conflict, MergeOptions, Merged, OnConflict, Preview, Side};
+use super::page::{Filling, PageLimit};
 use super::stored_index::{self, Stage, StoredIndex};
 use super::Record;
 use crate::error::DatastoreError;
@@ -62,12 +63,9 @@ impl MergePlan {
             in_indexes: Vec::new(),
             rechecked: BTreeSet::new(),
         };
-        if plan.options.if_current {
-            let mut news = parent.changes_since(base, Bound::Unbounded)?;
-            plan.outdated = news.next().transpose()?.is_some();
-            if plan.outdated {
-                return Ok(plan);
-            }
+        plan.outdated = plan.options.if_current && has_news(base, parent)?;
+        if plan.outdated {
+            return Ok(plan);
         }
         for change in branch.changes_since(base, Bound::Unbounded)? {
             check_stop(stop)?;
@@ -130,51 +128,11 @@ impl MergePlan {
     }
 
     fn add(&mut self, change: Change, parent: &State) -> Result<()> {
-        let record = parent.get(&change.key)?;
-        let current = record.as_ref().and_then(|record| record.value.clone());
+        let current = parent.get(&change.key)?;
         let key = change.key.clone();
-        let step = if current == change.after {
-            Step::Nothing
-        } else if let Some((expected, side)) = self.options.resolved.get(&change.key) {
-            // Even if this is no conflict any more. Who resolved it has seen something else.
-            match (
-                expected.holds(record.as_ref().and_then(Record::version)),
-                side,
-            ) {
-                (true, Side::Branch) => write(record.as_ref(), change),
-                (true, Side::Parent) => Step::Nothing,
-                (false, _) => conflict(record.as_ref(), change),
-            }
-        } else if current == change.before {
-            write(record.as_ref(), change)
-        } else {
-            self.settle(change, record.as_ref())
-        };
+        let step = step(&self.options, change, current.as_ref());
         self.steps.insert(key, step);
         Ok(())
-    }
-
-    /// What to do with a key that both changed to different values, given what the parent has.
-    fn settle(&self, change: Change, current: Option<&Record>) -> Step {
-        let on_conflict = self.options.on_conflict;
-        let parent = current.and_then(|record| record.value.as_ref());
-        // Tortoise's own records can be JSON objects too, but their fields belong together.
-        let by_field = self.options.by_field && !change.key.starts_with('\0');
-        if let (true, Some(after), Some(parent)) = (by_field, &change.after, parent) {
-            match combine(change.before.as_ref(), after, parent, on_conflict) {
-                Combined::Parent => return Step::Nothing,
-                Combined::Both(value) => {
-                    let after = Some(value);
-                    return write(current, Change { after, ..change });
-                }
-                Combined::No => {}
-            }
-        }
-        match on_conflict {
-            OnConflict::UseParent => Step::Nothing,
-            OnConflict::UseBranch => write(current, change),
-            OnConflict::Fail => conflict(current, change),
-        }
     }
 
     /// Whether a write to this key of the parent makes a difference to the merge.
@@ -224,6 +182,124 @@ impl MergePlan {
             Err(Merged::Conflicts(conflicts))
         }
     }
+}
+
+/// What to do with a key that the branch changed, given what the parent has.
+fn step(options: &MergeOptions, change: Change, current: Option<&Record>) -> Step {
+    let parent = current.and_then(|record| record.value.as_ref());
+    if parent == change.after.as_ref() {
+        Step::Nothing
+    } else if let Some((expected, side)) = options.resolved.get(&change.key) {
+        // Even if this is no conflict any more. Who resolved it has seen something else.
+        match (expected.holds(current.and_then(Record::version)), side) {
+            (true, Side::Branch) => write(current, change),
+            (true, Side::Parent) => Step::Nothing,
+            (false, _) => conflict(current, change),
+        }
+    } else if parent == change.before.as_ref() {
+        write(current, change)
+    } else {
+        settle(options, change, current)
+    }
+}
+
+/// The same for a key that both changed to different values.
+fn settle(options: &MergeOptions, change: Change, current: Option<&Record>) -> Step {
+    let on_conflict = options.on_conflict;
+    let parent = current.and_then(|record| record.value.as_ref());
+    // Tortoise's own records can be JSON objects too, but their fields belong together.
+    let by_field = options.by_field && !change.key.starts_with('\0');
+    if let (true, Some(after), Some(parent)) = (by_field, &change.after, parent) {
+        match combine(change.before.as_ref(), after, parent, on_conflict) {
+            Combined::Parent => return Step::Nothing,
+            Combined::Both(value) => {
+                let after = Some(value);
+                return write(current, Change { after, ..change });
+            }
+            Combined::No => {}
+        }
+    }
+    match on_conflict {
+        OnConflict::UseParent => Step::Nothing,
+        OnConflict::UseBranch => write(current, change),
+        OnConflict::Fail => conflict(current, change),
+    }
+}
+
+/// Whether the parent has something else than what the branch started from.
+fn has_news(base: &State, parent: &State) -> Result<bool> {
+    let mut news = parent.changes_since(base, Bound::Unbounded)?;
+    Ok(news.next().transpose()?.is_some())
+}
+
+/// What a merge would change in the parent, or a refresh in the branch, from the key `start` on.
+/// Looks at all changes of the branch, because any of them can be a conflict, but only keeps those
+/// that it returns.
+pub fn preview(
+    branch: &State,
+    base: &State,
+    parent: &State,
+    options: &MergeOptions,
+    refresh: bool,
+    start: &str,
+    limit: PageLimit,
+) -> Result<Preview> {
+    if options.if_current && has_news(base, parent)? {
+        return Ok(Preview::Outdated);
+    }
+    let mut changes = Filling::new(limit);
+    let mut conflicts = Filling::new(PageLimit::MAX);
+    let mut total = 0;
+    // A refresh also brings over what only the parent changed.
+    let from_start = || Bound::Included(start.to_string());
+    let news = refresh.then(|| parent.changes_since(base, from_start()));
+    let mut news = news.transpose()?.into_iter().flatten().peekable();
+    for own in branch.changes_since(base, Bound::Unbounded)? {
+        let own = own?;
+        while !changes.is_full() {
+            // An error is taken too, and returned.
+            let is_before = |new: &Result<Change>| new.as_ref().map_or(true, |n| n.key < own.key);
+            match news.next_if(is_before) {
+                Some(new) => changes.add(new?),
+                None => break,
+            }
+        }
+        if !changes.is_full() {
+            news.next_if(|new| new.as_ref().is_ok_and(|new| new.key == own.key));
+        }
+        let current = parent.get(&own.key)?;
+        let key = own.key.clone();
+        let in_branch = own.after.clone();
+        let step = step(options, own, current.as_ref());
+        if let Step::Conflict(conflict) = step {
+            total += 1;
+            conflicts.add(conflict);
+            continue;
+        }
+        if total > 0 || changes.is_full() || key.as_str() < start {
+            continue;
+        }
+        let in_parent = current.and_then(|record| record.value);
+        let after = match step {
+            Step::Write(record) => record.value,
+            _ => in_parent.clone(),
+        };
+        let before = if refresh { in_branch } else { in_parent };
+        if before != after {
+            changes.add(Change { key, before, after });
+        }
+    }
+    if total > 0 {
+        let first = conflicts.finish().items;
+        return Ok(Preview::Conflicts { first, total });
+    }
+    while !changes.is_full() {
+        match news.next() {
+            Some(new) => changes.add(new?),
+            None => break,
+        }
+    }
+    Ok(Preview::Changes(changes.finish()))
 }
 
 /// Makes the change in the parent, given what that has.

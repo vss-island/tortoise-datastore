@@ -84,6 +84,7 @@ Any other command or option is an error, never ignored. Keys must be UTF-8 text 
 | `BRANCH.CHANGES name [START key] [LIMIT count]` | Like `KV.SCAN`, a page of keys that the branch changed, with their values before and after. |
 | `BRANCH.MERGE name [IFCURRENT] [FIELDS] [ONCONFLICT FAIL \| BRANCH \| PARENT] [RESOLVE key version BRANCH \| PARENT ...]` | `MERGED` and how many keys changed, or `CONFLICTS`, how many there are, and the first ones: key, value before, in the branch and in its parent, and the version in the parent. With `IFCURRENT`, `OUTDATED` if the parent has news. See [below](#when-both-sides-changed). |
 | `BRANCH.REFRESH name [FIELDS] [ONCONFLICT ...] [RESOLVE ...]` | `REFRESHED` and how many changes the branch still has of its own, or conflicts as above. |
+| `BRANCH.MERGE name ... PREVIEW [START key] [LIMIT count]` | Changes nothing. `PREVIEW` and a page of the keys that the same command without it would change, with their values now and after, or `CONFLICTS` or `OUTDATED` as above. Also for `BRANCH.REFRESH`. See [below](#look-before-you-merge). |
 | `BRANCH.DROP name` | `OK`. |
 | `TOKEN.CREATE branch READ \| WRITE [EXPIRESIN seconds]` | The token and what it allows. |
 | `TOKEN.LIST`, `TOKEN.REVOKE id` | The tokens without their secrets, and 1, or 0 if there is no such token. |
@@ -293,6 +294,18 @@ redis-cli -p 8089 BRANCH.EXPIRE try-2 86400
 
 The second command gives it another day from now. Using or merging the branch doesn't. Once the time is over, the server drops the branch within a few seconds, with its unmerged changes and [its tokens](#limit-access), just like `BRANCH.DROP`. That goes by the clock of the server, and if the server was stopped at that time, by when it starts again. This is also true for a [backup](#back-up-and-restore) that you start later.
 
+### Look before you merge
+
+`BRANCH.CHANGES` shows what the branch did. To see what a merge would do to the parent, which others may have changed too, add `PREVIEW` to the command with all its other options:
+
+```sh
+redis-cli -p 8089 BRANCH.MERGE try-1 FIELDS PREVIEW
+```
+
+The answer has `PREVIEW`, the key that the next page starts with, or null, and for each key that would change, the value in the parent now and the one after the merge. If the merge would be refused, the answer is the same as that of the merge. To see the rest despite conflicts, add `ONCONFLICT PARENT`. With `BRANCH.REFRESH`, the values are those of the branch.
+
+Both sides can change after the preview, and pages are not all from the same moment. To merge just what you saw, let nobody write to the branch, and use `IFCURRENT` for all pages of the preview and for the merge.
+
 ### When both sides changed
 
 If both sides set a key to different values, a merge or a refresh changes nothing. It answers `CONFLICTS`, how many there are, and up to 1,000 of them or 4 MiB, each with the key, its value before, in the branch, and in its parent, and the version in the parent.
@@ -361,7 +374,7 @@ The answer has the token, which starts with `tortoise_`, its id, and what it all
 | --- | --- |
 | One branch, `READ` | Reading that branch's keys and its changes. |
 | One branch, `WRITE` | Also storing and deleting keys in that branch. Not merging it, since that changes the parent, not refreshing it, since that shows what is in the parent now, and not making or deleting branches, or changing when they expire. |
-| `*`, `READ` | Reading every branch, and listing them. |
+| `*`, `READ` | Reading every branch, listing them, and previews of merges. |
 | `*`, `WRITE` | Everything except managing tokens. |
 
 `TOKEN.CREATE`, `TOKEN.LIST` and `TOKEN.REVOKE` need the admin token. Once a token is revoked or has expired, connections that use it are refused at their next command, even if that is still being sent, and idle ones are closed within 30 seconds. Dropping a branch also revokes the tokens limited to it.
