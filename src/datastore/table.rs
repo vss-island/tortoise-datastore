@@ -1256,7 +1256,6 @@ mod tests {
         }
     }
 
-    /// What follows the records is written and read in pieces. Here it is much longer than those.
     #[test]
     fn knows_how_much_is_left_to_write() {
         let dir = tempfile::tempdir().unwrap();
@@ -1278,6 +1277,7 @@ mod tests {
         assert!(rest.abs_diff(left) < left / 50, "{rest} instead of {left}");
     }
 
+    /// What follows the records is written and read in pieces. Here it is much longer than those.
     #[test]
     fn reads_long_filters_and_block_lists() {
         let dir = tempfile::tempdir().unwrap();
