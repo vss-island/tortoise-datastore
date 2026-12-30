@@ -161,8 +161,14 @@ impl<'a> Session<'a> {
 
     fn queue(&mut self, command: KeyCommand) -> Answer {
         let before = self.transaction.bytes;
-        self.transaction.add(command)?;
-        self.reserve(self.transaction.bytes - before)?;
+        let added = self.transaction.add(command);
+        let added = added.and_then(|()| self.reserve(self.transaction.bytes - before));
+        if let Err(failure) = added {
+            // It will never run, so it must not take up memory that nobody counts.
+            self.transaction = Transaction::default();
+            self.reserved = None;
+            return Err(failure);
+        }
         Ok(Reply::Status("QUEUED"))
     }
 

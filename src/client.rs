@@ -7,6 +7,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::str::FromStr;
 
+use bytes::{Buf, BytesMut};
 use openssl::ssl::{SslConnector, SslMethod};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -141,6 +142,8 @@ pub struct Client {
     branch: String,
     last_id: u32,
     greeted: bool,
+    /// What has arrived of the next answer.
+    input: BytesMut,
 }
 
 impl Client {
@@ -170,6 +173,7 @@ impl Client {
             branch: address.branch.clone(),
             last_id: 0,
             greeted: false,
+            input: BytesMut::new(),
         };
         client.stream.write_all(GREETING).await?;
         if let Some(token) = token {
@@ -219,7 +223,8 @@ impl Client {
         Ok(self.last_id)
     }
 
-    /// The next answer, whichever request it is for, and the number of that.
+    /// The next answer, whichever request it is for, and the number of that. If the future is
+    /// dropped before it is done, nothing is lost, and the next call goes on.
     pub async fn receive(&mut self) -> Result<(u32, Answer), ClientError> {
         let not_tortoise = || {
             io::Error::new(
@@ -228,30 +233,37 @@ impl Client {
             )
         };
         if !self.greeted {
-            let mut greeting = [0; GREETING.len()];
-            self.stream.read_exact(&mut greeting).await?;
-            if greeting != GREETING {
+            self.fill(GREETING.len()).await?;
+            if self.input.split() != GREETING {
                 return Err(not_tortoise().into());
             }
             self.greeted = true;
         }
-        let mut start = [0; FRAME_START];
-        self.stream.read_exact(&mut start).await?;
-        let [l0, l1, l2, l3, id @ ..] = start;
-        let length = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+        self.fill(FRAME_START).await?;
+        let mut start = &self.input[..FRAME_START];
+        let (length, id) = (start.get_u32_le() as usize, start.get_u32_le());
         let length = length.checked_sub(4).filter(|l| *l <= MAX_ANSWER_BYTES);
         let length = length.ok_or_else(not_tortoise)?;
-        let mut body = Vec::with_capacity(length.min(MAX_RESERVED));
-        let stream = &mut self.stream;
-        stream.take(length as u64).read_to_end(&mut body).await?;
-        if body.len() < length {
-            return Err(io::Error::from(ErrorKind::UnexpectedEof).into());
-        }
-        match (u32::from_le_bytes(id), read_answer(&body)) {
+        self.fill(FRAME_START + length).await?;
+        let body = self.input.split().split_off(FRAME_START);
+        match (id, read_answer(&body)) {
             (0, Some(Answer::Error(refused))) => Err(ClientError::Ended(refused)),
             (0, _) | (_, None) => Err(not_tortoise().into()),
             (id, Some(answer)) => Ok((id, answer)),
         }
+    }
+
+    /// Reads until the input has this many bytes, and no more.
+    async fn fill(&mut self, wanted: usize) -> io::Result<()> {
+        while self.input.len() < wanted {
+            let missing = wanted - self.input.len();
+            self.input.reserve(missing.min(MAX_RESERVED));
+            let mut part = (&mut self.stream).take(missing as u64);
+            if part.read_buf(&mut self.input).await? == 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(())
     }
 
     /// The connection itself, after a command that turns it into something else.

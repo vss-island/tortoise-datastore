@@ -492,10 +492,14 @@ mod tests {
         let multi = "*1\r\n$5\r\nMULTI\r\n";
         let mut first = server.connect();
         call(&mut first, multi).await;
-        assert_eq!(call(&mut first, &set(800)).await, "+QUEUED\r\n");
+        assert_eq!(call(&mut first, &set(500)).await, "+QUEUED\r\n");
         let mut second = server.connect();
         call(&mut second, multi).await;
+        let left = server.shared.transactions.available_permits();
+        assert_eq!(call(&mut second, &set(100)).await, "+QUEUED\r\n");
         assert!(call(&mut second, &set(800)).await.starts_with("-BUSY"));
+        // It will never run, so it needs no room.
+        assert_eq!(server.shared.transactions.available_permits(), left);
         let exec = "*1\r\n$4\r\nEXEC\r\n";
         assert!(call(&mut second, exec).await.starts_with("-EXECABORT"));
 

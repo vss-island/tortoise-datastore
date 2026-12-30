@@ -469,10 +469,13 @@ fn a_copy_follows_and_takes_over() {
     let token = token.unwrap();
     let id = token.split('_').nth(1).unwrap();
 
+    // The server changes to its data folder after it has read its settings.
+    let depth = std::env::current_dir().unwrap().components().count() - 1;
+    let relative_cert = format!("{}{}", "../".repeat(depth), &cert[1..]);
     let following = [
         ("TORTOISE_ADMIN_TOKEN", ADMIN),
         ("TORTOISE_FOLLOW", &address),
-        ("TORTOISE_FOLLOW_CA", &cert),
+        ("TORTOISE_FOLLOW_CA", &relative_cert),
     ];
     let mut copy = Server::start(&following);
     let get: &[&[&str]] = &[&["AUTH", ADMIN], &["GET", "a"]];

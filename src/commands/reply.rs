@@ -90,6 +90,8 @@ impl From<DatastoreError> for Failure {
             | DatastoreError::NoAdminToken
             | DatastoreError::NoBackupFolder
             | DatastoreError::Lifetime => "ERR",
+            // The client has left, so nothing is wrong, and nobody sees the answer.
+            DatastoreError::Stopped => return Failure::with_code("FAILED", e.to_string()),
             // Listed one by one, so that a new error has to be put on one side or the other.
             DatastoreError::Serde(_)
             | DatastoreError::IO(_)
@@ -99,8 +101,7 @@ impl From<DatastoreError> for Failure {
             | DatastoreError::OwnData
             | DatastoreError::OtherHistory
             | DatastoreError::CopyIsAhead
-            | DatastoreError::Random(_)
-            | DatastoreError::Stopped => {
+            | DatastoreError::Random(_) => {
                 error!("Datastore error: {}", e);
                 return Failure::with_code("FAILED", "Datastore error");
             }

@@ -1,7 +1,7 @@
 //! Works on the requests of one client, several at the same time.
 
 use std::io;
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::time::Instant;
 
 use bytes::BytesMut;
@@ -78,7 +78,7 @@ struct Done<'a> {
     left: Option<Pending<'a>>,
     waited: bool,
     /// The room that the requests took up until now.
-    _room: Vec<SemaphorePermit<'a>>,
+    room: Vec<SemaphorePermit<'a>>,
 }
 
 type Work<'a> = Pin<Box<dyn Future<Output = Done<'a>> + Send + 'a>>;
@@ -257,14 +257,14 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                 Ok(None) => break true,
                 Ok(Some(Frame::Request(request))) => request,
                 Ok(Some(Frame::Skipped(id, reason))) => {
+                    self.reserved = None;
                     let failure = match reason {
                         Reason::TooLarge => Failure::new(format!(
                             "The request is too large. The most is {MAX_COMMAND_BYTES} bytes"
                         )),
                         Reason::NoRoom => busy(),
                     };
-                    let label = Label::new(id, UNKNOWN);
-                    self.answer(label, &failure.into());
+                    self.refuse(Label::new(id, UNKNOWN), failure);
                     continue;
                 }
                 Err(invalid) => {
@@ -290,7 +290,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
         let step = match self.interpret(request, &mut label.name) {
             Ok(step) => step,
             Err(failure) => {
-                self.answer(label, &failure.into());
+                self.refuse(label, failure);
                 return Ok(());
             }
         };
@@ -340,7 +340,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                     let failure = Failure::new(format!(
                         "A connection can have up to {MAX_WAITING} KV.CHANGES at once"
                     ));
-                    self.answer(label, &failure.into());
+                    self.refuse(label, failure);
                     return Ok(());
                 }
                 self.waiting += usize::from(waited);
@@ -392,7 +392,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                 answers: vec![(label, answer.unwrap_or_else(Reply::from))],
                 left: None,
                 waited,
-                _room: room.into_iter().collect(),
+                room: room.into_iter().collect(),
             }
         }));
     }
@@ -437,7 +437,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                 answers: labels.into_iter().zip(answers).collect(),
                 left,
                 waited: false,
-                _room: room,
+                room,
             }
         });
         // Reads of what is in memory are ready at once, which saves waiting for them.
@@ -455,17 +455,25 @@ impl<'a, S: ClientStream> Connection<'a, S> {
         self.start_batch(done.left);
     }
 
+    /// The answer to a request after it was worked on.
     fn answer(&mut self, label: Label, reply: &Reply) {
-        let Label { id, name, started } = label;
-        self.shared.metrics.record(name, started, reply);
         let unchanged = match reply {
-            Reply::Failure(failure) => match failure.code {
-                "FAILED" => false,
-                "ERR" => true,
-                _ => !COMMANDS_WITH_STEPS.contains(&name),
-            },
+            Reply::Failure(failure) => {
+                failure.code != "FAILED" && !COMMANDS_WITH_STEPS.contains(&label.name)
+            }
             _ => true,
         };
+        self.send(label, reply, unchanged);
+    }
+
+    /// The answer to a request on which no work was started.
+    fn refuse(&mut self, label: Label, failure: Failure) {
+        self.send(label, &failure.into(), true);
+    }
+
+    fn send(&mut self, label: Label, reply: &Reply, unchanged: bool) {
+        let Label { id, name, started } = label;
+        self.shared.metrics.record(name, started, reply);
         encode_answer(&mut self.output, id, reply, unchanged);
     }
 
@@ -585,13 +593,33 @@ impl<'a, S: ClientStream> Connection<'a, S> {
         }
     }
 
+    /// Sends the answers, which takes as long as the client wants. The work goes on meanwhile, or
+    /// it would keep what others wait for, such as its turn to search. There can be new answers
+    /// afterwards.
     async fn flush(&mut self) -> io::Result<()> {
         let wait = self.shared.limits.command_timeout();
-        send_all(&mut self.stream, &self.output, wait).await?;
+        // No more than the work that was in progress, because nothing new is read or started.
+        let mut all_done = Vec::new();
+        let sent = {
+            let mut send = pin!(send_all(&mut self.stream, &self.output, wait));
+            loop {
+                tokio::select! {
+                    biased;
+                    sent = &mut send => break sent,
+                    Some(mut done) = self.work.next() => {
+                        done.room.clear();
+                        all_done.push(done);
+                    }
+                }
+            }
+        };
         self.output.clear();
         // One large answer must not take up room for as long as the client is connected.
         self.output.shrink_to(MAX_UNSENT);
-        Ok(())
+        for done in all_done {
+            self.finish(done);
+        }
+        sent
     }
 
     /// From here on, the client is a copy of this server.
@@ -777,6 +805,21 @@ mod tests {
         assert_eq!(call(&mut client, &["PING"]).await, "PONG");
         drop(place);
         assert_eq!(call(&mut client, &["SET", "a", "1"]).await, "OK");
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_gives_back_its_room() {
+        let server = Server::new(None, LONG);
+        let mut client = server.connect().await;
+        let request = request(1, &["GET"; 10_000]);
+        let (start, end) = request.split_at(50_000);
+        client.write_all(start).await.unwrap();
+        while server.shared.arriving.available_permits() == 100_000 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        client.write_all(end).await.unwrap();
+        assert_eq!(answer(&mut client).await, (1, "ERR".to_string()));
+        assert_eq!(server.shared.arriving.available_permits(), 100_000);
     }
 
     /// However many of them there are, they share one place.

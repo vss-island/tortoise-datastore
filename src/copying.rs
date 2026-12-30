@@ -334,7 +334,8 @@ impl Leader {
         address.connector(ca)?;
         Ok(Leader {
             address,
-            ca: ca.map(Path::to_path_buf),
+            // The server changes to another folder before it reads the file again.
+            ca: ca.map(std::path::absolute).transpose()?,
             token,
         })
     }

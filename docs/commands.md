@@ -166,7 +166,7 @@ print(moved)
 # ['OK', 0, 'Ada']
 ```
 
-That works with `GET`, `MGET`, `EXISTS`, `SET`, `MSET`, `DEL`, and the commands for [vectors](vectors.md#commands). `KV.GET`, `KV.SCAN` and searches only work if no command in the request writes. If one of them is refused, nothing is changed. To change keys only if they are still as you have read them, use [`KV.UPDATE`](safe-updates.md#change-several-keys-at-once).
+That works with `GET`, `MGET`, `EXISTS`, `SET`, `MSET`, `DEL`, and the commands for [vectors](vectors.md#commands), except `VEC.LIST` and `VEC.DROP`. `KV.GET`, `KV.SCAN`, `VSIM`, `VEC.SEARCH`, `VRANGE`, `VCARD` and `VINFO` only work if no command in the request writes. If one of them is refused, nothing is changed. To change keys only if they are still as you have read them, use [`KV.UPDATE`](safe-updates.md#change-several-keys-at-once).
 
 ## Errors
 

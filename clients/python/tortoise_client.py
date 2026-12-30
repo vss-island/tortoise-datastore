@@ -111,6 +111,7 @@ class _Connection:
         self._text = text
         self._lock = threading.Lock()
         self._last_id = 0
+        self._file = None
         address = (parts.hostname, parts.port or DEFAULT_PORT)
         self._socket = socket.create_connection(address, timeout)
         try:
@@ -224,6 +225,9 @@ class _Connection:
 
     def close(self):
         if self._socket is not None:
+            # The socket stays open as long as the file is.
+            if self._file is not None:
+                self._file.close()
             self._socket.close()
             self._socket = None
 

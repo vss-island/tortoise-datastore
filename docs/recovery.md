@@ -74,7 +74,7 @@ Stop the server, start the new version with the same data folder, and it reads t
 
 There is no way back once the new version has stored something that the old one doesn't know. The old one then usually refuses to start and changes nothing. Versions from before vectors do open a store that has some, and show them as ordinary keys. So make a [backup](#back-up-and-restore) before you upgrade.
 
-Earlier versions had an HTTP API, which is now only for monitoring, so clients have to change to the [commands](commands.md). Later, `TORTOISE_ADDR` was the address for monitoring, and `TORTOISE_RESP_ADDR` the one for clients. They are now `TORTOISE_MONITORING_ADDR` and `TORTOISE_ADDR`, and the server refuses to start if the old name is set. `TORTOISE_FOLLOW` starts with `tortoise://` or `tortoises://` instead of `redis://` or `rediss://`, and `resp_` is gone from the names of the metrics.
+Earlier versions had an HTTP API, which is now only for monitoring, so clients have to change to the [commands](commands.md). Later, `TORTOISE_ADDR` was the address for monitoring, and `TORTOISE_RESP_ADDR` the one for clients. They are now `TORTOISE_MONITORING_ADDR` and `TORTOISE_ADDR`, and the server refuses to start if the old name is set. `TORTOISE_FOLLOW` starts with `tortoise://` or `tortoises://` instead of `redis://` or `rediss://`, and `resp_` is gone from the names of the metrics. A [live copy](#keep-a-live-copy-on-another-server) gets no changes until both servers have the new version.
 
 Keys that start with a NUL character are now reserved. If an earlier version stored any, `KV.SCAN` only lists them with `PREFIX` and that character, and no command can change them, so give them other names before you upgrade.
 

@@ -62,7 +62,7 @@ Reading `user:1` in the branch `try-1`, as request 7:
 - **Number:** any except 0. Give each request that has no answer yet one of its own. The server only repeats it.
 - **Branch:** if it is empty, that is the branch that the token is limited to, or else `main`. A few commands, such as `BRANCH.LIST` and `TOKEN.LIST`, don't work on a branch and ignore it.
 - **Commands:** those in [Commands](commands.md) and [Vectors](vectors.md), and `PING`, which is answered with `PONG`. Numbers in arguments are written as text, such as `100`.
-- **More than one command:** they take effect together, or none does. That works for the commands for keys and vectors, except `KV.SET`, `KV.DEL`, `KV.UPDATE`, `KV.CHANGES`, and those that make or drop a set. `KV.GET`, `KV.SCAN` and searches only work if no command writes. The answer is a list with one answer for each. If one is refused, the answer is a single error.
+- **More than one command:** they take effect together, or none does. That works for [these commands](commands.md#several-commands-together). The answer is a list with one answer for each. If one is refused, the answer is a single error.
 
 Send as many requests as you like without waiting. The server works on several at once, so **they can take effect in any order**. If one depends on another, put both into one request, or wait for the answer to the first. A `KV.CHANGES` that waits doesn't hold up others.
 
@@ -121,7 +121,7 @@ An error with the number 0 belongs to the connection. It is the last thing that 
 | `NOPROTO` | It doesn't speak this version. |
 | `ERR` | The client sent something that isn't a request, or took too long. |
 
-A client can close the connection at any time. The server then stops reads and searches that nobody waits for, but still makes all changes that it has received. There is no other way to cancel a request.
+A client can close the connection at any time. The server then stops reads and searches that nobody waits for, but still makes the changes that it has started on. It may not have read all requests by then. There is no other way to cancel a request.
 
 ## Limits
 

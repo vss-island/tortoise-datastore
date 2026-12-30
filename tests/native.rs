@@ -5,7 +5,7 @@ mod client;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use client::Server;
+use client::{Server, ADMIN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -419,4 +419,68 @@ async fn many_quick_answers_are_sent_in_parts() {
         let (_, answer) = timeout(LONG, client.receive()).await.unwrap().unwrap();
         assert_eq!(answer, bytes(&value));
     }
+}
+
+/// Asks for several large values, and for something else before each. Reads no answer.
+async fn ask_without_reading(client: &mut Client, others: &[Vec<String>]) {
+    for other in others {
+        client.send("", &[other]).await.unwrap();
+        client.send("", &[&["GET", "large"]]).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_does_not_read_holds_up_no_search() {
+    let server = Server::start(None).await;
+    let mut client = server.native("", None).await.unwrap();
+    client
+        .call(&["SET", "large", &"v".repeat(4_000_000)])
+        .await
+        .unwrap();
+    // Enough that the searches take longer than the first answer.
+    for part in 0..20 {
+        let adds: Vec<Vec<String>> = (0..500)
+            .map(|i| {
+                let numbers = (0..64).map(|n| ((part * 500 + i) * (n + 7) % 101).to_string());
+                let start = ["VADD", "s", "VALUES", "64"].map(String::from);
+                let end = [format!("{part}-{i}")];
+                start.into_iter().chain(numbers).chain(end).collect()
+            })
+            .collect();
+        for adds in adds.chunks(100) {
+            let adds: Vec<&[String]> = adds.iter().map(Vec::as_slice).collect();
+            client.transact(&adds).await.unwrap();
+        }
+    }
+    let search = ["VSIM", "s", "ELE", "0-1"].map(String::from).to_vec();
+    let mut silent = server.native("", None).await.unwrap();
+    // As many as there can be at once for one client.
+    ask_without_reading(&mut silent, &vec![search.clone(); 8]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let found = timeout(Duration::from_secs(10), client.call(&search));
+    assert!(matches!(found.await.unwrap().unwrap(), Answer::List(_)));
+}
+
+#[tokio::test]
+async fn a_client_that_does_not_read_can_not_keep_its_token() {
+    let server = Server::start(Some(ADMIN)).await;
+    let mut admin = server.native("", Some(ADMIN)).await.unwrap();
+    admin
+        .call(&["SET", "large", &"v".repeat(4_000_000)])
+        .await
+        .unwrap();
+    let made = admin
+        .call(&["TOKEN.CREATE", "main", "WRITE"])
+        .await
+        .unwrap();
+    let [token, id] = ["token", "id"].map(|name| made.get(name).unwrap().to_string());
+    let mut silent = server.native("", Some(&token)).await.unwrap();
+    let writes: Vec<_> = (0..6)
+        .map(|i| ["SET", &format!("k{i}"), "v"].map(String::from).to_vec())
+        .collect();
+    ask_without_reading(&mut silent, &writes).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let revoke = ["TOKEN.REVOKE", &id];
+    let revoked = timeout(Duration::from_secs(10), admin.call(&revoke));
+    assert_eq!(revoked.await.unwrap().unwrap(), Answer::Flag(true));
 }

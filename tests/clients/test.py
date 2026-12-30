@@ -1,5 +1,7 @@
 # Run by tests/clients.rs, which sets URL and TOKEN.
+import socket
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import tortoise_client
 from tortoise_client import TortoiseError
@@ -51,15 +53,34 @@ with tortoise_client.connect(URL, TOKEN) as store:
     answers = store.call_many([["GET", "large"], ["SET", "large", large]] * 4)
     assert answers == [large, "OK"] * 4, "nobody waits for the other to read"
 
-    def count():
-        for _ in range(100):
-            assert store.call("EXISTS", "a") == 1
-
-    threads = [threading.Thread(target=count) for _ in range(4)]
-    [thread.start() for thread in threads]
-    [thread.join() for thread in threads]
+    # `result` raises what went wrong in a thread.
+    with ThreadPoolExecutor(4) as threads:
+        counts = [threads.submit(store.call, "EXISTS", "a") for _ in range(400)]
+    assert [count.result() for count in counts] == [1] * 400
 
 fails(ConnectionError, store.call, "PING")
+
+# Closing ends the connection, even if the store is still around.
+listener = socket.create_server(("127.0.0.1", 0))
+answers = []
+
+
+def answer():
+    peer, _ = listener.accept()
+    peer.settimeout(10)
+    peer.recv(1000)
+    peer.sendall(b"tortoise/1\n" + bytes([5, 0, 0, 0, 1, 0, 0, 0]) + b"N")
+    while peer.recv(1000):
+        pass
+    answers.append("closed")
+
+
+thread = threading.Thread(target=answer)
+thread.start()
+kept = tortoise_client.connect(f"tortoise://127.0.0.1:{listener.getsockname()[1]}")
+kept.close()
+thread.join()
+assert answers == ["closed"]
 
 with tortoise_client.connect(URL + "/try", TOKEN, text=True, timeout=0.2) as store:
     assert store.call("GET", "k7") == "7"
