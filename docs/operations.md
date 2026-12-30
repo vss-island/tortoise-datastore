@@ -7,6 +7,7 @@
 - [Overload](#overload)
 - [Stopping](#stopping)
 - [Disk space](#disk-space)
+- [Large stores](#large-stores)
 
 Before others depend on a server:
 
@@ -110,3 +111,20 @@ On SIGTERM or Ctrl+C the server accepts no new connections, finishes the command
 Data files are compressed with LZ4, a block of about 4 KB at a time, where that saves at least an eighth. In our test, small JSON values took up 39% less space. Embeddings, images and other data that hardly gets smaller are stored as they are. `tortoise_uncompressed_bytes` and `tortoise_data_file_bytes` in the [metrics](#health-and-metrics) show how much is saved.
 
 Deleting keys or overwriting them with much smaller values frees their space in the background, once that is worth rewriting the older files for, which is at about a quarter of their size. Until then the old values stay on disk. They also stay as long as a branch still has them, so delete branches that you no longer need, or let them [expire](branches.md).
+
+Merging data files needs room for a copy of them until it is done, at times of nearly all data. If the disk doesn't have that much left, Tortoise leaves those files as they are and logs a warning. Everything still works, but reads get slower the more files there are, and old values stay on disk.
+
+## Large stores
+
+We filled a store with a billion small rows, with keys of 15 characters and values of 11, on a machine with 4 cores and 15 GB of memory. At a billion rows:
+
+| | |
+| --- | --- |
+| Disk | 22 GB, and as much again while the largest files are merged |
+| Memory | 2.3 GB between merges |
+| Writing | about 300,000 rows a second, in commands of 1,000 rows from 4 clients |
+| Reading single random keys | about 34,000 a second with 16 clients |
+| Reading everything in order | 1.35 million rows a second with 3 clients |
+| Starting | 1.7 seconds |
+
+Plan memory by the number of keys: about 2 GB for each billion, besides the memory that the settings above allow. It is for the filters and block lists of the data files, which are always in memory. While files are merged, the new file needs as much again for its own.
