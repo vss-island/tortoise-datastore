@@ -407,7 +407,8 @@ impl Leader {
         };
         let mut stream = BufReader::new(stream);
         if let Some(token) = &self.token {
-            ask(&mut stream, &[b"AUTH", token.as_bytes()]).await?;
+            // With a user, a server that has no tokens accepts this too.
+            ask(&mut stream, &[b"AUTH", b"default", token.as_bytes()]).await?;
         }
         let protocol = PROTOCOL.to_string();
         ask(&mut stream, &[b"COPY.FOLLOW", protocol.as_bytes()]).await?;

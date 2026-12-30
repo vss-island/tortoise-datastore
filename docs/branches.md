@@ -12,7 +12,7 @@ redis-cli -p 8089 BRANCH.MERGE try-1
 redis-cli -p 8089 BRANCH.DROP try-1
 ```
 
-The `x` stands for a password. Without one, `redis-cli` and some other clients [write to `main` instead](commands.md#connect).
+The `x` stands for a password. Without one, some clients [write to `main` instead](commands.md#connect).
 
 - `BRANCH.MERGE` makes the branch's changes in the branch it was made from, all at once.
 - `BRANCH.REFRESH` takes in what has changed since in the branch it was made from. The branch keeps its own changes.

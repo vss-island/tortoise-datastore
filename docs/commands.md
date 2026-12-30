@@ -19,7 +19,9 @@ Tortoise speaks the protocol of Redis (RESP, versions 2 and 3), by default on po
 | `redis://try-1:{token}@127.0.0.1:8089` | The branch `try-1`, with a token. |
 | `rediss://...` | A server with [TLS](operations.md#tls). |
 
-**Always put a password next to the branch.** Without tokens, any text does, like the `x` above. If there is none, `redis-cli`, go-redis and node-redis connect without naming the branch, and their commands silently work on `main`. redis-py and ioredis do name it. To check, write a key and look for it in `BRANCH.CHANGES try-1`.
+**Always put a password next to the branch.** Without tokens, any text does, like the `x` above. If there is none, go-redis and node-redis connect without naming the branch, and their commands silently work on `main`. The server can't notice that. `redis-cli` gets an error. redis-py and ioredis do name the branch. To check, write a key and look for it in `BRANCH.CHANGES try-1`. If the branch is gone, for example because it expired, connecting fails, and nothing works on that connection until a login succeeds.
+
+The user `default` stands for no branch, because clients send it if they have only a password.
 
 `BRANCH.USE` switches the branch of an open connection. Clients with a pool of connections, like redis-py, may send the next command over another one, so with those put the branch into the address.
 
@@ -151,7 +153,7 @@ Errors start with a word that programs can check:
 | Error | Meaning | What to do |
 | --- | --- | --- |
 | `ERR` | The command can't work as it was sent. | Correct it. |
-| `NOAUTH`, `WRONGPASS`, `NOPERM` | There is no valid token, the one sent isn't valid, or it doesn't allow that. | See [what each token allows](access.md). |
+| `NOAUTH`, `WRONGPASS`, `NOPERM` | There is no valid token, the one sent isn't valid, or it doesn't allow that. Without tokens, `NOAUTH` follows a login that failed. | See [what each token allows](access.md). |
 | `NOBRANCH` | There is no such branch. It may have been dropped, or [expired](branches.md#let-branches-expire). | |
 | `BRANCHEXISTS` | There is a branch with that name already. | |
 | `NOPARENT` | The branch it was made from is gone. | |
@@ -171,7 +173,7 @@ Errors start with a word that programs can check:
 | An update or a transaction | 1,000 keys, and 4 MiB in total |
 | Conditions in a `KV.UPDATE` | 1,000 |
 | Keys that one merge can `RESOLVE` | 1,000 |
-| The name of a branch | 100 letters, digits, dots, dashes and underscores, not starting with a dot |
+| The name of a branch | 100 letters, digits, dots, dashes and underscores, not starting with a dot, and not `default` |
 | Stored indexes | 16 per branch |
 | The numbers of a vector | 32,768 |
 | Results of a search | 1,000 |
