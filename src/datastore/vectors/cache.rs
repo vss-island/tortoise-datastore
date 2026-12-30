@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::code::{self, code_len, Fit};
+use super::packed::Packed;
 use super::vector::{add_direction, add_numbers, split, NUMBER_LEN};
 use super::words::PartWords;
 use super::Distance;
@@ -46,6 +47,8 @@ pub struct Part {
     /// The directions of all others.
     codes: Vec<u8>,
     attributes: Vec<u8>,
+    /// The same attributes, for filters.
+    packed: Packed,
 }
 
 pub struct Entry {
@@ -63,6 +66,8 @@ struct Place {
     /// See `Numbers::Code`.
     length: f32,
     attributes: (u32, u32),
+    /// The number of its attributes in `packed`.
+    index: u32,
 }
 
 /// A vector of a part.
@@ -70,6 +75,8 @@ pub struct Stored<'a> {
     pub dimensions: usize,
     pub numbers: Numbers<'a>,
     pub attributes: &'a [u8],
+    /// The number of its attributes in `Part::packed`.
+    pub index: usize,
 }
 
 pub enum Numbers<'a> {
@@ -105,6 +112,7 @@ impl Part {
             numbers: Vec::new(),
             codes: Vec::new(),
             attributes: Vec::new(),
+            packed: Packed::default(),
         };
         let mut turn = None;
         for record in records {
@@ -123,6 +131,7 @@ impl Part {
         part.numbers.shrink_to_fit();
         part.codes.shrink_to_fit();
         part.attributes.shrink_to_fit();
+        part.packed.shrink_to_fit();
         Ok(part)
     }
 
@@ -156,6 +165,12 @@ impl Part {
         };
         let first = self.attributes.len();
         self.attributes.extend_from_slice(attributes);
+        let index = self.packed.len();
+        // Parts with all numbers are only used once, so packing would take longer than it saves.
+        match max_exact == usize::MAX {
+            true => self.packed.leave_out(),
+            false => self.packed.add(attributes),
+        }
         // Parts are far below 4 GB, because the largest value is.
         let short = |position: usize| u32::try_from(position).expect("parts are small");
         Some(Place {
@@ -164,6 +179,7 @@ impl Part {
             fit,
             length,
             attributes: (short(first), short(self.attributes.len())),
+            index: short(index),
         })
     }
 
@@ -176,6 +192,7 @@ impl Part {
             + self.numbers.len() * NUMBER_LEN
             + self.codes.len()
             + self.attributes.len()
+            + self.packed.bytes()
     }
 
     pub fn vector(&self, entry: &Entry) -> Option<Stored<'_>> {
@@ -192,7 +209,13 @@ impl Part {
                 ),
             },
             attributes: &self.attributes[place.attributes.0 as usize..place.attributes.1 as usize],
+            index: place.index as usize,
         })
+    }
+
+    /// The attributes of all vectors, for filters.
+    pub fn packed(&self) -> &Packed {
+        &self.packed
     }
 
     /// The entries whose keys start with `prefix`.

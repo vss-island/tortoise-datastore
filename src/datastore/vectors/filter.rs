@@ -6,9 +6,11 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::ops::Range;
 
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
+use super::packed::{Packed, Values};
 use crate::error::DatastoreError;
 use crate::Result;
 
@@ -23,6 +25,8 @@ pub struct Filter {
     steps: Vec<Step>,
     /// The fields that the steps use, by number.
     fields: Vec<String>,
+    /// The steps of each condition that must hold: those between the outermost `and`s, or all.
+    conditions: Vec<Range<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,26 +96,26 @@ impl Operator {
         }
     }
 
-    fn apply(self, a: &Item, b: &Item) -> f64 {
-        let (x, y) = (a.number(), b.number());
+    fn apply(self, a: Operand, b: Operand) -> f64 {
         let holds = match self {
-            Operator::Add => return x + y,
-            Operator::Subtract => return x - y,
-            Operator::Multiply => return x * y,
-            Operator::Divide => return x / y,
-            Operator::Remainder => return x % y,
-            Operator::Power => return x.powf(y),
+            Operator::Add => return a.number() + b.number(),
+            Operator::Subtract => return a.number() - b.number(),
+            Operator::Multiply => return a.number() * b.number(),
+            Operator::Divide => return a.number() / b.number(),
+            Operator::Remainder => return a.number() % b.number(),
+            Operator::Power => return a.number().powf(b.number()),
             Operator::Or => a.is_true() || b.is_true(),
             Operator::And => a.is_true() && b.is_true(),
             Operator::Equal => a.equals(b),
             Operator::NotEqual => !a.equals(b),
-            Operator::Less => x < y,
-            Operator::LessOrEqual => x <= y,
-            Operator::Greater => x > y,
-            Operator::GreaterOrEqual => x >= y,
+            Operator::Less => a.number() < b.number(),
+            Operator::LessOrEqual => a.number() <= b.number(),
+            Operator::Greater => a.number() > b.number(),
+            Operator::GreaterOrEqual => a.number() >= b.number(),
             Operator::In => match (a, b) {
-                (_, Item::List(items)) => items.iter().any(|item| a.equals(item)),
-                (Item::Text(part), Item::Text(text)) => text.contains(part.as_str()),
+                (_, Operand::List(items)) => items.iter().any(|item| a.equals(item.operand())),
+                (_, Operand::Packed(mut items)) => items.any(|item| a.equals(item)),
+                (Operand::Text(part), Operand::Text(text)) => as_text(text).contains(as_text(part)),
                 _ => false,
             },
         };
@@ -121,7 +125,7 @@ impl Operator {
 
 /// True and false are 1 and 0.
 #[derive(Debug, Clone, PartialEq)]
-enum Item {
+pub enum Item {
     Null,
     Number(f64),
     Text(String),
@@ -129,28 +133,55 @@ enum Item {
 }
 
 impl Item {
-    fn number(&self) -> f64 {
+    fn operand(&self) -> Operand<'_> {
         match self {
-            Item::Number(number) => *number,
-            Item::Text(text) => text.trim_start().parse().unwrap_or(0.0),
-            Item::Null | Item::List(_) => 0.0,
+            Item::Null => Operand::Null,
+            Item::Number(number) => Operand::Number(*number),
+            Item::Text(text) => Operand::Text(text.as_bytes()),
+            Item::List(items) => Operand::List(items),
+        }
+    }
+}
+
+/// The same as an `Item`, but only borrowed, because filters run for many vectors.
+#[derive(Clone, Copy)]
+pub enum Operand<'a> {
+    Null,
+    Number(f64),
+    /// Always UTF-8, but not checking that saves time.
+    Text(&'a [u8]),
+    List(&'a [Item]),
+    /// Also a list.
+    Packed(Values<'a>),
+}
+
+fn as_text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap_or_default()
+}
+
+impl Operand<'_> {
+    fn number(self) -> f64 {
+        match self {
+            Operand::Number(number) => number,
+            Operand::Text(text) => as_text(text).trim_start().parse().unwrap_or(0.0),
+            Operand::Null | Operand::List(_) | Operand::Packed(_) => 0.0,
         }
     }
 
-    fn is_true(&self) -> bool {
+    fn is_true(self) -> bool {
         match self {
-            Item::Null => false,
-            Item::Number(number) => *number != 0.0,
-            Item::Text(text) => !text.is_empty(),
-            Item::List(_) => true,
+            Operand::Null => false,
+            Operand::Number(number) => number != 0.0,
+            Operand::Text(text) => !text.is_empty(),
+            Operand::List(_) | Operand::Packed(_) => true,
         }
     }
 
-    fn equals(&self, other: &Item) -> bool {
+    fn equals(self, other: Operand) -> bool {
         match (self, other) {
-            (Item::Text(a), Item::Text(b)) => a == b,
-            (Item::Null, Item::Null) => true,
-            (Item::Null, _) | (_, Item::Null) => false,
+            (Operand::Text(a), Operand::Text(b)) => a == b,
+            (Operand::Null, Operand::Null) => true,
+            (Operand::Null, _) | (_, Operand::Null) => false,
             _ => self.number() == other.number(),
         }
     }
@@ -165,17 +196,48 @@ impl std::str::FromStr for Filter {
             filter: Filter {
                 steps: Vec::new(),
                 fields: Vec::new(),
+                conditions: Vec::new(),
             },
         };
         let complete = text.len() <= MAX_LEN && parser.expression(0, MAX_DEPTH).is_some();
         match complete && parser.rest.trim_start().is_empty() {
-            true => Ok(parser.filter),
+            true => {
+                let mut filter = parser.filter;
+                filter.conditions = conditions(&filter.steps);
+                Ok(filter)
+            }
             false => {
                 let near = parser.rest.chars().take(40).collect();
                 Err(DatastoreError::InvalidFilter(near))
             }
         }
     }
+}
+
+/// Takes an expression apart at its outermost `and`s.
+fn conditions(steps: &[Step]) -> Vec<Range<usize>> {
+    // Where the operands begin that wait for an operator, and for each operator its second one.
+    let (mut waiting, mut second) = (Vec::new(), vec![0; steps.len()]);
+    for (index, step) in steps.iter().enumerate() {
+        match step {
+            Step::Literal(_) | Step::Field(_) => waiting.push(index),
+            Step::Not => {}
+            Step::Apply(_) => second[index] = waiting.pop().expect("both operands come first"),
+        }
+    }
+    let mut found = Vec::new();
+    let mut left = Vec::new();
+    left.push(0..steps.len());
+    while let Some(part) = left.pop() {
+        let last = part.end - 1;
+        if steps[last] == Step::Apply(Operator::And) {
+            left.push(second[last]..last);
+            left.push(part.start..second[last]);
+        } else {
+            found.push(part);
+        }
+    }
+    found
 }
 
 struct Parser<'a> {
@@ -325,27 +387,49 @@ fn word<'a>(text: &'a str, expected: &str) -> Option<&'a str> {
 impl Filter {
     /// `attributes` is a JSON object, or nothing.
     pub fn accepts(&self, attributes: &[u8]) -> bool {
-        let Some(fields) = self.read(attributes) else {
-            return false;
-        };
-        let mut stack: Vec<Cow<Item>> = Vec::new();
-        for step in &self.steps {
+        self.read(attributes).is_some_and(|fields| {
+            let (field, mut stack) = (|index: usize| fields[index].operand(), Vec::new());
+            (self.conditions.iter()).all(|condition| self.holds(condition, field, &mut stack))
+        })
+    }
+
+    /// Whether one of the conditions holds.
+    fn holds<'a>(
+        &'a self,
+        condition: &Range<usize>,
+        field: impl Fn(usize) -> Operand<'a>,
+        stack: &mut Vec<Operand<'a>>,
+    ) -> bool {
+        stack.clear();
+        for step in &self.steps[condition.clone()] {
             let item = match step {
-                Step::Literal(item) => Cow::Borrowed(item),
-                Step::Field(index) => Cow::Borrowed(&fields[*index]),
+                Step::Literal(item) => item.operand(),
+                Step::Field(index) => field(*index),
                 Step::Not => {
                     let item = stack.pop().expect("the operand comes first");
-                    Cow::Owned(Item::Number(f64::from(u8::from(!item.is_true()))))
+                    Operand::Number(f64::from(u8::from(!item.is_true())))
                 }
                 Step::Apply(operator) => {
                     let b = stack.pop().expect("both operands come first");
                     let a = stack.pop().expect("both operands come first");
-                    Cow::Owned(Item::Number(operator.apply(&a, &b)))
+                    Operand::Number(operator.apply(a, b))
                 }
             };
             stack.push(item);
         }
-        stack.pop().is_some_and(|item| item.is_true())
+        stack.pop().is_some_and(Operand::is_true)
+    }
+
+    /// For going through many vectors whose attributes are packed together.
+    pub(super) fn on<'a>(&'a self, packed: &'a Packed) -> Check<'a> {
+        Check {
+            filter: self,
+            packed,
+            names: self.fields.iter().map(|name| packed.name(name)).collect(),
+            fields: Vec::new(),
+            stack: Vec::new(),
+            first: 0,
+        }
     }
 
     /// Roughly what it takes up in memory.
@@ -362,6 +446,77 @@ impl Filter {
         let mut json = serde_json::Deserializer::from_slice(attributes);
         let found = json.deserialize_map(FieldVisitor(&self.fields)).ok()?;
         found.into_iter().collect()
+    }
+}
+
+/// A filter for vectors whose attributes are packed together.
+pub(super) struct Check<'a> {
+    filter: &'a Filter,
+    packed: &'a Packed,
+    /// For each field of the filter the number of its name, if any of the vectors has it.
+    names: Vec<Option<u8>>,
+    /// These are only here so that not every vector needs new ones.
+    fields: Vec<Option<Operand<'a>>>,
+    stack: Vec<Operand<'a>>,
+    /// The condition that did not hold last time. Often it is the same one again.
+    first: usize,
+}
+
+impl Check<'_> {
+    /// The same as `Filter::accepts`. `attributes` are those that were packed as number `index`.
+    pub fn accepts(&mut self, index: usize, attributes: &[u8]) -> bool {
+        // As in `Filter::read`.
+        if attributes.is_empty() {
+            return false;
+        }
+        let Some(values) = self.packed.fields(index) else {
+            return self.filter.accepts(attributes);
+        };
+        self.fields.clear();
+        self.fields.resize(self.names.len(), None);
+        // If a field is there several times, the last one counts.
+        for (name, value) in values {
+            if let Some(field) = self.names.iter().position(|n| *n == Some(name)) {
+                self.fields[field] = value;
+            }
+        }
+        if self.fields.iter().any(Option::is_none) {
+            return false;
+        }
+        let fields = &self.fields;
+        let field = |index: usize| fields[index].expect("none is missing");
+        let count = self.filter.conditions.len();
+        for condition in (self.first..count).chain(0..self.first) {
+            let steps = &self.filter.conditions[condition];
+            if !self.filter.holds(steps, field, &mut self.stack) {
+                self.first = condition;
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Reads all fields of a JSON object. `None` if it isn't one.
+pub(super) fn read_all(attributes: &[u8], mut found: impl FnMut(&str, Option<Item>)) -> Option<()> {
+    let mut json = serde_json::Deserializer::from_slice(attributes);
+    json.deserialize_map(AllVisitor(&mut found)).ok()
+}
+
+struct AllVisitor<'a>(&'a mut dyn FnMut(&str, Option<Item>));
+
+impl<'de> Visitor<'de> for AllVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        while let Some((Name(name), Read(item))) = map.next_entry()? {
+            (self.0)(&name, item);
+        }
+        Ok(())
     }
 }
 
@@ -463,6 +618,59 @@ mod tests {
     const ATTRIBUTES: &str = r#"{"y":2,"t":["x","z",3],"n":null,"b":true,"f":false,"s":"5",
         "g":"action","o":{"y":1},"e":"","big":1e300,"neg":-3,"q":"a\"bé","a-b":1}"#;
 
+    /// Packed attributes must give the same answer, also next to others.
+    fn accepts(filter: &Filter, attributes: &str) -> bool {
+        let mut packed = Packed::default();
+        for attributes in [
+            r#"{"other":[1,"y"],"y":2}"#,
+            attributes,
+            r#"{"g":"action"}"#,
+        ] {
+            packed.add(attributes.as_bytes());
+        }
+        let answer = filter.accepts(attributes.as_bytes());
+        let mut check = filter.on(&packed);
+        check.accepts(0, br#"{"other":[1,"y"],"y":2}"#);
+        assert_eq!(check.accepts(1, attributes.as_bytes()), answer);
+        answer
+    }
+
+    #[test]
+    fn packed_attributes_give_the_same_answers() {
+        let long = "x".repeat(300);
+        let many_names: String = (0..300).map(|i| format!(r#""f{i}":{i},"#)).collect();
+        let all = [
+            r#"{"y":1,"y":2}"#.to_string(),
+            r#"{"y":2,"y":{"y":2}}"#.to_string(),
+            r#"{"y":{"y":2},"y":2}"#.to_string(),
+            r#"{"y":[[2],{"a":1},null,2]}"#.to_string(),
+            r#"{"y":[[2],{"a":1}]}"#.to_string(),
+            format!(r#"{{"y":2,"long":"{long}"}}"#),
+            format!(r#"{{"y":"{long}2"}}"#),
+            format!(r#"{{"y":["{long}",2]}}"#),
+            format!(r#"{{"{long}":1,"y":2}}"#),
+            format!(r#"{{{many_names}"y":2}}"#),
+            "[2]".to_string(),
+            "{}".to_string(),
+            r#"{"y":2"#.to_string(),
+        ];
+        for text in [
+            ".y == 2",
+            "2 in .y",
+            "null in .y",
+            "'2' in .y",
+            ".y",
+            "not .y",
+            "1",
+            ".f299 == 299",
+            ".long",
+        ] {
+            let filter: Filter = text.parse().unwrap();
+            let accepted = all.iter().filter(|a| accepts(&filter, a)).count();
+            assert!(accepted < all.len(), "{text}");
+        }
+    }
+
     /// The answers are those of Redis 8.12.
     #[test]
     fn finds_what_redis_finds() {
@@ -491,12 +699,12 @@ mod tests {
         let each = |text: &'static str| text.split([';', '\n']).map(str::trim);
         for text in each(accepted).filter(|text| !text.is_empty()) {
             let filter: Filter = text.parse().expect(text);
-            assert!(filter.accepts(ATTRIBUTES.as_bytes()), "{text}");
-            assert!(!filter.accepts(b""), "{text}");
+            assert!(accepts(&filter, ATTRIBUTES), "{text}");
+            assert!(!accepts(&filter, ""), "{text}");
         }
         for text in each(refused).filter(|text| !text.is_empty()) {
             let filter: Filter = text.parse().expect(text);
-            assert!(!filter.accepts(ATTRIBUTES.as_bytes()), "{text}");
+            assert!(!accepts(&filter, ATTRIBUTES), "{text}");
         }
         for text in each(invalid) {
             assert!(text.parse::<Filter>().is_err(), "{text}");
@@ -513,7 +721,7 @@ mod tests {
             "not not .y",
         ] {
             let filter: Filter = text.parse().expect(text);
-            assert!(filter.accepts(ATTRIBUTES.as_bytes()), "{text}");
+            assert!(accepts(&filter, ATTRIBUTES), "{text}");
         }
     }
 

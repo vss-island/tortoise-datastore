@@ -26,7 +26,7 @@ redis-cli -p 8089 INDEX.CREATE tags PREFIX note:
 Every write then also saves what it changes in the index, and `KV.SCAN` uses it for ranges within that prefix, right after a restart too.
 
 - **Cost:** writes take longer, and the index needs space. With three tags for each value of about 130 bytes, we measured 43,000 new keys per second instead of 113,000, and 1.3 to 2.6 times the disk space.
-- **Branches:** an index belongs to the branch in use, and branches made from it later start with it. Merges keep it up to date, but don't bring over an index that only the other branch has. A branch can have 16 indexes.
+- **Branches:** an index belongs to the branch in use, and branches made from it later start with it. Merges keep it up to date, but don't bring over an index that only the other branch has. `BRANCH.REFRESH` gives the branch the indexes of its parent in place of its own. A branch can have 16 indexes.
 - **Many entries:** a single write that would add very many entries makes shorter ones for some keys, which lookups for any text of the field then have to check too.
 - **Interrupted:** if making or dropping one is interrupted, `INDEX.LIST` shows it as `BUILDING` or `DROPPING`, and the same command finishes it.
 

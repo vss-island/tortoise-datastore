@@ -12,16 +12,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::thread;
 
-use super::cache::{Entry, Numbers, Part, PartId, Stored};
+use super::cache::{Entry, Numbers, Part, PartId};
 use super::code::{Fit, Query, Turn};
 use super::filter::Filter;
 use super::vector::{
-    add_direction, add_numbers, cosine, distance, dot, rough_dot, split, Vector, ROUGH_ERROR,
+    add_direction, add_numbers, cosine, distance, dot, rough_cosine, rough_dot, split, Vector,
+    NUMBER_LEN, ROUGH_ERROR,
 };
 use super::{Distance, VectorSet};
 use crate::datastore::branches::Recent;
 use crate::datastore::page::key_range;
-use crate::datastore::table::Table;
+use crate::datastore::table::{PartPlace, Table};
 use crate::datastore::tables::DataFile;
 use crate::datastore::Record;
 use crate::error::DatastoreError;
@@ -32,14 +33,19 @@ const SMALL_STEPS: bool = cfg!(debug_assertions);
 /// How many parts of data files are in memory for a search, besides those that stay there anyway.
 /// Enough to keep all cores busy while they are read.
 const PARTS_AT_ONCE: usize = if SMALL_STEPS { 4 } else { 64 };
-/// How many recent records are decoded at once. Few enough to stay in the fastest memory.
-const RECENT_AT_ONCE: usize = if SMALL_STEPS { 3 } else { 32 };
+/// How many recent records a thread takes at a time.
+const RECENT_AT_ONCE: usize = if SMALL_STEPS { 6 } else { 256 };
+/// How many of them are decoded at once. Few enough to stay in the fastest memory.
+const RECENT_IN_PART: usize = if SMALL_STEPS { 3 } else { 32 };
+/// How many vectors are sorted at once by how similar they may be. With more, the best ones would
+/// rule out others only later.
+const POSSIBLE_AT_ONCE: usize = if SMALL_STEPS { 5 } else { 256 };
 /// How many parts a thread takes at a time, so that all are done at about the same time.
 const PARTS_IN_TURN: usize = if SMALL_STEPS { 1 } else { 8 };
 /// Starting a thread takes about as long as going through a few parts, or a few chunks of recent
 /// records.
 const MIN_PARTS_PER_THREAD: usize = if SMALL_STEPS { 1 } else { 16 };
-const MIN_CHUNKS_PER_THREAD: usize = if SMALL_STEPS { 1 } else { 4 };
+const MIN_CHUNKS_PER_THREAD: usize = if SMALL_STEPS { 1 } else { 2 };
 
 /// What to look for.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,14 +140,26 @@ impl Goal<'_> {
         }
     }
 
-    /// The same for one as it is stored.
-    fn score_of_stored(&self, bytes: &[u8]) -> Option<f64> {
-        let mut numbers = Vec::with_capacity(self.numbers.len());
+    /// The same for one as it is stored, or `None` if it isn't valid. `room` is only
+    /// there so that not every vector needs a new one.
+    fn score_of_stored(&self, bytes: &[u8], room: &mut Vec<f32>) -> Option<f64> {
+        room.clear();
         match self.distance {
-            Distance::Cosine => add_direction(bytes, &mut numbers).map(|_| ())?,
-            Distance::Dot | Distance::Euclidean => add_numbers(bytes, &mut numbers)?,
+            Distance::Cosine => add_direction(bytes, room).map(|_| ())?,
+            Distance::Dot | Distance::Euclidean => add_numbers(bytes, room)?,
         }
-        Some(self.score(&numbers))
+        Some(self.score(room))
+    }
+
+    /// The least and the highest score of a vector as it is stored. `None` if it isn't valid.
+    fn bounds_of_stored(&self, bytes: &[u8], room: &mut Vec<f32>) -> Option<(f64, f64)> {
+        if self.distance == Distance::Cosine {
+            if let Some(cosine) = rough_cosine(bytes, &self.direction) {
+                return Some((cosine - ROUGH_ERROR, cosine + ROUGH_ERROR));
+            }
+        }
+        let score = self.score_of_stored(bytes, room)?;
+        Some((score, score))
     }
 
     /// Whether the score is surely below `least`, if that is much quicker to find out.
@@ -190,60 +208,25 @@ pub fn search(
     let goal = Goal::new(set.shape.distance, &query.vector);
     let shared = SharedLeast::default();
     let prefix = set.prefix();
+    let search = Search {
+        sources,
+        query,
+        goal: &goal,
+        prefix: &prefix,
+        stop,
+    };
     let start = || (Best::new(query, &shared), Candidates::default());
-    let results = sources.each_vector(&prefix, stop, start, |(best, candidates), found| {
-        if found.vector.dimensions != dimensions {
-            return Ok(());
-        }
-        // Only for the few that need it, because the keys are all over the memory.
-        let element = || &found.entry.key[prefix.len()..];
-        // What takes longer than comparing comes last. Checking that a vector is current before
-        // it takes a place means that outdated ones never push out others, however many there are.
-        let is_accepted = |found: &Found| {
-            let filter = query.filter.as_ref();
-            Ok::<_, DatastoreError>(
-                filter.is_none_or(|filter| filter.accepts(found.vector.attributes))
-                    && sources.is_current(found.entry, found.source)?,
-            )
-        };
-        match found.vector.numbers {
-            Numbers::Exact(numbers) => {
-                if goal.is_below(numbers, best.least()) {
-                    return Ok(());
-                }
-                let score = goal.score(numbers);
-                if score >= best.least()
-                    && best.has_place_for(score, element())
-                    && is_accepted(&found)?
-                {
-                    best.add_least(score);
-                    best.add(Hit {
-                        element: element().to_string(),
-                        score,
-                        attributes: attributes_for(query, found.vector.attributes),
-                    });
-                }
-            }
-            Numbers::Code(code, fit, length) => {
-                let (least, most) = goal.bounds(code, fit, length);
-                if most >= best.least() && is_accepted(&found)? {
-                    best.add_least(least);
-                    let candidate = Candidate {
-                        most,
-                        element: element().to_string(),
-                        source: found.source,
-                    };
-                    candidates.add(candidate, best.least());
-                }
-            }
-        }
-        Ok(())
-    })?;
+    let work = |(best, candidates): &mut (Best, Candidates), batch: Batch| match batch {
+        Batch::Recent(records) => search.compare_recent(records, best, candidates),
+        Batch::Parts(parts) => search.compare_parts(parts, best, candidates),
+    };
+    let results = sources.each_batch(&prefix, stop, start, work)?;
     let (mut best, mut candidates) = start();
     for (other, others) in results {
         best.add_all(other);
         candidates.all.extend(others.all);
     }
+    let mut room = Vec::new();
     for candidate in candidates.best_first() {
         if stop.load(Relaxed) {
             return Err(DatastoreError::Stopped);
@@ -251,25 +234,195 @@ pub fn search(
         if candidate.most < best.least() {
             break;
         }
-        let key = prefix.clone() + &candidate.element;
-        // It was there a moment ago, and files never change.
-        let record = sources.files[candidate.source].table().get(&key)?;
-        let value = record.and_then(|record| record.value);
-        let Some((bytes, attributes)) = value.as_ref().and_then(|value| split(value)) else {
-            continue;
-        };
-        let Some(score) = goal.score_of_stored(bytes) else {
-            continue;
-        };
-        if best.has_place_for(score, &candidate.element) {
-            best.add(Hit {
-                element: candidate.element,
+        let key = &*candidate.key;
+        let element = &key[prefix.len()..];
+        let mut read = |value: &[u8]| {
+            let (bytes, attributes) = split(value)?;
+            let score = goal.score_of_stored(bytes, &mut room)?;
+            best.has_place_for(score, element).then(|| Hit {
+                element: element.to_string(),
                 score,
                 attributes: attributes_for(query, attributes),
-            });
+            })
+        };
+        // It was there a moment ago, and neither files nor these recent records change.
+        let hit = match &candidate.place {
+            Place::Recent => {
+                let value = sources.recent.get(key).and_then(|r| r.value.as_ref());
+                value.and_then(|value| read(value))
+            }
+            Place::File(source, place) => {
+                let table = sources.files[*source].table();
+                table.read_value(place, key, read)?.flatten()
+            }
+        };
+        if let Some(hit) = hit {
+            best.add(hit);
         }
     }
     Ok(best.into_hits())
+}
+
+/// What a search needs to go through the vectors.
+struct Search<'a> {
+    sources: &'a Sources<'a>,
+    query: &'a Nearest,
+    goal: &'a Goal<'a>,
+    prefix: &'a str,
+    stop: &'a AtomicBool,
+}
+
+impl Search<'_> {
+    fn check_stop(&self) -> Result<()> {
+        match self.stop.load(Relaxed) {
+            true => Err(DatastoreError::Stopped),
+            false => Ok(()),
+        }
+    }
+
+    fn compare_recent(
+        &self,
+        records: &[&Record],
+        best: &mut Best,
+        candidates: &mut Candidates,
+    ) -> Result<()> {
+        let (mut possible, mut room) = (Vec::new(), Vec::new());
+        let filter = self.query.filter.as_ref();
+        for record in records {
+            self.check_stop()?;
+            let value = record.value.as_ref().and_then(|value| split(value));
+            let Some((bytes, attributes)) = value else {
+                continue;
+            };
+            if bytes.len() != self.goal.numbers.len() * NUMBER_LEN {
+                continue;
+            }
+            let Some((least, most)) = self.goal.bounds_of_stored(bytes, &mut room) else {
+                continue;
+            };
+            if most >= best.least() && filter.is_none_or(|filter| filter.accepts(attributes)) {
+                possible.push(Possible {
+                    least,
+                    most,
+                    key: &record.key,
+                    timestamp: record.timestamp,
+                    place: Place::Recent,
+                    exact: None,
+                });
+            }
+        }
+        self.sort_out(&mut possible, best, candidates)
+    }
+
+    fn compare_parts(
+        &self,
+        parts: &[FoundPart],
+        best: &mut Best,
+        candidates: &mut Candidates,
+    ) -> Result<()> {
+        let mut possible = Vec::new();
+        let (mut checked, mut accepted) = (0_u32, 0_u32);
+        for found in parts {
+            let filter = self.query.filter.as_ref();
+            let mut filter = filter.map(|filter| filter.on(found.part.packed()));
+            for entry in found.part.entries_with(self.prefix) {
+                // For each one, because a complex filter can take long.
+                self.check_stop()?;
+                let vector = found.part.vector(entry);
+                let Some(vector) = vector.filter(|v| v.dimensions == self.goal.numbers.len())
+                else {
+                    continue;
+                };
+                // Whichever rules out more vectors comes first.
+                let filter_first = accepted * 2 < checked;
+                let mut is_accepted = || {
+                    let filter = filter.as_mut();
+                    let is_accepted =
+                        filter.is_none_or(|f| f.accepts(vector.index, vector.attributes));
+                    checked += 1;
+                    accepted += u32::from(is_accepted);
+                    is_accepted
+                };
+                if filter_first && !is_accepted() {
+                    continue;
+                }
+                let (least, most, exact) = match vector.numbers {
+                    Numbers::Code(code, fit, length) => {
+                        let (least, most) = self.goal.bounds(code, fit, length);
+                        (least, most, None)
+                    }
+                    Numbers::Exact(numbers) if self.goal.is_below(numbers, best.least()) => {
+                        continue;
+                    }
+                    Numbers::Exact(numbers) => {
+                        let score = self.goal.score(numbers);
+                        (score, score, Some(vector.attributes))
+                    }
+                };
+                if most >= best.least() && (filter_first || is_accepted()) {
+                    possible.push(Possible {
+                        least,
+                        most,
+                        key: &entry.key,
+                        timestamp: entry.timestamp,
+                        place: Place::File(found.source, found.place),
+                        exact,
+                    });
+                    if possible.len() == POSSIBLE_AT_ONCE {
+                        self.sort_out(&mut possible, best, candidates)?;
+                    }
+                }
+            }
+        }
+        self.sort_out(&mut possible, best, candidates)
+    }
+
+    /// Takes over those that are still possible and aren't outdated, and leaves the list empty.
+    ///
+    /// Finding out which ones are outdated takes longest, so it comes last and begins with the
+    /// most similar vectors. They soon rule out most others. An outdated one must never do that,
+    /// however many there are.
+    fn sort_out(
+        &self,
+        possible: &mut Vec<Possible>,
+        best: &mut Best,
+        candidates: &mut Candidates,
+    ) -> Result<()> {
+        possible.sort_unstable_by(|a, b| b.most.total_cmp(&a.most));
+        for found in possible.drain(..) {
+            self.check_stop()?;
+            if found.most < best.least() {
+                break;
+            }
+            let element = &found.key[self.prefix.len()..];
+            if found.exact.is_some() && !best.has_place_for(found.most, element) {
+                continue;
+            }
+            let (source, place) = match found.place {
+                Place::Recent => (self.sources.files.len(), Place::Recent),
+                Place::File(source, place) => (source, Place::File(source, place.clone())),
+            };
+            if !(self.sources).is_newest(found.key, found.timestamp, source)? {
+                continue;
+            }
+            best.add_least(found.least);
+            if let Some(attributes) = found.exact {
+                best.add(Hit {
+                    element: element.to_string(),
+                    score: found.most,
+                    attributes: attributes_for(self.query, attributes),
+                });
+            } else {
+                let candidate = Candidate {
+                    most: found.most,
+                    key: found.key.into(),
+                    place,
+                };
+                candidates.add(candidate, best.least());
+            }
+        }
+        Ok(())
+    }
 }
 
 fn attributes_for(query: &Nearest, attributes: &[u8]) -> String {
@@ -277,6 +430,25 @@ fn attributes_for(query: &Nearest, attributes: &[u8]) -> String {
         true => String::from_utf8_lossy(attributes).into_owned(),
         false => String::new(),
     }
+}
+
+/// A vector that can be among the best, as far as it was compared. It can be outdated.
+struct Possible<'a> {
+    /// The least and the highest score it can have.
+    least: f64,
+    most: f64,
+    key: &'a str,
+    timestamp: u128,
+    place: Place<&'a PartPlace>,
+    /// The attributes if both scores are exact, so that nothing has to be read again.
+    exact: Option<&'a [u8]>,
+}
+
+/// Where a vector is.
+enum Place<P> {
+    Recent,
+    /// The number of the file, and the part of it.
+    File(usize, P),
 }
 
 /// The highest score so far below which nothing is among the best, for all threads of a search.
@@ -412,13 +584,12 @@ impl PartialEq for Score {
 
 impl Eq for Score {}
 
-/// A vector that can be among the best, as far as its code tells.
+/// A vector that can be among the best and isn't outdated.
 struct Candidate {
     /// The highest score it can have.
     most: f64,
-    element: String,
-    /// The number of the file it is in.
-    source: usize,
+    key: Box<str>,
+    place: Place<PartPlace>,
 }
 
 #[derive(Default)]
@@ -446,53 +617,42 @@ impl Candidates {
 
 /// How many vectors are in the set.
 pub fn count(sources: &Sources, set: &VectorSet, stop: &AtomicBool) -> Result<u64> {
-    let counts = sources.each_vector(&set.prefix(), stop, u64::default, |count, found| {
-        let is_member = found.vector.dimensions == set.shape.dimensions;
-        *count += u64::from(is_member && sources.is_current(found.entry, found.source)?);
+    let prefix = set.prefix();
+    let count = |count: &mut u64, part: &Part, source, _| {
+        for entry in part.entries_with(&prefix) {
+            if stop.load(Relaxed) {
+                return Err(DatastoreError::Stopped);
+            }
+            let vector = part.vector(entry);
+            let is_member = vector.is_some_and(|v| v.dimensions == set.shape.dimensions);
+            *count += u64::from(is_member && sources.is_current(entry, source)?);
+        }
         Ok(())
-    })?;
+    };
+    let counts = sources.each_part(&prefix, stop, u64::default, count)?;
     Ok(counts.into_iter().sum())
 }
 
-/// A vector in one of the sources. It can be outdated.
-struct Found<'a> {
-    entry: &'a Entry,
-    vector: Stored<'a>,
-    /// The number of the file, or the number of files for a recent record.
+/// What a thread goes through at a time.
+enum Batch<'a> {
+    Recent(&'a [&'a Record]),
+    Parts(&'a [FoundPart<'a>]),
+}
+
+struct FoundPart<'a> {
+    part: Arc<Part>,
+    id: PartId,
+    /// The number of the file.
     source: usize,
+    place: &'a PartPlace,
 }
 
 impl Sources<'_> {
-    /// Goes through the vectors on one or more threads. Each has a result of its own, which begins
-    /// as `start` makes it. Returns them all.
-    fn each_vector<T: Send>(
-        &self,
-        prefix: &str,
-        stop: &AtomicBool,
-        start: impl Fn() -> T + Sync,
-        action: impl Fn(&mut T, Found) -> Result<()> + Sync,
-    ) -> Result<Vec<T>> {
-        self.each_part(prefix, stop, start, |result, part, source, _| {
-            for entry in part.entries_with(prefix) {
-                // For each one, because a complex filter can take long.
-                if stop.load(Relaxed) {
-                    return Err(DatastoreError::Stopped);
-                }
-                if let Some(vector) = part.vector(entry) {
-                    let found = Found {
-                        entry,
-                        vector,
-                        source,
-                    };
-                    action(result, found)?;
-                }
-            }
-            Ok(())
-        })
-    }
-
-    /// The same for the parts that have the vectors. The action gets the part, the number of its
-    /// source like in `Found`, and the id of the part if it is from a file.
+    /// Goes through the parts that have the vectors on one or more threads. Each has a result of its
+    /// own, which begins as `start` makes it. Returns them all.
+    ///
+    /// The action gets the part, the number of its file, or the number of files for recent records,
+    /// and the id of the part if it is from a file.
     pub(super) fn each_part<T: Send>(
         &self,
         prefix: &str,
@@ -500,11 +660,29 @@ impl Sources<'_> {
         start: impl Fn() -> T + Sync,
         action: impl Fn(&mut T, &Part, usize, Option<PartId>) -> Result<()> + Sync,
     ) -> Result<Vec<T>> {
+        self.each_batch(prefix, stop, start, |result, batch| match batch {
+            Batch::Recent(records) => records.chunks(RECENT_IN_PART).try_for_each(|records| {
+                let records = records.iter().map(|record| Ok(Record::clone(record)));
+                action(result, &Part::exact(records)?, self.files.len(), None)
+            }),
+            Batch::Parts(parts) => (parts.iter())
+                .try_for_each(|found| action(result, &found.part, found.source, Some(found.id))),
+        })
+    }
+
+    /// The same without decoding recent records.
+    fn each_batch<T: Send>(
+        &self,
+        prefix: &str,
+        stop: &AtomicBool,
+        start: impl Fn() -> T + Sync,
+        action: impl Fn(&mut T, Batch) -> Result<()> + Sync,
+    ) -> Result<Vec<T>> {
         let recent: Vec<_> = self
             .recent
             .range::<_, str>((Bound::Included(prefix), Bound::Unbounded))
             .take_while(|(key, _)| key.starts_with(prefix))
-            .map(|(_, record)| record)
+            .map(|(_, record)| &***record)
             .collect();
         let recent: Vec<_> = recent.chunks(RECENT_AT_ONCE).collect();
         let (first, end) = key_range(Some(prefix.to_string()), None, None);
@@ -531,8 +709,7 @@ impl Sources<'_> {
         // Returns whether there may be more to do.
         let work_once = |result: &mut T| {
             if let Some(records) = recent.get(next_recent.fetch_add(1, Relaxed)) {
-                let records = records.iter().map(|record| Ok(Record::clone(record)));
-                action(result, &Part::exact(records)?, self.files.len(), None)?;
+                action(result, Batch::Recent(records))?;
                 return Ok(true);
             }
             let from = next_part.fetch_add(in_turn, Relaxed);
@@ -545,9 +722,16 @@ impl Sources<'_> {
                 table.read_part(place, is_compact)
             };
             let parts = cache.get_all(&ids[from..to], load, stop)?;
-            for (index, part) in (from..to).zip(&parts) {
-                action(result, part, places[index].0, Some(ids[index]))?;
-            }
+            let found = parts
+                .into_iter()
+                .zip(from..to)
+                .map(|(part, index)| FoundPart {
+                    part,
+                    id: ids[index],
+                    source: places[index].0,
+                    place: &places[index].2,
+                });
+            action(result, Batch::Parts(&found.collect::<Vec<_>>()))?;
             Ok(true)
         };
         let work = || {
@@ -580,10 +764,14 @@ impl Sources<'_> {
     /// Whether this is the record that a read of its key returns. The rule is that of `get_from`:
     /// the highest timestamp wins, and on a tie the later source.
     pub(super) fn is_current(&self, entry: &Entry, source: usize) -> Result<bool> {
-        let replaced_by = |timestamp: u128, other: usize| {
-            (timestamp, other) > (entry.timestamp, source) && other != source
+        self.is_newest(&entry.key, entry.timestamp, source)
+    }
+
+    fn is_newest(&self, key: &str, timestamp: u128, source: usize) -> Result<bool> {
+        let replaced_by = |other_timestamp: u128, other: usize| {
+            (other_timestamp, other) > (timestamp, source) && other != source
         };
-        if let Some(record) = self.recent.get(&*entry.key) {
+        if let Some(record) = self.recent.get(key) {
             if replaced_by(record.timestamp, self.files.len()) {
                 return Ok(false);
             }
@@ -593,7 +781,7 @@ impl Sources<'_> {
             if !replaced_by(table.max_timestamp(), other) {
                 continue;
             }
-            if let Some(timestamp) = timestamp_in(table, &entry.key)? {
+            if let Some(timestamp) = timestamp_in(table, key)? {
                 if replaced_by(timestamp, other) {
                     return Ok(false);
                 }

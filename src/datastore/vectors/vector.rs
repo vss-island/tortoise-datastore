@@ -166,6 +166,32 @@ pub(super) fn rough_dot(a: &[f32], b: &[f32]) -> f64 {
     f64::from(sums.iter().sum::<f32>() + rest)
 }
 
+/// Within `ROUGH_ERROR` of the cosine between the direction and the numbers in the bytes, and much
+/// faster than scaling them first. `None` if they are too small or large for that, or not finite.
+pub(super) fn rough_cosine(bytes: &[u8], direction: &[f32]) -> Option<f64> {
+    let (numbers, _) = bytes.as_chunks::<NUMBER_LEN>();
+    let ((a, a_rest), (b, b_rest)) = (numbers.as_chunks::<LANES>(), direction.as_chunks::<LANES>());
+    let (mut products, mut squares) = ([0.0; LANES], [0.0; LANES]);
+    let mut add = |lane: usize, a: &[u8; NUMBER_LEN], b: f32| {
+        let a = f32::from_le_bytes(*a);
+        products[lane] += a * b;
+        squares[lane] += a * a;
+    };
+    for (a, b) in a.iter().zip(b) {
+        for lane in 0..LANES {
+            add(lane, &a[lane], b[lane]);
+        }
+    }
+    for (lane, (a, b)) in a_rest.iter().zip(b_rest).enumerate() {
+        add(lane, a, *b);
+    }
+    let square = squares.iter().sum::<f32>();
+    // Outside of this, single squares can get lost or be infinite.
+    (1e-20..1e30)
+        .contains(&square)
+        .then(|| f64::from(products.iter().sum::<f32>()) / f64::from(square).sqrt())
+}
+
 /// The cosine of the angle between two directions, or 0 if one is all zeros.
 pub(super) fn cosine(a: &[f32], b: &[f32]) -> f64 {
     let (mut product, mut a_square, mut b_square) = (0.0, 0.0, 0.0);
@@ -282,6 +308,16 @@ mod tests {
             };
             let (a, b) = (random(), random());
             assert!((rough_dot(&a, &b) - cosine(&a, &b)).abs() < ROUGH_ERROR / 2.0);
+            for scale in [1e-6, 1.0, 1e6] {
+                let stored: Vec<u8> = a.iter().flat_map(|n| (n * scale).to_le_bytes()).collect();
+                let rough = rough_cosine(&stored, &b).unwrap();
+                assert!((rough - cosine(&a, &b)).abs() < ROUGH_ERROR / 2.0);
+            }
+        }
+        // What can't be trusted is left to the exact comparison.
+        for number in [0.0, 1e-30, 1e30, f32::MAX, f32::INFINITY, f32::NAN] {
+            let stored = [number, 1e-30].map(f32::to_le_bytes).concat();
+            assert_eq!(rough_cosine(&stored, &[1.0, 0.0]), None, "{number}");
         }
     }
 }
