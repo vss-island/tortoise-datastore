@@ -74,6 +74,7 @@ Any other command or option is an error, never ignored. Keys must be UTF-8 text 
 | `INDEX.DROP field [PREFIX text]` | 1 once the index is gone, or 0 if there was none. |
 | `VEC.LIST [START name] [LIMIT count]` | A page of the sets of [vectors](#vectors): the name to pass as `START` for the next page, or null, and a list of names. |
 | `VEC.CREATE set numbers [DISTANCE COSINE \| DOT \| EUCLIDEAN]` | Makes an empty set for vectors with that many numbers, and says how to [compare them](#vectors). 1, or 0 if there is such a set already. An error if there is one that is different. |
+| `VEC.SEARCH set TEXT attribute words [ELE element \| FP32 bytes \| VALUES count number ...] [WITHSCORES] [WITHATTRIBS] [COUNT count] [FILTER expression]` | Elements found [by words](#search-by-words-and-vectors-together), and by a vector too if there is one, best first. |
 | `VEC.DROP set` | 1, or 0 if there was no such set. Deletes the set with all its vectors. |
 | `BRANCH.USE name` | `OK`. Commands on this connection now work on that branch. |
 | `BRANCH.CREATE name [FROM branch] [EXPIRESIN seconds]` | `OK`. Without `FROM`, the new branch is made from the one in use. |
@@ -163,9 +164,26 @@ facts.vsim("facts", [0.2, 0.8, 0.1], with_scores=True, count=5,
 - **Branches:** a set can be changed and searched in each branch. The branches share the vectors that they have in common, on disk and in memory. A merge works for each vector, like for any other key.
 - **Transactions:** `MULTI` can store a vector together with other keys. To add one only if nothing similar is there, let everyone who adds one also write to the same ordinary key. `WATCH` that key, search, and then add the vector and write to the key in `MULTI`.
 
+### Search by words and vectors together
+
+Vectors find what has a similar meaning, but are bad at names, numbers and error codes. Words find exactly those, but miss what is said differently. `VEC.SEARCH` does both. Put the text into an attribute, and pass the question twice, as words and as a vector:
+
+```sh
+redis-cli -p 8089 VADD facts VALUES 3 0.1 0.9 0.2 fact-1 SETATTR '{"text":"The deploy fails with E1042 if the disk is full"}'
+redis-cli -p 8089 VEC.SEARCH facts TEXT text "what does E1042 mean" VALUES 3 0.2 0.8 0.1 COUNT 5
+```
+
+- **Together:** each search ranks the elements by itself, and an element gets 1 / (60 + rank) points from each of the two. So those that both find come first. This is called reciprocal rank fusion. The score is the sum. From each search, the best 100 count, or four times `COUNT` if that is more.
+- **Only words:** leave out the vector. The score then comes from the formula BM25: rare words count more than frequent ones, and a word counts more in a short text. An element needs only one of the words. Its score is above 0, and higher is better.
+- **Words** are letters and digits without anything between them, in upper or lower case. Each Chinese or Japanese character is a word. Other forms of a word are different words, so `deploy` doesn't find `deployed`. The vector makes up for that. You can search for up to 256 different words.
+- **The attribute** must hold a text or a list of texts. Elements without one are only found by their vector.
+- **Filters** and branches work as in `VSIM`. With a filter, only the elements that it lets through count when it comes to how rare a word is.
+
+Nothing has to be set up, and writes don't get slower, because each search goes through all texts of the set. That took 26 ms for 100,000 texts of about 40 words on a machine with 4 cores, compared to 3 ms for their vectors.
+
 ### Differences from Redis
 
-- Redis only compares by cosine, so it has no `VEC.CREATE`.
+- Redis only compares by cosine, so it has no `VEC.CREATE`. It has no `VEC.SEARCH` either, but `FT.HYBRID`, which works on an index of keys.
 - Every search looks at all vectors of the set, so it finds the best ones ([almost certainly](#speed-and-memory)). Redis only finds most of them, but is faster in large sets. The options `EF`, `M`, `CAS`, `FILTER-EF`, `TRUTH` and `NOTHREAD` only matter for the way Redis searches, so they change nothing here.
 - Vectors are stored as they are, and Redis rounds them by default. Scores can therefore differ slightly. `NOQUANT` is accepted, and `Q8`, `BIN`, `REDUCE` and `VEMB` with `RAW` are errors.
 - Sets have names of their own, apart from the keys. `GET`, `SET`, `EXISTS`, `DEL` and `WATCH` don't work on them, so delete a set with `VEC.DROP`. A set stays when its last vector is removed.

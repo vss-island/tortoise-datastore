@@ -12,8 +12,8 @@ use client::{Server, ADMIN};
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use tortoise_datastore::{
     AccessControl, Attributes, Branch, BranchName, Definition, Distance, Edit, Element, Filter,
-    LsmEngine, Nearest, OnConflict, Options, PageLimit, ReservedKey, SetName, Shape, Update,
-    Vector, VectorSet,
+    LsmEngine, Mentions, Nearest, OnConflict, Options, PageLimit, ReservedKey, SetName, Shape,
+    Update, Vector, VectorSet, Words,
 };
 
 #[tokio::test]
@@ -164,6 +164,96 @@ async fn similar_vectors_can_be_kept_out() {
     }
     let mut client = server.connect().await;
     client.expect(&["VCARD", "s"], "19").await;
+}
+
+#[tokio::test]
+async fn elements_are_found_by_words_and_vectors_together() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    client
+        .expect(&["VEC.SEARCH", "s", "TEXT", "t", "a"], "[]")
+        .await;
+    let house = r#"{"t":"The key of the house, the key of the car","kind":"home"}"#;
+    for (element, x, y, attributes) in [
+        ("cake", "1", "0", r#"{"t":"Bake a cake","kind":"food"}"#),
+        (
+            "reset",
+            "0",
+            "1",
+            r#"{"t":"Reset the API key","kind":"work"}"#,
+        ),
+        (
+            "rotate",
+            "0.1",
+            "1",
+            r#"{"t":["Rotate credentials","each month"]}"#,
+        ),
+        ("keys", "1", "0.1", house),
+        ("none", "-1", "0", ""),
+    ] {
+        let add = [
+            "VADD", "s", "VALUES", "2", x, y, element, "SETATTR", attributes,
+        ];
+        client.expect(&add, "1").await;
+    }
+    fn search<'a>(options: &[&'a str]) -> Vec<&'a str> {
+        [&["VEC.SEARCH", "s"], options].concat()
+    }
+    for (options, answer) in [
+        (&["TEXT", "t", "KEY"][..], "[reset keys]"),
+        (&["TEXT", "t", "the house"], "[keys reset]"),
+        (&["text", "t", "month"], "[rotate]"),
+        (&["TEXT", "t", "key", "COUNT", "1"], "[reset]"),
+        (&["TEXT", "t", "key", "FILTER", ".kind == 'home'"], "[keys]"),
+        (&["TEXT", "kind", "food"], "[cake]"),
+        (&["TEXT", "t", "keys"], "[]"),
+        (&["TEXT", "no", "key"], "[]"),
+        // The vector alone puts `rotate` second, and the words alone don't find it.
+        (
+            &["TEXT", "t", "key", "VALUES", "2", "0", "1", "COUNT", "3"],
+            "[reset keys rotate]",
+        ),
+        (
+            &["ELE", "rotate", "TEXT", "t", "house", "COUNT", "2"],
+            "[keys rotate]",
+        ),
+    ] {
+        client.expect(&search(options), answer).await;
+    }
+    // One of three texts has the word, and all have one word.
+    let score = (1.0f64 + 2.5 / 1.5).ln();
+    let scored = search(&["TEXT", "kind", "food", "WITHSCORES"]);
+    client.expect(&scored, &format!("[cake {score}]")).await;
+    let with_attributes = search(&["TEXT", "t", "house", "WITHATTRIBS"]);
+    let expected = format!("[keys {house}]");
+    client.expect(&with_attributes, &expected).await;
+    let vector = ["VALUES", "2", "1", "0", "COUNT", "1"];
+    let both = [&scored[..], &vector].concat();
+    let expected = format!("[cake {}]", 1.0 / 61.0 + 1.0 / 61.0);
+    client.expect(&both, &expected).await;
+
+    for options in [
+        &[][..],
+        &["VALUES", "2", "1", "0"],
+        &["TEXT", "t"],
+        &["TEXT", "t", "?!"],
+        &["TEXT", "t", "key", "COUNT", "0"],
+        &["TEXT", "t", "key", "COUNT", "1001"],
+        &["TEXT", "t", "key", "FILTER", ".a =="],
+        &["TEXT", "t", "key", "VALUES", "1", "1"],
+        &["TEXT", "t", "key", "ELE", "missing"],
+        &["TEXT", "t", "key", "EPSILON", "1"],
+    ] {
+        client.expect_error(&search(options), "ERR").await;
+    }
+
+    // Each branch finds what it has.
+    client.expect(&["BRANCH.CREATE", "b"], "OK").await;
+    client.expect(&["VREM", "s", "reset"], "1").await;
+    let key = search(&["TEXT", "t", "key"]);
+    client.expect(&key, "[keys]").await;
+    client.expect(&["BRANCH.USE", "b"], "OK").await;
+    client.expect(&key, "[reset keys]").await;
 }
 
 #[tokio::test]
@@ -516,10 +606,7 @@ fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
     let attributes = |element: &Element| element.attributes.clone().into_text();
     let mut expected: Vec<f64> = all
         .values()
-        .filter(|element| {
-            let number = attributes(element).map(|text| text[5..text.len() - 1].parse::<u32>());
-            filter.is_none() || number.is_some_and(|number| number.unwrap() >= 3)
-        })
+        .filter(|element| filter.is_none() || number(element) >= 3)
         .map(|element| score(set, element.vector.numbers(), vector.numbers()))
         .filter(|score| query.min_score.is_none_or(|least| *score >= least))
         .collect();
@@ -541,6 +628,73 @@ fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
             || (pair[0].score == pair[1].score && pair[0].element < pair[1].element)
     });
     assert!(sorted, "{hits:?}");
+
+    let looked_for = *[
+        &["red"][..],
+        &["green", "blue"],
+        &["red", "blue", "pink"],
+        &["pink"],
+    ]
+    .choose(rng)
+    .unwrap();
+    let query = Mentions {
+        words: Words::new(&looked_for.join(" ").to_uppercase()).unwrap(),
+        field: "t".to_string(),
+        count: rng.gen_range(1..12),
+        filter: query.filter,
+    };
+    let elements = all.iter();
+    let elements = elements.filter(|(_, element)| filter.is_none() || number(element) >= 3);
+    let expected = fitting(elements, looked_for);
+    let hits = snapshot.mentions(set, &query, &never).unwrap();
+    assert_eq!(hits.len(), expected.len().min(query.count), "{query:?}");
+    for (hit, (score, name)) in hits.iter().zip(&expected) {
+        assert!((hit.score - score).abs() < 1e-9, "{hit:?} {score}");
+        assert_eq!(hit.element, *name, "{query:?}");
+        assert_eq!(hit.attributes, attributes(&all[name]).unwrap());
+    }
+}
+
+/// The number in the attributes of an element, or 0.
+fn number(element: &Element) -> u64 {
+    json(element)["n"].as_u64().unwrap_or(0)
+}
+
+fn json(element: &Element) -> serde_json::Value {
+    let text = element.attributes.clone().into_text().unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// How well each element fits the words, by BM25, best first.
+fn fitting<'a>(
+    elements: impl Iterator<Item = (&'a String, &'a Element)>,
+    looked_for: &[&str],
+) -> Vec<(f64, String)> {
+    let texts: Vec<(&String, Vec<String>)> = elements
+        .filter_map(|(name, element)| {
+            let text = json(element)["t"].as_str()?.to_lowercase();
+            let words = text.split_whitespace().map(str::to_string);
+            Some((name, words.collect()))
+        })
+        .collect();
+    let average = texts.iter().map(|(_, text)| text.len()).sum::<usize>() as f64;
+    let average = average / texts.len() as f64;
+    let mut found = Vec::new();
+    for (name, text) in &texts {
+        let mut score = 0.0;
+        for word in looked_for {
+            let has = |text: &[String]| text.iter().filter(|w| w == word).count() as f64;
+            let having = texts.iter().filter(|(_, text)| has(text) > 0.0).count() as f64;
+            let weight = (1.0 + (texts.len() as f64 - having + 0.5) / (having + 0.5)).ln();
+            let length = 1.0 - 0.75 + 0.75 * text.len() as f64 / average;
+            score += weight * has(text) * (1.2 + 1.0) / (has(text) + 1.2 * length);
+        }
+        if score > 0.0 {
+            found.push((score, name.to_string()));
+        }
+    }
+    found.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found
 }
 
 fn random_vector(rng: &mut StdRng, dimensions: usize) -> Vector {
@@ -612,7 +766,14 @@ async fn random_changes(
                         _ => {
                             let text = match rng.gen_range(0..7) {
                                 0 => String::new(),
-                                number => format!("{{\"n\":{number}}}"),
+                                6 => "{\"n\":6}".to_string(),
+                                number => {
+                                    let words = ["red", "Green", "BLUE", "other", ""];
+                                    let words = (0..rng.gen_range(0..9))
+                                        .map(|_| *words.choose(&mut rng).unwrap());
+                                    let text = words.collect::<Vec<_>>().join(" ");
+                                    format!("{{\"n\":{number},\"t\":\"{text}\"}}")
+                                }
                             };
                             let element = Element {
                                 vector: random_vector(&mut rng, dimensions),

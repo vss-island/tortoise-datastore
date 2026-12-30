@@ -72,9 +72,10 @@ pub use self::page::{first_page, key_range, Page, PageLimit};
 pub use self::stored_index::{Indexed, Stage, StoredIndex};
 pub use self::update::{Edit, Expected, KeyVersion, Update, Updated, Version};
 pub use self::value::Value;
+pub use self::vectors::combine;
 pub use self::vectors::{
-    Attributes, Definition, Distance, Element, Filter, Hit, Nearest, ReservedKey, SetName, Shape,
-    Vector, VectorSet,
+    Attributes, Definition, Distance, Element, Filter, Hit, Mentions, Nearest, ReservedKey,
+    SetName, Shape, Vector, VectorSet, Words,
 };
 
 /// Puts a simulated disk in charge of the folder, which also doesn't wait for the real one.

@@ -83,6 +83,7 @@ impl From<DatastoreError> for Failure {
             | DatastoreError::InvalidVector
             | DatastoreError::InvalidAttributes
             | DatastoreError::InvalidFilter(_)
+            | DatastoreError::InvalidWords
             | DatastoreError::Dimensions { .. }
             | DatastoreError::SetName
             | DatastoreError::UnknownSet
