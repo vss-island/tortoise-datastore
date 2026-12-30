@@ -43,6 +43,12 @@ pub enum DatastoreError {
     #[error("That is not a version. Pass one exactly as the server returned it")]
     InvalidVersion,
 
+    #[error("That is not a position. Pass one exactly as KV.CHANGES returned it")]
+    InvalidPosition,
+
+    #[error("What changed since then is not known any more. Get a new position, and then read what you need again")]
+    OldPosition,
+
     #[error("invalid vector specification: 1 to 32768 finite numbers are needed")]
     InvalidVector,
 

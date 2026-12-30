@@ -760,3 +760,113 @@ async fn invalid_branch_names_are_like_missing_branches() {
     }
     client.expect(&["BRANCH.LIST"], "[[main nil nil]]").await;
 }
+
+/// The position and the keys in an answer to KV.CHANGES.
+fn position_and_keys(answer: &str) -> (String, String) {
+    let inside = answer.strip_prefix('[').and_then(|a| a.strip_suffix(']'));
+    let (position, keys) = inside.expect(answer).split_once(' ').expect(answer);
+    (position.to_string(), keys.to_string())
+}
+
+#[tokio::test]
+async fn clients_hear_which_keys_changed() {
+    let server = Server::start(None).await;
+    let mut client = server.connect().await;
+    let mut other = server.connect().await;
+    client.expect(&["MSET", "a", "1", "b", "1"], "OK").await;
+    let (start, keys) = position_and_keys(&client.call(&["KV.CHANGES"]).await);
+    assert_eq!(keys, "[]");
+
+    other.expect(&["MSET", "a", "2", "c", "1"], "OK").await;
+    other.expect(&["DEL", "b", "none"], "1").await;
+    other.expect(&["SET", "a", "3"], "OK").await;
+    let since = ["KV.CHANGES", "SINCE", &start];
+    let (now, keys) = position_and_keys(&client.call(&since).await);
+    assert_eq!(keys, "[a c b]");
+    let page = client.call(&[&since[..], &["LIMIT", "1"]].concat()).await;
+    let (next, keys) = position_and_keys(&page);
+    assert_eq!(keys, "[a]");
+    let rest = client.call(&["KV.CHANGES", "SINCE", &next]).await;
+    assert_eq!(rest, format!("[{now} [c b a]]"));
+    let only_c = client.call(&[&since[..], &["PREFIX", "c"]].concat()).await;
+    assert_eq!(only_c, format!("[{now} [c]]"));
+
+    // An index is not something that anybody changed.
+    other.expect(&["INDEX.CREATE", "t"], "1").await;
+    other.expect(&["SET", "j", r#"{"t":"x"}"#], "OK").await;
+    let vector = ["VADD", "s", "VALUES", "1", "1", "e"];
+    other.expect(&vector, "1").await;
+    let changed = client.call(&["KV.CHANGES", "SINCE", &now]).await;
+    let (now, keys) = position_and_keys(&changed);
+    assert!(
+        keys.starts_with("[j [s") && keys.contains("[s e]"),
+        "{keys}"
+    );
+
+    // Nothing comes, and then something does.
+    let started = std::time::Instant::now();
+    let wait = ["KV.CHANGES", "SINCE", &now, "PREFIX", "w"];
+    let nothing = [&wait[..], &["WAIT", "50"]].concat();
+    client.expect(&nothing, &format!("[{now} []]")).await;
+    assert!(started.elapsed().as_millis() >= 50);
+    let long = command(&[&wait[..], &["wait", "3600000"]].concat());
+    client.send(&(long + &command(&["PING"]))).await;
+    other.expect(&["SET", "x", "1"], "OK").await;
+    other.expect(&["SET", "w1", "1"], "OK").await;
+    assert!(client.read().await.ends_with(" [w1]]"));
+    assert_eq!(client.read().await, "PONG");
+
+    for refused in [
+        &["KV.CHANGES", "SINCE"][..],
+        &["KV.CHANGES", "SINCE", "1"],
+        &["KV.CHANGES", "SINCE", &now, "WAIT", "3600001"],
+        &["KV.CHANGES", "SINCE", &now, "WAIT", "-1"],
+        &["KV.CHANGES", "LIMIT", "0"],
+        &["KV.CHANGES", "BLOCK", "1"],
+    ] {
+        client.expect_error(refused, "ERR").await;
+    }
+    client
+        .expect_error(&["KV.CHANGES", "SINCE", "0123-1"], "OLDPOSITION")
+        .await;
+    client.expect(&["MULTI"], "OK").await;
+    client.expect_error(&["KV.CHANGES"], "ERR").await;
+}
+
+#[tokio::test]
+async fn each_branch_tells_its_own_changes() {
+    let server = Server::start(None).await;
+    let mut main = server.connect().await;
+    let mut agent = server.connect().await;
+    let mut listener = server.connect().await;
+    let (before, _) = position_and_keys(&main.call(&["KV.CHANGES"]).await);
+    main.expect(&["BRANCH.CREATE", "try"], "OK").await;
+    agent.expect(&["BRANCH.USE", "try"], "OK").await;
+    // Nobody could tell what the branch looked like then.
+    let since_before = ["KV.CHANGES", "SINCE", &before];
+    agent.expect_error(&since_before, "OLDPOSITION").await;
+    let (start, _) = position_and_keys(&agent.call(&["KV.CHANGES"]).await);
+
+    listener
+        .send(&command(&["KV.CHANGES", "SINCE", &start, "WAIT", "60000"]))
+        .await;
+    agent.expect(&["MSET", "a", "1", "b", "1"], "OK").await;
+    main.expect(&["BRANCH.MERGE", "try"], "[MERGED 2]").await;
+    let heard = listener.read().await;
+    assert!(heard.ends_with(" [a b]]"), "{heard}");
+    let (now, keys) = position_and_keys(&agent.call(&["KV.CHANGES", "SINCE", &start]).await);
+    assert_eq!(keys, "[a b]");
+
+    // Everything can be different after a refresh, and nothing is left after a drop.
+    let wait = command(&["KV.CHANGES", "SINCE", &now, "WAIT", "60000"]);
+    agent.send(&wait).await;
+    main.expect(&["BRANCH.REFRESH", "try"], "[REFRESHED 0]")
+        .await;
+    assert!(agent.read().await.starts_with("-OLDPOSITION"));
+    let (now, _) = position_and_keys(&agent.call(&["KV.CHANGES"]).await);
+    let wait = command(&["KV.CHANGES", "SINCE", &now, "WAIT", "60000"]);
+    agent.send(&wait).await;
+    main.expect(&["BRANCH.DROP", "try"], "OK").await;
+    assert!(agent.read().await.starts_with("-NOBRANCH"));
+    agent.expect_error(&["KV.CHANGES"], "NOBRANCH").await;
+}

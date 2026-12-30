@@ -301,6 +301,8 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                 biased;
                 reply = self.session.run(name, task) => return reply,
                 () = self.stream.left() => self.left = true,
+                // Nobody has to wait for changes that may never come.
+                _ = self.stop.wait_for(|stop| *stop), if name == "KV.CHANGES" => {}
             }
         }
         self.session.skip(name);
@@ -458,6 +460,7 @@ mod tests {
                 transactions: Semaphore::new(1000),
                 arriving: Semaphore::new(100_000),
                 searches: crate::resp::Searches::new(),
+                longest_wait: LONG,
             });
             Server {
                 shared,
@@ -617,6 +620,61 @@ mod tests {
             }
             assert!(rest(&mut client).await.contains("too long to send a token"));
             assert_eq!(server.shared.transactions.available_permits(), 1000);
+        }
+    }
+
+    /// Asks for a position, and then for changes that don't come.
+    async fn wait_for_changes(client: &mut DuplexStream) {
+        let answer = call(client, "*1\r\n$10\r\nKV.CHANGES\r\n").await;
+        let position = answer.split("\r\n").nth(2).unwrap();
+        let since = format!("$5\r\nSINCE\r\n${}\r\n{position}\r\n", position.len());
+        let wait = format!("*5\r\n$10\r\nKV.CHANGES\r\n{since}$4\r\nWAIT\r\n$5\r\n60000\r\n");
+        send(client, &wait).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    #[tokio::test]
+    async fn waiting_for_changes_holds_up_nothing() {
+        // There is room for a single request.
+        let server = Server::new(None, LONG);
+        let mut clients = [server.connect(), server.connect()];
+        for client in &mut clients {
+            wait_for_changes(client).await;
+        }
+        let mut other = server.connect();
+        assert_eq!(call(&mut other, &set(1)).await, "+OK\r\n");
+        for client in &mut clients {
+            assert!(call(client, "").await.contains("$1\r\na\r\n"));
+            wait_for_changes(client).await;
+        }
+        server.stop.send_replace(true);
+        for client in &mut clients {
+            assert!(rest(client).await.starts_with("-CLOSED"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_revoked_token_hears_of_no_more_changes() {
+        for change in [true, false] {
+            let server = Server::new(Some(ADMIN), if change { LONG } else { SHORT });
+            let (engine, access) = (&server.shared.engine, &server.shared.access);
+            let admin = crate::Caller::new(access, engine, Some(ADMIN.to_string())).unwrap();
+            let new = crate::auth::NewToken {
+                branch: "main".to_string(),
+                access: crate::Access::Read,
+                expires_in: None,
+            };
+            let (token, info) = admin.tokens().unwrap().create(new).await.unwrap();
+            let mut client = server.connect();
+            let auth = format!("*2\r\n$4\r\nAUTH\r\n${}\r\n{token}\r\n", token.len());
+            assert_eq!(call(&mut client, &auth).await, "+OK\r\n");
+            wait_for_changes(&mut client).await;
+            // This doesn't wait for the client either.
+            assert!(admin.tokens().unwrap().revoke(info.id).await.unwrap());
+            if change {
+                engine.put("a".parse().unwrap(), "1".into()).await.unwrap();
+            }
+            assert!(call(&mut client, "").await.starts_with("-NOAUTH"));
         }
     }
 

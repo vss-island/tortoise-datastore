@@ -69,6 +69,7 @@ Any other command or option is an error, never ignored. Keys must be UTF-8 text 
 | `KV.DEL key [IFVERSION version]` | 1, or 0 if there was no such key. Null if it has another version. |
 | `KV.UPDATE [IFVERSION key version \| IFMISSING key \| IFEXISTS key ...] SET key value \| DEL key ...` | Makes all changes, or none if a condition doesn't hold. `UPDATED` and the new version of each changed key in order, or `REFUSED` and the keys that are in the way with their versions. |
 | `KV.SCAN [PREFIX text] [START key] [END key] [WHERE field value] [LIMIT count]` | The key to pass as `START` for the next page, which is null on the last one, and a list of keys with their values and versions, in key order. `WHERE` only lists some of them, see [below](#find-keys-by-what-is-in-their-values). |
+| `KV.CHANGES [SINCE position] [PREFIX text] [LIMIT count] [WAIT milliseconds]` | A position, and the keys that [changed](#hear-about-changes) since the one you pass. |
 | `INDEX.CREATE field [PREFIX text]` | Makes a [stored index](#find-keys-by-what-is-in-their-values) of that field, for keys that start with the text. 1 once it has all values, or 0 if there is such an index already. |
 | `INDEX.LIST` | The field and prefix of each index of the branch, and whether it is `READY`, `BUILDING` or `DROPPING`. |
 | `INDEX.DROP field [PREFIX text]` | 1 once the index is gone, or 0 if there was none. |
@@ -113,6 +114,41 @@ Every write then also saves what it changes in the index, and `KV.SCAN` uses it 
 
 The text must be the same, with the same case. Whole numbers, `true` and `false` match as they are written in JSON, such as `WHERE size 12`. Other numbers, `null` and what is inside of nested objects or lists never match. A scan can have one `WHERE`.
 
+### Hear about changes
+
+An agent that works with others can wait for them, and doesn't have to read the same keys again and again. `KV.CHANGES` returns a position. With `SINCE` and that position, it returns the keys of the branch in use that were set or deleted after it, and a new position to go on from. With `WAIT`, it answers as soon as there is such a key, and with an empty list if none comes in that time, which can be up to an hour:
+
+```python
+import redis
+
+store = redis.from_url("redis://127.0.0.1:8089", decode_responses=True)
+
+def follow(prefix):
+    """Yields what each key with this prefix is now, and again whenever that changes."""
+    position = None
+    while True:
+        if position is None:
+            position, _ = store.execute_command("KV.CHANGES")
+            start = ""
+            while start is not None:
+                start, page = store.execute_command("KV.SCAN", "PREFIX", prefix, "START", start)
+                yield from ((key, value) for key, value, _ in page)
+        try:
+            position, keys = store.execute_command(
+                "KV.CHANGES", "SINCE", position, "PREFIX", prefix, "WAIT", 60_000)
+        except redis.ResponseError as error:
+            if not str(error).startswith("OLDPOSITION"):
+                raise
+            position = None
+            continue
+        if keys:
+            yield from zip(keys, store.mget(keys))
+```
+
+First get a position and then read, as above, and you miss nothing, also if the connection breaks in between. A key that changed several times is listed once, and you can hear about a change that you have already seen. `LIMIT` works as in `KV.SCAN`, and the position is then that of the last key in the answer. Merging a branch counts as changing the keys in its parent. A vector is listed as its set and its element, but not if there is a `PREFIX`.
+
+The server keeps the latest changes in memory, up to 16 MB for all branches together, and from the first `KV.CHANGES` on. If it can't tell what changed, the answer is the error `OLDPOSITION`: after a restart or on another server, if there were too many changes since, or if the branch was made or refreshed since. Then get a new position and read again. A waiting client needs a connection, but doesn't count towards [the limit for requests](#overload).
+
 ### Errors
 
 Errors start with a word that programs can check:
@@ -121,6 +157,7 @@ Errors start with a word that programs can check:
 | --- | --- |
 | `ERR` | The command can't work as it was sent. |
 | `NOAUTH`, `WRONGPASS`, `NOPERM` | There is no valid token, the one sent isn't valid, or it doesn't allow that. |
+| `OLDPOSITION` | The server doesn't know everything that [changed](#hear-about-changes) since then. |
 | `NOBRANCH`, `BRANCHEXISTS`, `NOPARENT` | There is no such branch, there already is one, or the branch it was made from is gone. |
 | `EXECABORT` | A command in the transaction was refused, so nothing was changed. |
 | `BUSY` | The server has too much to do. Nothing was changed, so try again later. |

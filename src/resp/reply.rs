@@ -73,6 +73,7 @@ impl From<DatastoreError> for Failure {
             DatastoreError::NoBranch(_) => "NOBRANCH",
             DatastoreError::BranchExists(_) => "BRANCHEXISTS",
             DatastoreError::NoParent(_) => "NOPARENT",
+            DatastoreError::OldPosition => "OLDPOSITION",
             DatastoreError::BackupRunning => "BUSY",
             DatastoreError::Follower => "READONLY",
             DatastoreError::MainBranch
@@ -80,6 +81,7 @@ impl From<DatastoreError> for Failure {
             | DatastoreError::KeyLength
             | DatastoreError::ReservedKey
             | DatastoreError::InvalidVersion
+            | DatastoreError::InvalidPosition
             | DatastoreError::InvalidVector
             | DatastoreError::InvalidAttributes
             | DatastoreError::InvalidFilter(_)
