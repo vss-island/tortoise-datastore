@@ -16,13 +16,22 @@ const ROUND_VARIABLE: &str = "TORTOISE_CRASH_TEST_ROUND";
 const ROUNDS: usize = 10;
 const WRITERS: usize = 32;
 
+/// Writes data files often enough for the short time that there is.
+fn open(dir: impl AsRef<Path>) -> LsmEngine {
+    let options = Options {
+        max_recent_in_main: 1000,
+        ..Options::default()
+    };
+    LsmEngine::open_with(dir.as_ref(), options).unwrap()
+}
+
 /// Not a test by itself: `confirmed_writes_survive_a_kill` runs it in a new process.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "runs as the child process of the crash test"]
 async fn crash_test_writer() {
     let dir = std::env::var(DIR_VARIABLE).expect("started by the crash test");
     let round = std::env::var(ROUND_VARIABLE).unwrap();
-    let engine = LsmEngine::open(dir).unwrap();
+    let engine = open(dir);
     let writers: Vec<_> = (0..WRITERS)
         .map(|writer| {
             let engine = engine.clone();
@@ -99,12 +108,12 @@ async fn confirmed_writes_survive_a_kill() {
         let keys = write_until_killed("crash_test_writer", dir.path(), round, run_for, 600);
         assert!(!keys.is_empty(), "round {} confirmed nothing", round);
 
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path());
         assert_eq!(count_lost(&engine, &keys).await, 0, "round {}", round);
         confirmed.extend(keys);
     }
     // Later rounds merged data files, which must not lose earlier writes.
-    let engine = LsmEngine::open(dir.path()).unwrap();
+    let engine = open(dir.path());
     assert_eq!(count_lost(&engine, &confirmed).await, 0);
     // Enough to have crossed many flushes, or the test proves little.
     assert!(confirmed.len() > 5000, "only {} writes", confirmed.len());
@@ -117,6 +126,7 @@ const KEYS_PER_BRANCH: usize = 5;
 fn open_small(dir: impl AsRef<Path>) -> LsmEngine {
     let options = Options {
         max_recent_records: 50,
+        max_recent_in_main: 50,
         max_recent_bytes: 1024 * 1024,
         max_log_growth: 20_000,
         max_open_files: 4,

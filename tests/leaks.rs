@@ -69,6 +69,7 @@ async fn assert_back_to(before: Usage, what: &str) {
 fn options() -> Options {
     Options {
         max_recent_records: 50,
+        max_recent_in_main: 50,
         max_log_growth: 20_000,
         max_quick_merge: 20,
         ..Options::default()

@@ -1,12 +1,16 @@
 use std::ops::Bound;
-use tortoise_datastore::LsmEngine;
+use tortoise_datastore::{LsmEngine, Options};
 
 #[actix_web::test]
 async fn deletes_hold_across_flush_and_restart() {
     let dir = tempfile::tempdir().unwrap();
 
+    let options = Options {
+        max_recent_in_main: 1000,
+        ..Options::default()
+    };
     let key = |i: usize| format!("k{:04}", i);
-    let engine = LsmEngine::open(dir.path()).unwrap();
+    let engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
     for i in 0..1500 {
         engine
             .put(key(i).try_into().unwrap(), "v".into())
@@ -23,7 +27,7 @@ async fn deletes_hold_across_flush_and_restart() {
     }
     check(&engine, 10).await;
     drop(engine);
-    let engine = LsmEngine::open(dir.path()).unwrap();
+    let engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
     check(&engine, 10).await;
 
     // Push the delete markers into a data file of their own.
@@ -35,7 +39,7 @@ async fn deletes_hold_across_flush_and_restart() {
     }
     assert!(dir.path().join("sst/2.sst").exists());
     drop(engine);
-    let engine = LsmEngine::open(dir.path()).unwrap();
+    let engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
     check(&engine, 10).await;
 }
 

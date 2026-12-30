@@ -519,6 +519,7 @@ pub mod tests {
         for round in 0..30 {
             let options = Options {
                 max_recent_records: 100,
+                max_recent_in_main: 100,
                 max_quick_merge: if round % 2 == 0 { 0 } else { 1000 },
                 ..Options::default()
             };
@@ -592,7 +593,7 @@ pub mod tests {
         for refresh in [false, true] {
             for policy in [OnConflict::UseBranch, OnConflict::UseParent] {
                 let dir = tempfile::tempdir().unwrap();
-                let engine = LsmEngine::open(dir.path()).unwrap();
+                let engine = crate::datastore::lsm::tests::open(dir.path()).unwrap();
                 let main = engine.main();
                 put(&main, "k", r#"{"t":"a"}"#).await;
                 put(&main, "l", r#"{"t":["a","b"]}"#).await;
@@ -630,7 +631,7 @@ pub mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_index_misses_nothing_that_is_written_while_it_is_built() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = crate::datastore::lsm::tests::open(dir.path()).unwrap();
         let main = engine.main();
         for i in 0..3000 {
             put(&main, &format!("k{i:04}"), r#"{"t":["a","b"]}"#).await;
@@ -672,7 +673,7 @@ pub mod tests {
     #[tokio::test]
     async fn an_interrupted_build_or_drop_can_be_done_again() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = crate::datastore::lsm::tests::open(dir.path()).unwrap();
         let main = engine.main();
         for i in 0..2500 {
             put(&main, &format!("k{i:04}"), r#"{"t":"a"}"#).await;

@@ -14,6 +14,7 @@ use crate::Result;
 
 const SMALL: Options = Options {
     max_recent_records: 5,
+    max_recent_in_main: 15,
     max_recent_bytes: 2_000,
     max_recent_memory: 3_000,
     max_log_growth: 3_000,

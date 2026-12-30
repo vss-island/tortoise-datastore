@@ -715,6 +715,7 @@ async fn random_changes(
     let mut rng = StdRng::seed_from_u64(seed);
     let options = Options {
         max_recent_records: 20,
+        max_recent_in_main: 20,
         max_recent_bytes: 4_000,
         max_recent_memory,
         max_log_growth: 20_000,
@@ -827,6 +828,7 @@ async fn finds_the_best_among_many_similar_vectors() {
 async fn find_among_similar_vectors(distance: Distance) {
     let options = Options {
         max_recent_records: 700,
+        max_recent_in_main: 700,
         ..Options::default()
     };
     let dir = tempfile::tempdir().unwrap();
@@ -901,6 +903,7 @@ async fn compares_very_long_and_short_vectors() {
         let dir = tempfile::tempdir().unwrap();
         let options = Options {
             max_recent_records: 8,
+            max_recent_in_main: 8,
             ..Options::default()
         };
         let engine = LsmEngine::open_with(dir.path(), options).unwrap();
@@ -958,6 +961,7 @@ async fn compares_very_long_and_short_vectors() {
 async fn many_better_but_outdated_vectors_take_no_places() {
     let options = Options {
         max_recent_records: 10,
+        max_recent_in_main: 10,
         ..Options::default()
     };
     let dir = tempfile::tempdir().unwrap();

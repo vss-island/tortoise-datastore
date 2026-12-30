@@ -52,8 +52,12 @@ const MAX_PLANS: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// A branch moves its recent records to a data file once it has added more than this.
+    /// A branch moves its recent records to a data file once it has added more than this. A vector
+    /// counts as 10.
     pub max_recent_records: usize,
+    /// The same for the main branch, unless another branch was made from it since. The lower it is,
+    /// the more often the same records are merged, and so written to disk again.
+    pub max_recent_in_main: usize,
     /// The same for the bytes written, because overwriting the same few keys adds none.
     pub max_recent_bytes: u64,
     /// Once the recent records of all branches take up more memory than this, some are moved to
@@ -91,6 +95,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             max_recent_records: 1000,
+            max_recent_in_main: 10_000,
             max_recent_bytes: 64 * 1024 * 1024,
             max_recent_memory: 256 * 1024 * 1024,
             max_log_growth: 4 * 1024 * 1024,
@@ -469,6 +474,7 @@ impl LsmEngine {
             saved_len: 0,
             due: BTreeSet::new(),
             flushing: None,
+            has_new_child: false,
             rewriting: None,
             flush_pause: 0,
             flushed_base: None,
@@ -1239,6 +1245,8 @@ struct Writer {
     /// Branches with enough recent records for a data file.
     due: BTreeSet<BranchId>,
     flushing: Option<Flushing>,
+    /// Whether a branch was made from main since its records were last written to a file.
+    has_new_child: bool,
     rewriting: Option<Rewriting>,
     /// How many more writes to wait for until a failed flush is tried again.
     flush_pause: usize,
@@ -1513,6 +1521,11 @@ impl Writer {
                 answer,
             } => {
                 let outcome = create(batch, name, &parent, expires_at);
+                if parent == BranchName::main() {
+                    self.has_new_child = true;
+                    // Checks whether it is due.
+                    batch.written.push(BranchId::MAIN);
+                }
                 batch.answer(answer, outcome);
             }
             Command::Expire { name, at, answer } => {
@@ -1760,9 +1773,23 @@ impl Writer {
         }
     }
 
+    /// The main branch is mostly the one that grows for long, so its records are worth more memory
+    /// until they are written to a file. There can be thousands of others.
+    fn max_records(&self, id: BranchId) -> usize {
+        match id {
+            BranchId::MAIN => self.options.max_recent_in_main,
+            _ => self.options.max_recent_records,
+        }
+    }
+
     /// Whether the branch has `times` as many recent records as it takes for a data file.
     fn is_due(&self, id: BranchId, times: u64) -> bool {
-        let max_records = self.options.max_recent_records * times as usize;
+        let mut max_records = self.max_records(id) * times as usize;
+        // Its children start with its recent records, and would keep them in memory and write them
+        // again. So those are better in a file soon, but no write has to wait for that.
+        if id == BranchId::MAIN && self.has_new_child && times == 1 {
+            max_records = self.options.max_recent_records;
+        }
         let max_bytes = self.options.max_recent_bytes * times;
         self.branches
             .by_id(id)
@@ -1772,7 +1799,7 @@ impl Writer {
     /// Whether a branch got too many records since its data file was started. How many the file
     /// takes doesn't matter, else all writes would wait after each large merge.
     fn has_outgrown(&self, flushing: &Flushing) -> bool {
-        let max_records = self.options.max_recent_records * MAX_OVERDUE as usize;
+        let max_records = self.max_records(flushing.branch) * MAX_OVERDUE as usize;
         let max_bytes = self.options.max_recent_bytes * MAX_OVERDUE;
         self.branches.by_id(flushing.branch).is_some_and(|branch| {
             let started = &flushing.state;
@@ -1930,6 +1957,7 @@ impl Writer {
             return self.flush_failed(id, e);
         }
         self.check_for_merges.insert(id);
+        self.has_new_child &= id != BranchId::MAIN;
         if self.is_due(id, 1) {
             self.due.insert(id);
         }
@@ -2389,6 +2417,7 @@ pub(super) mod tests {
 
     const RECOVER: Options = Options {
         max_recent_records: 1000,
+        max_recent_in_main: 1000,
         max_recent_bytes: 1024 * 1024,
         max_recent_memory: 1024 * 1024,
         max_log_growth: 1024 * 1024,
@@ -2408,6 +2437,15 @@ pub(super) mod tests {
         let letters = rand::distributions::Alphanumeric;
         let mut rng = rand::thread_rng();
         (0..len).map(|_| char::from(rng.sample(letters))).collect()
+    }
+
+    /// Like `LsmEngine::open`, but writes a data file after fewer records.
+    pub fn open(path: impl Into<PathBuf>) -> Result<LsmEngine> {
+        let options = Options {
+            max_recent_in_main: 1000,
+            ..Options::default()
+        };
+        LsmEngine::open_with(path, options)
     }
 
     async fn read(engine: &LsmEngine, key: &str) -> Option<String> {
@@ -2460,26 +2498,86 @@ pub(super) mod tests {
     #[tokio::test]
     async fn starts_in_an_empty_directory_and_survives_restarts() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         write_keys(&engine, 2500).await;
         assert_keys(&engine, 2500).await;
         drop(engine);
 
         assert!(dir.path().join("sst/2.sst").exists());
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         assert_keys(&engine, 2500).await;
+    }
+
+    #[tokio::test]
+    async fn main_writes_large_files_unless_they_would_cost_its_branches_or_searches() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options {
+            max_recent_records: 100,
+            max_recent_in_main: 1000,
+            ..Options::default()
+        };
+        let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+        let main = engine.main();
+        let files = async || {
+            engine.settle().await;
+            data_files(dir.path()).len()
+        };
+        write_keys(&engine, 500).await;
+        assert_eq!(files().await, 0);
+        // Else each branch would keep all of these in memory, and write them to a file of its own.
+        main.create_branch(named("b")).await.unwrap();
+        assert_eq!(files().await, 1);
+        write_keys(&engine, 500).await;
+        assert_eq!(files().await, 1);
+        main.create_branch(named("c")).await.unwrap();
+        assert_eq!(files().await, 2);
+        let branch = main.create_branch(named("d")).await.unwrap();
+        for i in 0..101 {
+            let key = to_key(format!("own{i}"));
+            branch.put(key, "v".into()).await.unwrap();
+        }
+        assert_eq!(files().await, 3);
+    }
+
+    /// Searches go through all vectors that are in no file.
+    #[tokio::test]
+    async fn vectors_fill_a_file_sooner_than_other_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options {
+            max_recent_in_main: 1000,
+            ..Options::default()
+        };
+        let mut engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
+        let shape = vectors::Shape {
+            dimensions: 1,
+            distance: vectors::Distance::Cosine,
+        };
+        let set = VectorSet::new("s".parse().unwrap(), Definition::next(None, shape)).unwrap();
+        for i in 0..101 {
+            engine.settle().await;
+            assert_eq!(data_files(dir.path()).len(), 0, "{i}");
+            if i == 50 {
+                // What the log brings back counts the same.
+                drop(engine);
+                engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
+            }
+            let key = set.key(&format!("e{i}")).unwrap();
+            engine.main().put(key, "v".into()).await.unwrap();
+        }
+        engine.settle().await;
+        assert_eq!(data_files(dir.path()).len(), 1);
     }
 
     #[tokio::test]
     async fn restores_an_unsorted_log_with_repeated_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         for (key, value) in [("c", "1"), ("a", "1"), ("b", "1"), ("c", "2"), ("a", "2")] {
             engine.put(to_key(key), value.into()).await.unwrap();
         }
         drop(engine);
 
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         for (key, value) in [("a", "2"), ("b", "1"), ("c", "2")] {
             assert_eq!(read(&engine, key).await, Some(value.to_string()));
         }
@@ -2488,7 +2586,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn the_log_wins_over_data_files_on_equal_timestamps() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         write_keys(&engine, 1001).await;
         let stored = engine.get("k1".into()).await.unwrap().unwrap();
         drop(engine);
@@ -2501,7 +2599,7 @@ pub(super) mod tests {
         );
 
         assert!(dir.path().join("sst/1.sst").exists());
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         assert_eq!(read(&engine, "k1").await, Some("newer".to_string()));
     }
 
@@ -2510,7 +2608,7 @@ pub(super) mod tests {
     async fn knows_which_values_need_no_file() {
         let _in_use = crate::datastore::table::SHORTCUTS_IN_USE.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         let len = |engine: &LsmEngine, key: &str| {
             let snapshot = engine.main().snapshot().unwrap();
             let record = snapshot.get_quickly(key, 6)?;
@@ -2527,7 +2625,7 @@ pub(super) mod tests {
         engine.settle().await;
         // Writes look for the record before, which can bring blocks into memory.
         drop(engine);
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         assert_eq!(len(&engine, "k1"), None);
         assert_eq!(len(&engine, "none"), Some(0), "the filters rule it out");
         let stored = engine.get("k1".into()).await.unwrap().unwrap();
@@ -2547,7 +2645,7 @@ pub(super) mod tests {
                 ..stored.clone()
             },
         );
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         assert_eq!(len(&engine, "k1"), None);
         assert_eq!(engine.get("k1".into()).await.unwrap(), Some(stored));
         engine.put(to_key("k1"), "newest".into()).await.unwrap();
@@ -2579,10 +2677,10 @@ pub(super) mod tests {
         fs::write(dir.path().join("wal.log"), bare_lines(250..500)).unwrap();
 
         for _ in 0..2 {
-            let engine = LsmEngine::open(dir.path()).unwrap();
+            let engine = open(dir.path()).unwrap();
             assert_keys(&engine, 500).await;
         }
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         engine.main().create_branch(named("b")).await.unwrap();
         write_keys(&engine, 1500).await;
         assert!(engine
@@ -2592,7 +2690,7 @@ pub(super) mod tests {
             .unwrap()
             .is_none());
         drop(engine);
-        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
+        assert_keys(&open(dir.path()).unwrap(), 1500).await;
     }
 
     #[tokio::test]
@@ -2604,7 +2702,7 @@ pub(super) mod tests {
         let log = [line("newer", 5), line("newest", 5), line("old", 3)].concat();
         fs::write(dir.path().join("wal.log"), log).unwrap();
         for _ in 0..2 {
-            let engine = LsmEngine::open(dir.path()).unwrap();
+            let engine = open(dir.path()).unwrap();
             assert_eq!(read(&engine, "k").await.as_deref(), Some("newest"));
         }
     }
@@ -2615,7 +2713,7 @@ pub(super) mod tests {
     async fn versions_without_branches_can_not_open_the_store() {
         let dir = tempfile::tempdir().unwrap();
         for count in [0, 1500] {
-            let engine = LsmEngine::open(dir.path()).unwrap();
+            let engine = open(dir.path()).unwrap();
             write_keys(&engine, count).await;
             drop(engine);
             assert!(open_unbranched(&Folder::new(
@@ -2625,28 +2723,28 @@ pub(super) mod tests {
             ))
             .is_err());
         }
-        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
+        assert_keys(&open(dir.path()).unwrap(), 1500).await;
     }
 
     #[tokio::test]
     async fn refuses_data_files_without_a_log_and_a_folder_that_is_open() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         write_keys(&engine, 1500).await;
-        assert!(LsmEngine::open(dir.path()).is_err());
+        assert!(open(dir.path()).is_err());
         drop(engine);
         fs::rename(dir.path().join("wal.log"), dir.path().join("moved")).unwrap();
         for _ in 0..2 {
-            assert!(LsmEngine::open(dir.path()).is_err());
+            assert!(open(dir.path()).is_err());
         }
         fs::rename(dir.path().join("moved"), dir.path().join("wal.log")).unwrap();
-        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
+        assert_keys(&open(dir.path()).unwrap(), 1500).await;
     }
 
     #[tokio::test]
     async fn a_damaged_log_never_gets_data_files_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         write_keys(&engine, 1500).await;
         engine.settle().await;
         drop(engine);
@@ -2656,7 +2754,7 @@ pub(super) mod tests {
         let damaged = text.replace("{\"flush_older\"", "x\"flush_older\"");
         fs::write(&log, &damaged).unwrap();
         for _ in 0..2 {
-            assert!(LsmEngine::open(dir.path()).is_err());
+            assert!(open(dir.path()).is_err());
         }
         assert_eq!(fs::read_to_string(&log).unwrap(), damaged);
         assert!(dir.path().join("sst/1.sst").exists());
@@ -2666,13 +2764,14 @@ pub(super) mod tests {
         assert!(dir.path().join("sst/1.sst.unused").exists());
         drop(engine);
         // The log is in order again, so recovering is only needed once.
-        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 1500).await;
+        assert_keys(&open(dir.path()).unwrap(), 1500).await;
     }
 
     #[tokio::test]
     async fn damage_to_the_saved_state_costs_only_the_records_in_that_part() {
         let options = |recover| Options {
             max_recent_records: 1_000_000,
+            max_recent_in_main: 1_000_000,
             recover,
             ..Options::default()
         };
@@ -2817,7 +2916,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn recovers_the_rest_when_the_line_that_made_a_branch_is_damaged() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         write_keys(&engine, 10).await;
         let lost = engine.main().create_branch(named("lost")).await.unwrap();
         lost.put(to_key("x"), "y".into()).await.unwrap();
@@ -2830,7 +2929,7 @@ pub(super) mod tests {
         let log = dir.path().join("wal.log");
         let text = fs::read_to_string(&log).unwrap();
         fs::write(&log, text.replacen("{\"create\"", "x\"create\"", 1)).unwrap();
-        assert!(LsmEngine::open(dir.path()).is_err());
+        assert!(open(dir.path()).is_err());
 
         let engine = LsmEngine::open_with(dir.path(), RECOVER).unwrap();
         assert_keys(&engine, 10).await;
@@ -2838,7 +2937,7 @@ pub(super) mod tests {
         assert_eq!(names, [named("kept"), BranchName::main()]);
         assert_eq!(engine.expired(u64::MAX, 1), []);
         drop(engine);
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         assert!(engine.branches().iter().all(|b| b.expires_at.is_none()));
     }
 
@@ -2846,7 +2945,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn opens_a_log_with_branches_but_without_batches() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         write_keys(&engine, 1500).await;
         let branch = engine.main().create_branch(named("b")).await.unwrap();
         branch.put(to_key("only"), "here".into()).await.unwrap();
@@ -2860,7 +2959,7 @@ pub(super) mod tests {
         fs::write(&log, old.replacen("\"version\":3", "\"version\":1", 1)).unwrap();
 
         for _ in 0..2 {
-            let engine = LsmEngine::open(dir.path()).unwrap();
+            let engine = open(dir.path()).unwrap();
             assert_keys(&engine, 1500).await;
             let only = engine.branch(named("b")).get("only".into()).await.unwrap();
             assert_eq!(only.unwrap().value, Some("here".into()));
@@ -2872,19 +2971,19 @@ pub(super) mod tests {
     async fn keeps_confirmed_writes_when_data_files_cannot_be_written() {
         let dir = tempfile::tempdir().unwrap();
         let sst_dir = dir.path().join("sst");
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         fs::remove_dir_all(&sst_dir).unwrap();
         write_keys(&engine, 2500).await;
         assert_keys(&engine, 2500).await;
         drop(engine);
 
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         assert_keys(&engine, 2500).await;
         // Flushing works again once the folder is back.
         engine.put(to_key("one more"), "v".into()).await.unwrap();
         assert_keys(&engine, 2500).await;
         drop(engine);
-        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 2500).await;
+        assert_keys(&open(dir.path()).unwrap(), 2500).await;
         assert!(fs::read_dir(&sst_dir).unwrap().count() > 1);
     }
 
@@ -2894,17 +2993,17 @@ pub(super) mod tests {
     async fn a_refused_open_leaves_the_log_of_the_running_engine_alone() {
         let dir = tempfile::tempdir().unwrap();
         let wal_path = dir.path().join("wal.log");
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         write_keys(&engine, 10).await;
         let complete = fs::read(&wal_path).unwrap();
         fs::write(&wal_path, [&complete[..], b"{\"key\":\"ha"].concat()).unwrap();
 
-        assert!(LsmEngine::open(dir.path()).is_err());
+        assert!(open(dir.path()).is_err());
 
         fs::write(&wal_path, &complete).unwrap();
         engine.put(to_key("k10"), "10".into()).await.unwrap();
         drop(engine);
-        assert_keys(&LsmEngine::open(dir.path()).unwrap(), 11).await;
+        assert_keys(&open(dir.path()).unwrap(), 11).await;
     }
 
     #[tokio::test]
@@ -2931,7 +3030,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn shortens_a_long_log_without_waiting_for_a_write() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         for i in 0..2000 {
             engine.put(to_key("k"), i.to_string().into()).await.unwrap();
         }
@@ -2953,7 +3052,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn writes_and_deletes_win_over_a_timestamp_ahead_of_the_clock() {
         let dir = tempfile::tempdir().unwrap();
-        drop(LsmEngine::open(dir.path()).unwrap());
+        drop(open(dir.path()).unwrap());
         for key in ["deleted", "replaced"] {
             append_to_log(
                 dir.path(),
@@ -2964,14 +3063,14 @@ pub(super) mod tests {
                 },
             );
         }
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         assert!(engine.delete("deleted".into()).await.unwrap());
         engine.put(to_key("replaced"), "new".into()).await.unwrap();
         // Move the old records and what replaced them to disk, and read them from there.
         write_keys(&engine, 1001).await;
         drop(engine);
 
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         assert_eq!(read(&engine, "deleted").await, None);
         assert!(!engine.delete("deleted".into()).await.unwrap());
         assert_eq!(read(&engine, "replaced").await.as_deref(), Some("new"));
@@ -2982,6 +3081,7 @@ pub(super) mod tests {
 
     pub const SMALL: Options = Options {
         max_recent_records: 20,
+        max_recent_in_main: 40,
         max_recent_bytes: 2_000,
         max_recent_memory: 20_000,
         max_log_growth: 3_000,
@@ -3307,6 +3407,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().unwrap();
         const FEW: Options = Options {
             max_recent_records: 100,
+            max_recent_in_main: 100,
             max_recent_bytes: 1024 * 1024,
             max_recent_memory: 100_000,
             max_log_growth: 50_000,
@@ -3484,6 +3585,7 @@ pub(super) mod tests {
     async fn large_merges_lose_nothing_while_both_branches_change() {
         let options = Options {
             max_recent_records: 200,
+            max_recent_in_main: 200,
             max_quick_merge: 0,
             ..Options::default()
         };
@@ -3555,6 +3657,7 @@ pub(super) mod tests {
     async fn a_data_file_that_was_started_before_a_refresh_is_not_used() {
         let options = Options {
             max_recent_records: 20_000,
+            max_recent_in_main: 20_000,
             max_quick_merge: 1_000_000,
             ..Options::default()
         };
@@ -3584,7 +3687,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_refresh_waits_for_a_merge_into_the_same_branch() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         let main = engine.main();
         main.put(to_key("k"), "old".into()).await.unwrap();
         let child = main.create_branch(named("child")).await.unwrap();
@@ -3609,7 +3712,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_merge_waits_for_a_refresh_of_the_branch_it_goes_into() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         let main = engine.main();
         main.put(to_key("k"), "old".into()).await.unwrap();
         let child = main.create_branch(named("child")).await.unwrap();
@@ -3638,7 +3741,7 @@ pub(super) mod tests {
         // On a busy machine, the merge can be done before the write.
         for _ in 0..20 {
             let dir = tempfile::tempdir().unwrap();
-            let engine = LsmEngine::open(dir.path()).unwrap();
+            let engine = open(dir.path()).unwrap();
             let main = engine.main();
             main.put(to_key("k"), "old".into()).await.unwrap();
             let child = main.create_branch(named("child")).await.unwrap();
@@ -3672,6 +3775,7 @@ pub(super) mod tests {
         for max_quick_merge in [0, 100_000] {
             let options = Options {
                 max_recent_records: 100,
+                max_recent_in_main: 100,
                 max_quick_merge,
                 max_log_growth: 200_000,
                 ..Options::default()
@@ -3739,6 +3843,7 @@ pub(super) mod tests {
     async fn a_waiting_merge_never_merges_a_later_branch_of_the_same_name() {
         let options = Options {
             max_recent_records: 100_000,
+            max_recent_in_main: 100_000,
             max_quick_merge: 10,
             ..Options::default()
         };
@@ -3786,6 +3891,7 @@ pub(super) mod tests {
     async fn a_crash_at_any_point_leaves_the_state_before_or_after() {
         let tiny = Options {
             max_recent_records: 5,
+            max_recent_in_main: 5,
             ..SMALL
         };
         let mut replaced_logs = 0;
@@ -3897,7 +4003,7 @@ pub(super) mod tests {
             let running = done.load(SeqCst) < 8;
             let to = backups.path().join(format!("during{}", round));
             engine.backup(&to).await.unwrap();
-            let copy = LsmEngine::open(&to).unwrap();
+            let copy = open(&to).unwrap();
             for writer in 0..8 {
                 let prefix = format!("w{}-", writer);
                 let (from, end) = (prefix.clone(), format!("w{}.", writer));
@@ -3928,7 +4034,12 @@ pub(super) mod tests {
     async fn backups_share_only_files_with_the_same_content() {
         let dir = tempfile::tempdir().unwrap();
         let backups = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open_with(dir.path(), SMALL).unwrap();
+        // So that there are several files.
+        let options = Options {
+            max_recent_in_main: 20,
+            ..SMALL
+        };
+        let engine = LsmEngine::open_with(dir.path(), options).unwrap();
         write_keys(&engine, 200).await;
         engine.settle().await;
         let at = |name: &str| backups.path().join(name);
@@ -4050,6 +4161,7 @@ pub(super) mod tests {
     async fn keeps_what_is_written_while_a_data_file_is_made() {
         let options = Options {
             max_recent_records: 200,
+            max_recent_in_main: 200,
             max_log_growth: u64::MAX,
             ..Options::default()
         };
@@ -4106,6 +4218,7 @@ pub(super) mod tests {
         for refresh in [false, true] {
             let options = Options {
                 max_recent_records: 100,
+                max_recent_in_main: 100,
                 ..Options::default()
             };
             let dir = tempfile::tempdir().unwrap();
@@ -4135,6 +4248,7 @@ pub(super) mod tests {
         for compressible in [false, true] {
             let options = Options {
                 max_recent_records: 100,
+                max_recent_in_main: 100,
                 ..Options::default()
             };
             let dir = tempfile::tempdir().unwrap();
@@ -4182,6 +4296,7 @@ pub(super) mod tests {
     async fn files_that_are_not_worth_merging_are_checked_once() {
         let options = Options {
             max_recent_records: 100,
+            max_recent_in_main: 100,
             ..Options::default()
         };
         let dir = tempfile::tempdir().unwrap();
@@ -4241,6 +4356,7 @@ pub(super) mod tests {
     async fn small_changes_do_not_rewrite_large_values_that_stay() {
         let options = Options {
             max_recent_records: 100,
+            max_recent_in_main: 100,
             ..Options::default()
         };
         let dir = tempfile::tempdir().unwrap();
@@ -4288,6 +4404,7 @@ pub(super) mod tests {
             dir.path(),
             Options {
                 max_recent_records: 200,
+                max_recent_in_main: 200,
                 ..Options::default()
             },
         )
@@ -4316,7 +4433,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn keys_that_could_not_be_set_today_can_be_read_and_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        drop(LsmEngine::open(dir.path()).unwrap());
+        drop(open(dir.path()).unwrap());
         let old = [String::new(), "\0k".to_string(), "k".repeat(20_000)];
         for key in &old {
             assert!(key.parse::<Key>().is_err());
@@ -4349,7 +4466,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn commands_in_one_batch_see_each_other() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         let write = |branch: &str, value: Option<&str>| {
             let branch = engine.branch(named(branch));
             let change = value.map_or(Edit::Delete("k".into()), |value| set("k", value));
@@ -4390,7 +4507,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn updates_change_all_keys_or_none() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = open(dir.path()).unwrap();
         let branch = engine.main().create_branch(named("b")).await.unwrap();
         for branch in [engine.main(), branch] {
             branch.put(to_key("a"), "1".into()).await.unwrap();
@@ -4511,7 +4628,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn rejects_a_name_that_is_taken() {
         let dir = tempfile::tempdir().unwrap();
-        let main = LsmEngine::open(dir.path()).unwrap().main();
+        let main = open(dir.path()).unwrap().main();
         assert!(matches!(
             main.create_branch(named("main")).await,
             Err(DatastoreError::BranchExists(_))
