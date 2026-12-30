@@ -1521,7 +1521,7 @@ impl Writer {
                 answer,
             } => {
                 let outcome = create(batch, name, &parent, expires_at);
-                if parent == BranchName::main() {
+                if outcome.is_ok() && parent == BranchName::main() {
                     self.has_new_child = true;
                     // Checks whether it is due.
                     batch.written.push(BranchId::MAIN);
