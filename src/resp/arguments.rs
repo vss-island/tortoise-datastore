@@ -7,6 +7,7 @@ use crate::error::DatastoreError;
 use crate::limits::MAX_VALUE_LEN;
 use crate::{BranchName, Key, Value};
 
+#[derive(Clone)]
 pub struct Arguments {
     command: &'static str,
     rest: std::vec::IntoIter<Bytes>,

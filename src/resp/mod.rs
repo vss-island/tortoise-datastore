@@ -74,7 +74,8 @@ pub async fn converse(engine: LsmEngine, input: Vec<u8>) -> Vec<u8> {
         backups: None,
         transactions: Semaphore::new(MAX_TRANSACTION_BYTES),
         arriving: Semaphore::new(MAX_ARRIVING_BYTES),
-        searches: Searches::new(),
+        searches: Turns::new(),
+        comparisons: Turns::new(),
         // The stream of a fuzzer doesn't tell that the client has left.
         longest_wait: Duration::from_millis(1),
     };
@@ -99,8 +100,8 @@ pub async fn converse(engine: LsmEngine, input: Vec<u8>) -> Vec<u8> {
 const MAX_TRANSACTION_BYTES: usize = 128 * 1024 * 1024;
 /// The same for all large commands that are arriving or being answered.
 const MAX_ARRIVING_BYTES: usize = 256 * 1024 * 1024;
-/// Searches that are running or waiting.
-const MAX_SEARCHES_PER_CORE: usize = 64;
+/// Searches that are running or waiting, and the same for comparing branches.
+const MAX_WAITING_PER_CORE: usize = 64;
 const TLS_TIMEOUT: Duration = Duration::from_secs(10);
 /// A client that has been silent for this long is asked whether it is still there, so that the
 /// connections of machines that vanished don't stay open.
@@ -128,24 +129,26 @@ struct Shared {
     /// One permit for each byte, like `arriving`.
     transactions: Semaphore,
     arriving: Semaphore,
-    searches: Searches,
+    searches: Turns,
+    comparisons: Turns,
     /// For changes. Clients that ask for longer get an answer earlier.
     longest_wait: Duration,
 }
 
-/// Going through a whole set of vectors keeps a processor core busy. So only as many do so at
-/// once as there are cores, and the others wait, but not too many.
-struct Searches {
+/// Going through a whole set of vectors, or everything that a branch changed, keeps a processor
+/// core busy, and the latter also takes memory. So only as many do so at once as there are cores, and
+/// the others wait, but not too many.
+struct Turns {
     running: Semaphore,
     accepted: Semaphore,
 }
 
-impl Searches {
-    fn new() -> Searches {
+impl Turns {
+    fn new() -> Turns {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        Searches {
+        Turns {
             running: Semaphore::new(cores),
-            accepted: Semaphore::new(cores * MAX_SEARCHES_PER_CORE),
+            accepted: Semaphore::new(cores * MAX_WAITING_PER_CORE),
         }
     }
 
@@ -202,7 +205,8 @@ impl RespServer {
             backups: store.backups,
             transactions: Semaphore::new(MAX_TRANSACTION_BYTES),
             arriving: Semaphore::new(MAX_ARRIVING_BYTES),
-            searches: Searches::new(),
+            searches: Turns::new(),
+            comparisons: Turns::new(),
             longest_wait: session::MAX_WAIT,
         });
         let mut clients = JoinSet::new();
