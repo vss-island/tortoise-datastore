@@ -24,13 +24,15 @@ use tracing::{error, info, warn};
 use super::disk as fs;
 use super::folder::Folder;
 use super::ids::{self, FileId};
-use super::table::{sync_dir, takes_shortcuts, Table, TableBuilder, TableIter};
+use super::table::{sync_dir, takes_shortcuts, Table, TableBuilder, TableIter, Walk};
 use super::Record;
 use crate::error::DatastoreError;
 use crate::Result;
 
 /// How many neighbouring files are merged at once, at least.
 const MERGE_WIDTH: usize = 4;
+/// And at most. More than that only wait if writes were faster than merging for a while.
+const MAX_MERGE_WIDTH: usize = 64;
 /// Above this many files in a branch, a merge may also combine files that other branches
 /// share with files that they don't. That costs disk space but keeps reads fast.
 const MAX_SPLIT_FILES: usize = 16;
@@ -188,12 +190,15 @@ pub fn is_stale(files: &[Arc<DataFile>], newer: usize) -> Result<bool> {
 /// The largest file of a run may be no larger than the others together. So a record moves to
 /// a file of at least twice the size each time it is rewritten. This bounds both how often
 /// that happens and how much space is taken up by old files that some branch still needs.
+///
+/// Of all such runs, it is the one with the smallest files. If more files of that size wait next
+/// to it, they are included, or it would take many merges to catch up with them.
 pub fn pick_merge(sizes: &[u64], split: &[bool]) -> Option<Range<usize>> {
     let pick = |across_splits: bool| {
         let mut best: Option<(f64, Range<usize>)> = None;
         for start in 0..sizes.len() {
             let (mut total, mut largest) = (0, 0);
-            for end in start..sizes.len() {
+            for end in start..sizes.len().min(start + MAX_MERGE_WIDTH) {
                 if end > start && split[end - 1] && !across_splits {
                     break;
                 }
@@ -209,9 +214,45 @@ pub fn pick_merge(sizes: &[u64], split: &[bool]) -> Option<Range<usize>> {
                 }
             }
         }
-        best.map(|(_, run)| run)
+        let (_, mut run) = best?;
+        let largest = sizes[run.clone()].iter().max().copied()?;
+        while run.end < sizes.len()
+            && run.len() < MAX_MERGE_WIDTH
+            && sizes[run.end] <= largest
+            && (across_splits || !split[run.end - 1])
+        {
+            run.end += 1;
+        }
+        Some(run)
     };
     pick(false).or_else(|| (sizes.len() > MAX_SPLIT_FILES).then(|| pick(true))?)
+}
+
+/// What a data file is called until it is complete.
+pub fn temporary_name(id: FileId) -> String {
+    format!("{}.sst.tmp", id)
+}
+
+/// The smallest key first and, for equal keys, the winning copy first.
+fn compare_next(files: &[Walk], a: usize, b: usize) -> Ordering {
+    (files[a].key().cmp(files[b].key()))
+        .then_with(|| files[b].timestamp().cmp(&files[a].timestamp()))
+        .then_with(|| b.cmp(&a))
+}
+
+/// Goes to the next record of the file at this place in the order, and moves the file to where it
+/// belongs then. All other files are in order.
+fn advance(files: &mut [Walk], order: &mut Vec<usize>, place: usize) -> Result<()> {
+    let file = order[place];
+    files[file].advance()?;
+    if files[file].is_done() {
+        order.remove(place);
+        return Ok(());
+    }
+    let after = &order[place + 1..];
+    let moved = after.partition_point(|other| compare_next(files, *other, file).is_lt());
+    order[place..=place + moved].rotate_left(1);
+    Ok(())
 }
 
 /// Merges neighbouring files into a new one. Returns `None` if `stop` was set meanwhile.
@@ -222,17 +263,32 @@ pub fn merge_files(
     drop_deleted: bool,
     stop: &AtomicBool,
 ) -> Result<Option<DataFile>> {
-    let temporary = folder.path.join(format!("{}.sst.tmp", id));
+    let temporary = folder.path.join(temporary_name(id));
     let expected = inputs.iter().map(|file| file.table().count()).sum();
     let mut builder = TableBuilder::create(temporary, expected)?;
-    for record in Scan::new(inputs, Bound::Unbounded, Bound::Unbounded) {
+    let mut files = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        files.push(input.table().walk()?);
+    }
+    // By their next record, so the next one of all is in the first file. This does the same as
+    // `Scan`, but several times faster.
+    let mut order: Vec<usize> = (0..files.len())
+        .filter(|file| !files[*file].is_done())
+        .collect();
+    order.sort_by(|a, b| compare_next(&files, *a, *b));
+    while let Some(&first) = order.first() {
         if stop.load(SeqCst) {
             return Ok(None);
         }
-        let record = record?;
-        if !(drop_deleted && record.is_deleted()) {
-            builder.add(&record)?;
+        // Older copies of the same key.
+        while (order.get(1)).is_some_and(|second| files[*second].key() == files[first].key()) {
+            advance(&mut files, &mut order, 1)?;
         }
+        let record = files[first].record()?;
+        if !(drop_deleted && record.value.is_none()) {
+            builder.add_borrowed(record)?;
+        }
+        advance(&mut files, &mut order, 0)?;
     }
     let merged = builder.finish(id, &folder.path_of(id), &folder.open_files)?;
     info!(
@@ -438,7 +494,7 @@ pub fn write_table<'a>(
     records: impl IntoIterator<Item = &'a Record, IntoIter: ExactSizeIterator>,
 ) -> Result<Table> {
     let records = records.into_iter();
-    let temporary = folder.path.join(format!("{}.sst.tmp", id));
+    let temporary = folder.path.join(temporary_name(id));
     let mut builder = TableBuilder::create(temporary, records.len() as u64)?;
     for record in records {
         builder.add(record)?;
@@ -766,6 +822,27 @@ mod tests {
         assert_eq!(pick_merge(&[1, 1, 1, 1, 1, 1], &split), Some(2..6));
         // Too many files for fast reads.
         assert!(pick_merge(&[1; 17], &[true; 16]).is_some());
+    }
+
+    #[test]
+    fn catches_up_with_many_waiting_files_in_few_merges() {
+        let split = [false; 1000];
+        assert_eq!(pick_merge(&[1; 10], &split), Some(0..10));
+        assert_eq!(pick_merge(&[1; 1000], &split), Some(0..MAX_MERGE_WIDTH));
+        // Not with a larger file, or one that another branch doesn't have.
+        assert_eq!(pick_merge(&[1, 1, 1, 1, 1, 9, 1], &split), Some(0..5));
+        let mut split = split;
+        split[5] = true;
+        assert_eq!(pick_merge(&[1; 10], &split), Some(0..6));
+
+        let mut sizes = vec![1; 10_000];
+        let mut merges = 0;
+        while let Some(run) = pick_merge(&sizes, &vec![false; sizes.len()]) {
+            let total = sizes[run.clone()].iter().sum();
+            sizes.splice(run, [total]);
+            merges += 1;
+        }
+        assert!(merges < 200, "{merges} merges");
     }
 
     #[test]
