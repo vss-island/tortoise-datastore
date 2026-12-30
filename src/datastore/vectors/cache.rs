@@ -3,6 +3,7 @@
 //! Data files never change and branches share them, so a part serves all branches.
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::code::{self, code_len, Fit};
 use super::vector::{add_direction, add_numbers, split, NUMBER_LEN};
+use super::words::PartWords;
 use super::Distance;
 use crate::datastore::ids::FileId;
 use crate::datastore::{Record, Value};
@@ -191,14 +193,23 @@ impl Part {
 
     /// The entries whose keys start with `prefix`.
     pub fn entries_with(&self, prefix: &str) -> &[Entry] {
+        &self.entries[self.places_with(prefix)]
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Where the entries are whose keys start with `prefix`.
+    pub fn places_with(&self, prefix: &str) -> Range<usize> {
         // Mostly it is all of them, which is quicker to find out than where they start and end.
         let has_prefix = |entry: Option<&Entry>| entry.is_some_and(|e| e.key.starts_with(prefix));
         if has_prefix(self.entries.first()) && has_prefix(self.entries.last()) {
-            return &self.entries;
+            return 0..self.entries.len();
         }
         let start = self.entries.partition_point(|entry| *entry.key < *prefix);
         let rest = &self.entries[start..];
-        &rest[..rest.partition_point(|entry| entry.key.starts_with(prefix))]
+        start..start + rest.partition_point(|entry| entry.key.starts_with(prefix))
     }
 
     pub fn timestamp(&self, key: &str) -> Option<u128> {
@@ -209,6 +220,9 @@ impl Part {
 
 /// The number of a data file and of a part in it.
 pub type PartId = (FileId, u64);
+
+/// A part, and the attribute whose words were counted.
+type WordsId = (PartId, Arc<str>);
 
 /// Lets searches do something one at a time, in the order in which they came. With a lock, the one
 /// that just had it would mostly get it again.
@@ -284,10 +298,16 @@ impl Drop for Cores<'_> {
 struct Cached {
     /// With the time of the last use.
     parts: HashMap<PartId, (Arc<Part>, Instant)>,
+    words: HashMap<WordsId, (Arc<PartWords>, Instant)>,
+    /// Of both.
     bytes: usize,
     /// There was no room for a part, and none has been made since.
     is_full: bool,
     last_sweep: Option<Instant>,
+}
+
+fn words_bytes(field: &str, words: &PartWords) -> usize {
+    size_of::<WordsId>() + field.len() + words.bytes()
 }
 
 impl Cached {
@@ -298,7 +318,7 @@ impl Cached {
     }
 
     fn remove_if(&mut self, remove: impl Fn(&PartId, Instant) -> bool) {
-        let count = self.parts.len();
+        let count = self.parts.len() + self.words.len();
         let bytes = &mut self.bytes;
         self.parts.retain(|id, (part, used)| {
             let keep = !remove(id, *used);
@@ -307,7 +327,14 @@ impl Cached {
             }
             keep
         });
-        if self.parts.len() < count {
+        self.words.retain(|(id, field), (words, used)| {
+            let keep = !remove(id, *used);
+            if !keep {
+                *bytes -= words_bytes(field, words);
+            }
+            keep
+        });
+        if self.parts.len() + self.words.len() < count {
             self.is_full = false;
         }
     }
@@ -428,10 +455,43 @@ impl PartCache {
         Ok(part)
     }
 
+    /// The words in one attribute of a part, which `count` finds if they aren't in memory. `None`
+    /// if there is no room for them, or if they can't be kept in this way.
+    pub fn words(
+        &self,
+        id: PartId,
+        field: &Arc<str>,
+        count: impl FnOnce() -> Option<PartWords>,
+    ) -> Option<Arc<PartWords>> {
+        let id = (id, field.clone());
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some((words, used)) = state.words.get_mut(&id) {
+                *used = Instant::now();
+                return Some(words.clone());
+            }
+            if !state.make_room() {
+                return None;
+            }
+        }
+        // Not under the lock, so that other searches can go on meanwhile.
+        let words = Arc::new(count()?);
+        let mut state = self.state.lock().unwrap();
+        let bytes = state.bytes + words_bytes(field, &words);
+        if bytes > self.max_bytes {
+            state.is_full = true;
+        } else if !state.words.contains_key(&id) {
+            // Else another search has counted the same words meanwhile.
+            state.bytes = bytes;
+            state.words.insert(id, (words.clone(), Instant::now()));
+        }
+        Some(words)
+    }
+
     /// Forgets a file that nothing uses any more.
     pub fn forget(&self, file: FileId) {
         let mut state = self.state.lock().unwrap();
-        if !state.parts.is_empty() {
+        if !state.parts.is_empty() || !state.words.is_empty() {
             state.remove_if(|(id, _), _| *id == file);
         }
     }

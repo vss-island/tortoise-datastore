@@ -201,16 +201,15 @@ impl Snapshot {
         vectors::search(&self.data.state.sources(), set, query, stop)
     }
 
-    /// The elements that fit the words in the query best, best first. Like `nearest`, this goes
-    /// through the whole set.
+    /// The elements that fit the words in the query best, best first, without their attributes.
+    /// Like `nearest`, this goes through the whole set.
     pub fn mentions(
         &self,
         set: &VectorSet,
         query: &Mentions,
         stop: &AtomicBool,
     ) -> Result<Vec<Hit>> {
-        let get = |key: &str| self.get(key);
-        vectors::search_words(&self.data.state.sources(), set, query, get, stop)
+        vectors::search_words(&self.data.state.sources(), set, query, stop)
     }
 
     /// How many vectors are in the set. This also goes through all of them.

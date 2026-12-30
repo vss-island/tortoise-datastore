@@ -1,9 +1,10 @@
 //! Finds the elements of a set by the words in one of their attributes, and combines that with
 //! what a search for similar vectors found.
 //!
-//! Like that one, a search for words looks at all elements. So nothing has to be stored or kept up
-//! to date for it, and in each branch it sees just what is there. The attributes are in memory
-//! together with the vectors.
+//! Nothing has to be stored for it. The words of each part of a data file are counted when the
+//! first search needs them, and kept in memory together with the vectors. Data files never change,
+//! so that is right in every branch. If there is no room, and for recent records, each search
+//! counts the words anew.
 //!
 //! How well an element fits is worked out as in most search engines, by a formula called BM25: a
 //! word counts more if it is in few elements, or several times in this one, and less if the text
@@ -13,14 +14,14 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
-use super::search::{text, Hit, Sources};
-use super::vector::split;
+use super::cache::Part;
+use super::search::{Hit, Sources};
 use super::{Filter, VectorSet};
-use crate::datastore::Record;
 use crate::error::DatastoreError;
 use crate::Result;
 
@@ -28,6 +29,8 @@ use crate::Result;
 /// the usual numbers.
 const REPEATS: f64 = 1.2;
 const LENGTH: f64 = 0.75;
+/// If a word is there more often, that makes no difference. It hardly would anyway.
+const MAX_REPEATS: usize = u8::MAX as usize;
 /// How much less the first ranks count than they would by themselves when results are combined.
 /// The usual number too.
 const RANK_OFFSET: f64 = 60.0;
@@ -37,6 +40,8 @@ const RANK_OFFSET: f64 = 60.0;
 pub struct Words {
     /// In lower case.
     all: Vec<String>,
+    /// Those of all of them.
+    hashes: Vec<u64>,
     /// For each hash, one more than the number of the word, or 0. A word whose place is taken is
     /// in the next free one.
     slots: Vec<u16>,
@@ -51,6 +56,7 @@ impl Words {
     pub fn new(text: &str) -> Result<Words> {
         let mut words = Words {
             all: Vec::new(),
+            hashes: Vec::new(),
             slots: vec![0; Words::SLOTS],
         };
         let mut are_too_many = false;
@@ -61,6 +67,7 @@ impl Words {
                     return;
                 }
                 words.all.push(word.text.to_lower());
+                words.hashes.push(word.hash);
                 words.slots[slot] = words.all.len() as u16;
             }
         });
@@ -95,7 +102,7 @@ impl Words {
 }
 
 struct Word<'a> {
-    hash: u32,
+    hash: u64,
     text: WordText<'a>,
 }
 
@@ -125,17 +132,19 @@ impl WordText<'_> {
 
 /// Makes a hash of a word, byte by byte.
 #[derive(Clone, Copy)]
-struct Hash(u32);
+struct Hash(u64);
 
 impl Hash {
-    const START: Hash = Hash(0);
+    const START: Hash = Hash(0xcbf2_9ce4_8422_2325);
 
     fn add(self, byte: u8) -> Hash {
-        Hash((self.0 ^ u32::from(byte)).wrapping_mul(0x0100_0193))
+        Hash((self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
     }
 
-    fn end(self) -> u32 {
-        self.0 ^ (self.0 >> 15)
+    /// Now every byte has an influence on every bit.
+    fn end(self) -> u64 {
+        let mixed = (self.0 ^ (self.0 >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        mixed ^ (mixed >> 32)
     }
 }
 
@@ -210,7 +219,7 @@ fn each_word<'a>(text: &'a str, mut found: impl FnMut(Word<'a>)) {
 pub struct Mentions {
     pub words: Words,
     /// The attribute that has the text, or a list of texts.
-    pub field: String,
+    pub field: Arc<str>,
     /// How many to find.
     pub count: usize,
     pub filter: Option<Filter>,
@@ -226,6 +235,21 @@ struct Tally {
     matches: Vec<Match>,
     /// For each match, which words it has and how often, up to 255 times.
     repeats: Vec<(u8, u8)>,
+}
+
+impl Tally {
+    fn add(&mut self, element: &str, counted: &Counted) {
+        self.texts += 1;
+        self.length += u64::from(counted.length);
+        if !counted.repeats.is_empty() {
+            self.matches.push(Match {
+                element: element.into(),
+                length: counted.length,
+                different: counted.repeats.len() as u16,
+            });
+            self.repeats.extend_from_slice(&counted.repeats);
+        }
+    }
 }
 
 /// An element with at least one of the words.
@@ -252,8 +276,17 @@ impl Counted {
         self.repeats.clear();
     }
 
+    fn read(&mut self, attributes: &[u8], query: &Mentions) {
+        self.clear();
+        self.has_text = read_text(attributes, &query.field, &mut |found| match found {
+            Reading::Start => self.clear(),
+            Reading::Text(text) => self.add(&query.words, text),
+        });
+        // The same order for the same text, so that the sum of the scores is the same too.
+        self.repeats.sort_unstable();
+    }
+
     fn add(&mut self, words: &Words, text: &str) {
-        self.has_text = true;
         each_word(text, |word| {
             self.length = self.length.saturating_add(1);
             if let Ok(index) = words.find(&word) {
@@ -267,44 +300,140 @@ impl Counted {
     }
 }
 
+/// The words in one attribute of the entries of a part.
+pub struct PartWords {
+    /// How many words the text of each entry has, or `NO_TEXT`.
+    lengths: Box<[u32]>,
+    /// The first bits of the hash of a word, the number of an entry that has it, and how often,
+    /// up to 255 times. Sorted.
+    ///
+    /// The chance that a word has the same bits as one of a million others is one in a million.
+    /// Then an element with that one is found too.
+    words: Box<[u64]>,
+}
+
+const NO_TEXT: u32 = u32::MAX;
+const ENTRY_BITS: u32 = 16;
+const COUNT_BITS: u32 = 8;
+/// The bits of a hash that are not kept.
+const REST: u64 = (1 << (ENTRY_BITS + COUNT_BITS)) - 1;
+
+impl PartWords {
+    /// `None` if there are too many entries.
+    fn count(part: &Part, field: &str) -> Option<PartWords> {
+        let entries = part.entries();
+        if entries.len() > 1 << ENTRY_BITS {
+            return None;
+        }
+        let mut lengths = Vec::with_capacity(entries.len());
+        let mut words = Vec::new();
+        let mut hashes = Vec::new();
+        for (number, entry) in entries.iter().enumerate() {
+            hashes.clear();
+            let mut has_text = false;
+            if let Some(vector) = part.vector(entry) {
+                has_text = read_text(vector.attributes, field, &mut |found| match found {
+                    Reading::Start => hashes.clear(),
+                    Reading::Text(text) => each_word(text, |word| hashes.push(word.hash & !REST)),
+                });
+            }
+            let length = u32::try_from(hashes.len())
+                .unwrap_or(NO_TEXT)
+                .min(NO_TEXT - 1);
+            lengths.push(if has_text { length } else { NO_TEXT });
+            hashes.sort_unstable();
+            for same in hashes.chunk_by(|a, b| a == b).filter(|_| has_text) {
+                let count = same.len().min(MAX_REPEATS) as u64;
+                words.push(same[0] | (number as u64) << COUNT_BITS | count);
+            }
+        }
+        words.sort_unstable();
+        Some(PartWords {
+            lengths: lengths.into(),
+            words: words.into(),
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        size_of::<PartWords>() + size_of_val(&*self.lengths) + size_of_val(&*self.words)
+    }
+
+    /// The entries with this word, and how often each has it.
+    fn with(&self, hash: u64) -> impl Iterator<Item = (usize, u8)> + '_ {
+        let hash = hash & !REST;
+        let first = self.words.partition_point(|word| *word < hash);
+        let same = self.words[first..].iter();
+        same.take_while(move |word| **word & !REST == hash)
+            .map(|word| (((word & REST) >> COUNT_BITS) as usize, *word as u8))
+    }
+}
+
 /// Best first, and those that fit equally well by name. The score is above 0, and higher is
-/// better. Gives up with an error once `stop` is set.
+/// better. The hits have no attributes. Gives up with an error once `stop` is set.
 pub fn search_words(
     sources: &Sources,
     set: &VectorSet,
     query: &Mentions,
-    get: impl Fn(&str) -> Result<Option<Record>>,
     stop: &AtomicBool,
 ) -> Result<Vec<Hit>> {
     let prefix = set.prefix();
+    // Without files there are only recent records.
+    let cache = sources.files.first().map(|file| file.table().part_cache());
     let start = || (Tally::default(), Counted::default());
-    let results = sources.each_vector(&prefix, stop, start, |(tally, counted), found| {
-        if found.vector.dimensions != set.shape.dimensions {
-            return Ok(());
-        }
-        counted.clear();
-        read_text(found.vector.attributes, query, counted);
-        let filter = query.filter.as_ref();
-        if !counted.has_text
-            || filter.is_some_and(|filter| !filter.accepts(found.vector.attributes))
-            || !sources.is_current(found.entry, found.source)?
-        {
-            return Ok(());
-        }
-        tally.texts += 1;
-        tally.length += u64::from(counted.length);
-        if !counted.repeats.is_empty() {
-            // The same order for the same text, so that the sum of the scores is the same too.
-            counted.repeats.sort_unstable();
-            tally.matches.push(Match {
-                element: found.entry.key[prefix.len()..].into(),
-                length: counted.length,
-                different: counted.repeats.len() as u16,
+    let results = sources.each_part(
+        &prefix,
+        stop,
+        start,
+        |(tally, counted), part, source, id| {
+            let words = cache.zip(id).and_then(|(cache, id)| {
+                cache.words(id, &query.field, || PartWords::count(part, &query.field))
             });
-            tally.repeats.extend_from_slice(&counted.repeats);
-        }
-        Ok(())
-    })?;
+            // The entry, the word and how often it is there.
+            let mut found: Vec<(usize, u8, u8)> = Vec::new();
+            if let Some(words) = &words {
+                for (index, hash) in query.words.hashes.iter().enumerate() {
+                    found.extend(words.with(*hash).map(|(entry, n)| (entry, index as u8, n)));
+                }
+                found.sort_unstable();
+            }
+            let mut found = found.into_iter().peekable();
+            for place in part.places_with(&prefix) {
+                // For each one, because a complex filter can take long.
+                if stop.load(Relaxed) {
+                    return Err(DatastoreError::Stopped);
+                }
+                let entry = &part.entries()[place];
+                let vector = part.vector(entry);
+                let Some(vector) = vector.filter(|v| v.dimensions == set.shape.dimensions) else {
+                    continue;
+                };
+                match &words {
+                    None => counted.read(vector.attributes, query),
+                    Some(words) => {
+                        counted.clear();
+                        let length = words.lengths[place];
+                        if length != NO_TEXT {
+                            counted.has_text = true;
+                            counted.length = length;
+                        }
+                        while let Some((of, word, count)) = found.next_if(|(of, ..)| *of <= place) {
+                            if of == place {
+                                counted.repeats.push((word, count));
+                            }
+                        }
+                    }
+                }
+                let filter = query.filter.as_ref();
+                if counted.has_text
+                    && filter.is_none_or(|filter| filter.accepts(vector.attributes))
+                    && sources.is_current(entry, source)?
+                {
+                    tally.add(&entry.key[prefix.len()..], counted);
+                }
+            }
+            Ok(())
+        },
+    )?;
 
     let texts: u64 = results.iter().map(|(tally, _)| tally.texts).sum();
     let length: u64 = results.iter().map(|(tally, _)| tally.length).sum();
@@ -333,15 +462,14 @@ pub fn search_words(
         }
     }
     keep_best(&mut ranked, query.count);
-    let hits = ranked.into_iter().map(|(score, element)| {
-        let record = get(&(prefix.clone() + &element))?;
-        let value = record.and_then(|record| record.value);
-        let attributes = value.as_ref().and_then(|value| split(value));
-        Ok(Hit {
-            element: element.into(),
-            score,
-            attributes: attributes.map(|(_, a)| text(a)).unwrap_or_default(),
-        })
+    Ok(to_hits(ranked))
+}
+
+fn to_hits(ranked: Vec<(f64, Box<str>)>) -> Vec<Hit> {
+    let hits = ranked.into_iter().map(|(score, element)| Hit {
+        element: element.into(),
+        score,
+        attributes: String::new(),
     });
     hits.collect()
 }
@@ -359,149 +487,139 @@ fn keep_best(ranked: &mut Vec<(f64, Box<str>)>, count: usize) {
 }
 
 /// Combines the results of several searches, each with the best first. What counts is the rank in
-/// each, because their scores can't be compared. That is called reciprocal rank fusion.
+/// each, because their scores can't be compared. That is called reciprocal rank fusion. The hits
+/// have no attributes.
 pub fn combine(results: Vec<Vec<Hit>>, count: usize) -> Vec<Hit> {
     let mut scores: HashMap<Box<str>, f64> = HashMap::new();
-    let mut attributes: HashMap<Box<str>, String> = HashMap::new();
     for hits in results {
         for (index, hit) in hits.into_iter().enumerate() {
-            let element: Box<str> = hit.element.into();
             let score = 1.0 / (RANK_OFFSET + 1.0 + index as f64);
-            *scores.entry(element.clone()).or_default() += score;
-            attributes.insert(element, hit.attributes);
+            *scores.entry(hit.element.into()).or_default() += score;
         }
     }
-    let mut ranked = scores
-        .into_iter()
-        .map(|(element, score)| (score, element))
-        .collect();
+    let ranked = scores.into_iter().map(|(element, score)| (score, element));
+    let mut ranked = ranked.collect();
     keep_best(&mut ranked, count);
-    let hits = ranked.into_iter().map(|(score, element)| Hit {
-        attributes: attributes.remove(&element).unwrap_or_default(),
-        element: element.into(),
-        score,
-    });
-    hits.collect()
+    to_hits(ranked)
 }
 
-/// `attributes` is a JSON object, or nothing.
-fn read_text(attributes: &[u8], query: &Mentions, counted: &mut Counted) {
+/// What `read_text` comes across.
+enum Reading<'a> {
+    /// The field. If it is there twice, only the last one counts, as for filters.
+    Start,
+    Text(&'a str),
+}
+
+/// Reads the text in a field of the attributes, which are a JSON object or nothing, or the list of
+/// texts in it. Returns whether there is one.
+fn read_text(attributes: &[u8], field: &str, found: &mut dyn FnMut(Reading)) -> bool {
     if attributes.is_empty() {
-        return;
+        return false;
     }
     let mut json = serde_json::Deserializer::from_slice(attributes);
-    let reader = FieldReader {
-        query,
-        counted: &mut *counted,
-    };
-    if json.deserialize_map(reader).is_err() {
-        counted.clear();
-    }
+    json.deserialize_map(FieldReader { field, found })
+        .unwrap_or(false)
 }
 
 /// Reads only one field, because this runs for many elements.
-struct FieldReader<'a> {
-    query: &'a Mentions,
-    counted: &'a mut Counted,
+struct FieldReader<'a, 'f> {
+    field: &'a str,
+    found: &'a mut (dyn FnMut(Reading) + 'f),
 }
 
-impl<'de> Visitor<'de> for FieldReader<'_> {
-    type Value = ();
+impl<'de> Visitor<'de> for FieldReader<'_, '_> {
+    type Value = bool;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("an object")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
-        while let Some(IsField(is_field)) = map.next_key_seed(IsFieldNamed(&self.query.field))? {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<bool, A::Error> {
+        let mut has_text = false;
+        while let Some(is_field) = map.next_key_seed(IsNamed(self.field))? {
             if is_field {
-                // If a field is there twice, the last one counts, as for filters.
-                self.counted.clear();
-                map.next_value_seed(TextReader {
-                    words: &self.query.words,
-                    counted: self.counted,
-                })?;
+                (self.found)(Reading::Start);
+                has_text = map.next_value_seed(TextReader { found: self.found })?;
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
         }
-        Ok(())
+        Ok(has_text)
     }
 }
 
-struct IsField(bool);
+struct IsNamed<'a>(&'a str);
 
-struct IsFieldNamed<'a>(&'a str);
+impl<'de> DeserializeSeed<'de> for IsNamed<'_> {
+    type Value = bool;
 
-impl<'de> DeserializeSeed<'de> for IsFieldNamed<'_> {
-    type Value = IsField;
-
-    fn deserialize<D: Deserializer<'de>>(self, json: D) -> std::result::Result<IsField, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, json: D) -> std::result::Result<bool, D::Error> {
         let name: Cow<str> = serde::Deserialize::deserialize(json)?;
-        Ok(IsField(name == self.0))
+        Ok(name == self.0)
     }
 }
 
-/// Counts the words in a text or in a list of them. Anything else has none.
-struct TextReader<'a> {
-    words: &'a Words,
-    counted: &'a mut Counted,
+/// Finds texts, also in lists. Anything else has none.
+struct TextReader<'a, 'f> {
+    found: &'a mut (dyn FnMut(Reading) + 'f),
 }
 
-impl<'de> DeserializeSeed<'de> for TextReader<'_> {
-    type Value = ();
+impl<'de> DeserializeSeed<'de> for TextReader<'_, '_> {
+    type Value = bool;
 
-    fn deserialize<D: Deserializer<'de>>(self, json: D) -> std::result::Result<(), D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, json: D) -> std::result::Result<bool, D::Error> {
         json.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for TextReader<'_> {
-    type Value = ();
+impl<'de> Visitor<'de> for TextReader<'_, '_> {
+    type Value = bool;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("any value")
     }
 
-    fn visit_str<E>(self, text: &str) -> std::result::Result<(), E> {
-        self.counted.add(self.words, text);
-        Ok(())
+    fn visit_str<E>(self, text: &str) -> std::result::Result<bool, E> {
+        (self.found)(Reading::Text(text));
+        Ok(true)
     }
 
-    fn visit_unit<E>(self) -> std::result::Result<(), E> {
-        Ok(())
+    fn visit_unit<E>(self) -> std::result::Result<bool, E> {
+        Ok(false)
     }
 
-    fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
-        Ok(())
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<bool, E> {
+        Ok(false)
     }
 
-    fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
-        Ok(())
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<bool, E> {
+        Ok(false)
     }
 
-    fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
-        Ok(())
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<bool, E> {
+        Ok(false)
     }
 
-    fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
-        Ok(())
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<bool, E> {
+        Ok(false)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<(), A::Error> {
-        while items
-            .next_element_seed(TextReader {
-                words: self.words,
-                counted: &mut *self.counted,
-            })?
-            .is_some()
-        {}
-        Ok(())
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<bool, A::Error> {
+        let mut has_text = false;
+        loop {
+            let reader = TextReader {
+                found: &mut *self.found,
+            };
+            match items.next_element_seed(reader)? {
+                Some(is_text) => has_text |= is_text,
+                None => return Ok(has_text),
+            }
+        }
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<bool, A::Error> {
         while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -562,7 +680,7 @@ mod tests {
     fn reads_the_text_of_one_field() {
         let query = Mentions {
             words: Words::new("red blue").unwrap(),
-            field: "t".to_string(),
+            field: "t".into(),
             count: 1,
             filter: None,
         };
@@ -572,7 +690,7 @@ mod tests {
             (r#"{"a":"red","t":"r\u0065d"}"#, Some((1, &[(0, 1)]))),
             (
                 r#"{"t":["blue",1,null,{"red":"red"},["red"]]}"#,
-                Some((2, &[(1, 1), (0, 1)])),
+                Some((2, &[(0, 1), (1, 1)])),
             ),
             (r#"{"\u0074":"","a":{"t":"red"}}"#, Some((0, &[]))),
             (r#"{"t":"red","t":"blue"}"#, Some((1, &[(1, 1)]))),
@@ -583,16 +701,64 @@ mod tests {
             ("{}", None),
             ("", None),
         ] {
-            counted.clear();
-            read_text(attributes.as_bytes(), &query, &mut counted);
+            counted.read(attributes.as_bytes(), &query);
             let found = (counted.has_text).then_some((counted.length, &counted.repeats[..]));
             assert_eq!(found, expected, "{attributes}");
         }
         let often = format!(r#"{{"t":"{}"}}"#, "red ".repeat(300));
-        counted.clear();
-        read_text(often.as_bytes(), &query, &mut counted);
+        counted.read(often.as_bytes(), &query);
         assert_eq!(counted.repeats, [(0, 255)]);
         assert_eq!(counted.length, 300);
+    }
+
+    #[test]
+    fn counts_the_words_of_a_part() {
+        let shape = crate::Shape {
+            dimensions: 1,
+            distance: crate::Distance::Cosine,
+        };
+        let set = VectorSet::new("s".parse().unwrap(), crate::Definition::next(None, shape));
+        let set = set.unwrap();
+        let part = |attributes: &[&str]| {
+            let records = attributes.iter().enumerate().map(|(i, attributes)| {
+                let element = crate::Element {
+                    vector: crate::Vector::new(vec![1.0]).unwrap(),
+                    attributes: crate::Attributes::new(attributes.to_string()).unwrap(),
+                };
+                Ok(crate::datastore::Record {
+                    key: set.key(&format!("{i:06}")).unwrap().into(),
+                    value: Some(element.to_value()),
+                    timestamp: 1,
+                })
+            });
+            Part::compact(records).unwrap()
+        };
+        let often = format!(r#"{{"t":"{}"}}"#, "red ".repeat(300));
+        let texts = [
+            r#"{"t":"red Blue RED"}"#,
+            "",
+            r#"{"t":["über","red"]}"#,
+            r#"{"t":""}"#,
+            r#"{"t":"red","t":5}"#,
+            &often,
+        ];
+        let words = PartWords::count(&part(&texts), "t").unwrap();
+        assert_eq!(*words.lengths, [3, NO_TEXT, 2, 0, NO_TEXT, 300]);
+        let with = |word: &str| {
+            let hash = Words::new(word).unwrap().hashes[0];
+            words.with(hash).collect::<Vec<_>>()
+        };
+        assert_eq!(with("red"), [(0, 2), (2, 1), (5, 255)]);
+        assert_eq!(with("blue"), [(0, 1)]);
+        assert_eq!(with("ÜBER"), [(2, 1)]);
+        assert_eq!(with("green"), []);
+
+        let most = vec![r#"{"t":"red"}"#; 1 << ENTRY_BITS];
+        let words = PartWords::count(&part(&most), "t").unwrap();
+        let hash = Words::new("red").unwrap().hashes[0];
+        assert!(words.with(hash).eq((0..most.len()).map(|entry| (entry, 1))));
+        let too_many = [&most[..], &[""]].concat();
+        assert!(PartWords::count(&part(&too_many), "t").is_none());
     }
 
     #[test]
@@ -601,7 +767,7 @@ mod tests {
             let hit = |name: &str| Hit {
                 element: name.to_string(),
                 score: 9.0,
-                attributes: format!("of {name}"),
+                attributes: String::new(),
             };
             names.split(' ').map(hit).collect::<Vec<_>>()
         };
@@ -610,7 +776,6 @@ mod tests {
         // The first two have the same rank, so they come by name.
         assert_eq!(names, ["c", "a", "d"]);
         assert_eq!(combined[0].score, 1.0 / 63.0 + 1.0 / 62.0);
-        assert_eq!(combined[0].attributes, "of c");
         assert!(combine(Vec::new(), 3).is_empty());
     }
 }

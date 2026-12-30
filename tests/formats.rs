@@ -220,6 +220,7 @@ fn check_vectors(engine: &LsmEngine) -> bool {
         count: 1,
         min_score: None,
         filter: Some(".i < 100".parse().unwrap()),
+        with_attributes: true,
     };
     let hits = snapshot.nearest(&set, &query, &stop).unwrap();
     assert_eq!(hits[0].element, "element040");
@@ -287,6 +288,7 @@ fn check_distances(engine: &LsmEngine) -> bool {
             count: 90,
             min_score: None,
             filter: None,
+            with_attributes: true,
         };
         let hits = snapshot.nearest(&set, &query, &stop).unwrap();
         assert_eq!(hits.len(), 90);

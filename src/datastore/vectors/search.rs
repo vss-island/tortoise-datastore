@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::thread;
 
-use super::cache::{Entry, Numbers, Part, Stored};
+use super::cache::{Entry, Numbers, Part, PartId, Stored};
 use super::code::{Fit, Query, Turn};
 use super::filter::Filter;
 use super::vector::{
@@ -50,6 +50,8 @@ pub struct Nearest {
     /// Leaves out what is less similar than this.
     pub min_score: Option<f64>,
     pub filter: Option<Filter>,
+    /// Whether the hits should have the attributes, which can be large.
+    pub with_attributes: bool,
 }
 
 /// An element whose vector was found.
@@ -63,7 +65,7 @@ pub struct Hit {
     /// - Their dot product.
     /// - Their Euclidean distance times -1.
     pub score: f64,
-    /// Empty if there are none.
+    /// Empty if there are none, or if they weren't asked for.
     pub attributes: String,
 }
 
@@ -218,7 +220,7 @@ pub fn search(
                     best.add(Hit {
                         element: element().to_string(),
                         score,
-                        attributes: text(found.vector.attributes),
+                        attributes: attributes_for(query, found.vector.attributes),
                     });
                 }
             }
@@ -263,15 +265,18 @@ pub fn search(
             best.add(Hit {
                 element: candidate.element,
                 score,
-                attributes: text(attributes),
+                attributes: attributes_for(query, attributes),
             });
         }
     }
     Ok(best.into_hits())
 }
 
-pub(super) fn text(attributes: &[u8]) -> String {
-    String::from_utf8_lossy(attributes).into_owned()
+fn attributes_for(query: &Nearest, attributes: &[u8]) -> String {
+    match query.with_attributes {
+        true => String::from_utf8_lossy(attributes).into_owned(),
+        false => String::new(),
+    }
 }
 
 /// The highest score so far below which nothing is among the best, for all threads of a search.
@@ -450,24 +455,24 @@ pub fn count(sources: &Sources, set: &VectorSet, stop: &AtomicBool) -> Result<u6
 }
 
 /// A vector in one of the sources. It can be outdated.
-pub(super) struct Found<'a> {
-    pub entry: &'a Entry,
-    pub vector: Stored<'a>,
+struct Found<'a> {
+    entry: &'a Entry,
+    vector: Stored<'a>,
     /// The number of the file, or the number of files for a recent record.
-    pub source: usize,
+    source: usize,
 }
 
 impl Sources<'_> {
     /// Goes through the vectors on one or more threads. Each has a result of its own, which begins
     /// as `start` makes it. Returns them all.
-    pub(super) fn each_vector<T: Send>(
+    fn each_vector<T: Send>(
         &self,
         prefix: &str,
         stop: &AtomicBool,
         start: impl Fn() -> T + Sync,
         action: impl Fn(&mut T, Found) -> Result<()> + Sync,
     ) -> Result<Vec<T>> {
-        let each_in = |result: &mut T, part: &Part, source| {
+        self.each_part(prefix, stop, start, |result, part, source, _| {
             for entry in part.entries_with(prefix) {
                 // For each one, because a complex filter can take long.
                 if stop.load(Relaxed) {
@@ -483,7 +488,18 @@ impl Sources<'_> {
                 }
             }
             Ok(())
-        };
+        })
+    }
+
+    /// The same for the parts that have the vectors. The action gets the part, the number of its
+    /// source like in `Found`, and the id of the part if it is from a file.
+    pub(super) fn each_part<T: Send>(
+        &self,
+        prefix: &str,
+        stop: &AtomicBool,
+        start: impl Fn() -> T + Sync,
+        action: impl Fn(&mut T, &Part, usize, Option<PartId>) -> Result<()> + Sync,
+    ) -> Result<Vec<T>> {
         let recent: Vec<_> = self
             .recent
             .range::<_, str>((Bound::Included(prefix), Bound::Unbounded))
@@ -516,7 +532,7 @@ impl Sources<'_> {
         let work_once = |result: &mut T| {
             if let Some(records) = recent.get(next_recent.fetch_add(1, Relaxed)) {
                 let records = records.iter().map(|record| Ok(Record::clone(record)));
-                each_in(result, &Part::exact(records)?, self.files.len())?;
+                action(result, &Part::exact(records)?, self.files.len(), None)?;
                 return Ok(true);
             }
             let from = next_part.fetch_add(in_turn, Relaxed);
@@ -529,8 +545,8 @@ impl Sources<'_> {
                 table.read_part(place, is_compact)
             };
             let parts = cache.get_all(&ids[from..to], load, stop)?;
-            for ((source, ..), part) in places[from..to].iter().zip(&parts) {
-                each_in(result, part, *source)?;
+            for (index, part) in (from..to).zip(&parts) {
+                action(result, part, places[index].0, Some(ids[index]))?;
             }
             Ok(true)
         };

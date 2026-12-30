@@ -602,6 +602,7 @@ fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
         count: rng.gen_range(1..12),
         min_score: least.flatten(),
         filter: filter.map(|text| text.parse::<Filter>().unwrap()),
+        with_attributes: rng.gen(),
     };
     let attributes = |element: &Element| element.attributes.clone().into_text();
     let mut expected: Vec<f64> = all
@@ -620,7 +621,8 @@ fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
         let element = &all[&hit.element];
         let score = score(set, element.vector.numbers(), vector.numbers());
         assert!(is_close(set, hit.score, score), "{hit:?} {score}");
-        assert_eq!(hit.attributes, attributes(element).unwrap_or_default());
+        let attributes = attributes(element).filter(|_| query.with_attributes);
+        assert_eq!(hit.attributes, attributes.unwrap_or_default());
         assert!(seen.insert(&hit.element, ()).is_none());
     }
     let sorted = hits.windows(2).all(|pair| {
@@ -639,7 +641,7 @@ fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
     .unwrap();
     let query = Mentions {
         words: Words::new(&looked_for.join(" ").to_uppercase()).unwrap(),
-        field: "t".to_string(),
+        field: "t".into(),
         count: rng.gen_range(1..12),
         filter: query.filter,
     };
@@ -651,7 +653,6 @@ fn check(branch: &Branch, set: &VectorSet, rng: &mut StdRng) {
     for (hit, (score, name)) in hits.iter().zip(&expected) {
         assert!((hit.score - score).abs() < 1e-9, "{hit:?} {score}");
         assert_eq!(hit.element, *name, "{query:?}");
-        assert_eq!(hit.attributes, attributes(&all[name]).unwrap());
     }
 }
 
@@ -874,6 +875,7 @@ async fn find_among_similar_vectors(distance: Distance) {
             count,
             min_score: None,
             filter: None,
+            with_attributes: false,
         };
         let never = AtomicBool::new(false);
         let hits = snapshot.nearest(&set, &query, &never).unwrap();
@@ -931,6 +933,7 @@ async fn compares_very_long_and_short_vectors() {
                 count: 12,
                 min_score: None,
                 filter: None,
+                with_attributes: false,
             };
             let snapshot = branch.snapshot().unwrap();
             let hits = snapshot.nearest(&set, &query, &never).unwrap();

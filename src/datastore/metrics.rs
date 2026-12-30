@@ -125,7 +125,7 @@ impl EngineMetrics {
             ),
             current(
                 "tortoise_vector_memory_bytes",
-                "Memory used for vectors, so that searches need not read them again.",
+                "Memory used for vectors and their words, so that searches need not read them again.",
                 vectors.bytes() as i64,
             ),
             current(
