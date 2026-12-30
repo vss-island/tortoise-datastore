@@ -4885,10 +4885,15 @@ pub(super) mod tests {
     #[tokio::test]
     async fn merges_that_lacked_space_start_once_the_pause_is_over() {
         // The fourth file leads to a merge that fails, and a fifth to one that has to wait.
-        tokio::join!(retries_merges_of(4), retries_merges_of(5));
+        // In the last case the second try fails, too.
+        tokio::join!(
+            retries_merges_of(4, 1),
+            retries_merges_of(5, 1),
+            retries_merges_of(4, 2),
+        );
     }
 
-    async fn retries_merges_of(count: usize) {
+    async fn retries_merges_of(count: usize, failures: u64) {
         let options = Options {
             max_recent_records: 100,
             max_recent_in_main: 100,
@@ -4909,6 +4914,12 @@ pub(super) mod tests {
             engine.settle().await;
         }
         let files = || data_files(dir.path()).len();
+        assert_eq!(files(), count);
+        let started = Instant::now();
+        while engine.metrics.data_file_failures.get() < failures {
+            assert!(started.elapsed() < Duration::from_secs(20), "no second try");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert_eq!(files(), count);
         disk.leave_space(1 << 30);
         let started = Instant::now();
