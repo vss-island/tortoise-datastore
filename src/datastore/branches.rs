@@ -268,7 +268,7 @@ impl State {
         let unshared: u64 = self
             .files_not_in(base)
             .chain(base.files_not_in(self))
-            .map(|file| file.table().size())
+            .map(|file| file.table().unpacked_size())
             .sum();
         unshared.saturating_add(self.written) > max_changes as u64 * 1024
             || base.recent.diff(&self.recent).nth(max_changes).is_some()
@@ -546,9 +546,10 @@ impl Branches {
         self.by_id.len()
     }
 
-    /// The size of each data file in use.
-    pub fn file_sizes(&self) -> impl Iterator<Item = u64> + '_ {
-        self.files.values().map(|used| used.file.table().size())
+    /// The size of each data file in use, and that of its records without compression.
+    pub fn file_sizes(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let tables = self.files.values().map(|used| used.file.table());
+        tables.map(|table| (table.size(), table.unpacked_size()))
     }
 
     pub fn uses_file(&self, id: FileId) -> bool {
@@ -938,7 +939,9 @@ impl Branches {
     /// only worth it if these replace much of the others, see `is_stale`.
     pub fn pick_merge(&self, branch: BranchId) -> Option<(Vec<Arc<DataFile>>, Option<usize>)> {
         let files = &self.by_id.get(&branch)?.state.files;
-        let sizes: Vec<u64> = files.iter().map(|file| file.table().size()).collect();
+        // Without compression, because delete markers are only small compared to that.
+        let sizes = files.iter().map(|file| file.table().unpacked_size());
+        let sizes: Vec<u64> = sizes.collect();
         let counts: Vec<u64> = files.iter().map(|file| file.table().count()).collect();
         let pick = |split: &[bool]| {
             let stale = || pick_stale(&sizes, &counts, split).map(|(run, at)| (run, Some(at)));

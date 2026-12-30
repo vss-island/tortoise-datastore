@@ -7,9 +7,14 @@
 //! entry   : key_len u32, value_len u32, timestamp u128, kind u8, key, value
 //! meta    : version u32, count u64, max_timestamp u128, last_key,
 //!           bloom_hashes u32, bloom bytes, block_count u32,
-//!           (offset u64, len u32, first_key)*, crc32
+//!           (offset u64, len u32, unpacked_len u32, first_key)*, crc32
 //! footer  : meta_offset u64, meta_len u64, magic [u8; 8]
 //! ```
+//!
+//! The entries of a block are compressed in the block format of LZ4 if that makes them much
+//! smaller. Then `unpacked_len` is how long they are without that, and otherwise it is 0. Files of
+//! version 1 have no compressed blocks and no `unpacked_len`. A file in which no block got smaller
+//! is still written like that, so that earlier versions can read it.
 //!
 //! Keys and the bloom filter inside `meta` are prefixed with a u32 length.
 //! Only `meta` is always held in memory. Records are read from disk on demand, and blocks that were
@@ -35,9 +40,15 @@ use crate::error::DatastoreError;
 use crate::Result;
 
 const MAGIC: &[u8; 8] = b"TORTSST\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const VERSION_WITHOUT_COMPRESSION: u32 = 1;
+/// Without compression.
 const BLOCK_SIZE: usize = 4096;
-/// The blocks that start in the same stretch of this many bytes are kept in memory together for
+/// Compressing a block has to save 1 in 8 bytes, or reading it would take longer for little.
+const MIN_SAVED: usize = 8;
+/// LZ4 can't make anything smaller than this.
+const MAX_RATIO: u64 = 255;
+/// The blocks that start in the same stretch of this many bytes, without compression, are kept in memory together for
 /// searches, and have an index together. Each is a part, numbered by its stretch.
 const PART_SIZE: u64 = 256 * 1024;
 const FOOTER_SIZE: usize = 24;
@@ -144,7 +155,22 @@ impl PartPlace {
 struct BlockHandle {
     offset: u64,
     len: u32,
+    /// How long the entries are if they are compressed, or else 0.
+    unpacked_len: u32,
+    /// Where the block would be if none were compressed. Parts go by this, so that they have about
+    /// the same size in memory.
+    unpacked_offset: u64,
     first_key: String,
+}
+
+impl BlockHandle {
+    /// How long the block is without compression, with its checksum.
+    fn unpacked_size(&self) -> u64 {
+        match self.unpacked_len {
+            0 => self.len.into(),
+            len => u64::from(len) + CRC_SIZE as u64,
+        }
+    }
 }
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
@@ -269,13 +295,17 @@ fn renew_checksums(file: &mut [u8]) -> Option<()> {
     let meta = file[start..footer].to_vec();
     renew(&mut file[start..footer])?;
     let mut meta = Cursor(&meta);
-    meta.take(4 + 8 + 16)?;
+    let version = meta.u32()?;
+    meta.take(8 + 16)?;
     let last_key = meta.u32()? as usize;
     meta.take(last_key + 4)?;
     let bloom = meta.u32()? as usize;
     meta.take(bloom)?;
     for _ in 0..meta.u32()? {
         let (offset, len) = (meta.u64()? as usize, meta.u32()? as usize);
+        if version != VERSION_WITHOUT_COMPRESSION {
+            meta.u32()?;
+        }
         meta.prefixed_string()?;
         renew(file.get_mut(offset..offset.checked_add(len)?)?)?;
     }
@@ -288,6 +318,7 @@ pub struct TableBuilder {
     writer: BufWriter<File>,
     temporary: Temporary,
     offset: u64,
+    unpacked_offset: u64,
     unsynced: usize,
     block: Vec<u8>,
     block_first_key: String,
@@ -305,6 +336,7 @@ impl TableBuilder {
             writer: BufWriter::new(File::create(&temporary)?),
             temporary: Temporary::new(temporary),
             offset: 0,
+            unpacked_offset: 0,
             unsynced: 0,
             block: Vec::new(),
             block_first_key: String::new(),
@@ -361,16 +393,25 @@ impl TableBuilder {
         if self.block.is_empty() {
             return Ok(());
         }
+        let mut unpacked_len = 0;
+        let packed = lz4_flex::block::compress(&self.block);
+        if packed.len() <= self.block.len() - self.block.len() / MIN_SAVED {
+            unpacked_len = length(&self.block)?;
+            self.block = packed;
+        }
         let crc = crc32fast::hash(&self.block);
         self.block.extend_from_slice(&crc.to_le_bytes());
-        let len = length(&self.block)?;
         self.writer.write_all(&self.block)?;
-        self.blocks.push(BlockHandle {
+        let block = BlockHandle {
             offset: self.offset,
-            len,
+            len: length(&self.block)?,
+            unpacked_len,
+            unpacked_offset: self.unpacked_offset,
             first_key: std::mem::take(&mut self.block_first_key),
-        });
-        self.offset += u64::from(len);
+        };
+        self.offset += u64::from(block.len);
+        self.unpacked_offset += block.unpacked_size();
+        self.blocks.push(block);
         self.unsynced += self.block.len();
         self.block.clear();
         if self.unsynced >= SYNC_EVERY {
@@ -387,7 +428,12 @@ impl TableBuilder {
         self.finish_block()?;
 
         let mut meta = Vec::new();
-        meta.extend_from_slice(&VERSION.to_le_bytes());
+        let is_compressed = self.blocks.iter().any(|block| block.unpacked_len > 0);
+        let version = match is_compressed {
+            true => VERSION,
+            false => VERSION_WITHOUT_COMPRESSION,
+        };
+        meta.extend_from_slice(&version.to_le_bytes());
         meta.extend_from_slice(&self.count.to_le_bytes());
         meta.extend_from_slice(&self.max_timestamp.to_le_bytes());
         put_bytes(&mut meta, self.last_key.unwrap_or_default().as_bytes())?;
@@ -399,6 +445,9 @@ impl TableBuilder {
         for block in &self.blocks {
             meta.extend_from_slice(&block.offset.to_le_bytes());
             meta.extend_from_slice(&block.len.to_le_bytes());
+            if is_compressed {
+                meta.extend_from_slice(&block.unpacked_len.to_le_bytes());
+            }
             put_bytes(&mut meta, block.first_key.as_bytes())?;
         }
         let crc = crc32fast::hash(&meta);
@@ -461,9 +510,11 @@ impl Table {
         let meta = checked(&meta).ok_or_else(|| corrupt(path, "index checksum mismatch"))?;
         let index_crc = crc32fast::hash(meta);
         let mut meta = Cursor(meta);
-        if meta.u32() != Some(VERSION) {
-            return Err(corrupt(path, "unsupported data file version"));
-        }
+        let has_unpacked_len = match meta.u32() {
+            Some(VERSION) => true,
+            Some(VERSION_WITHOUT_COMPRESSION) => false,
+            _ => return Err(corrupt(path, "unsupported data file version")),
+        };
         let parse = |mut meta: Cursor| -> Option<Table> {
             let count = meta.u64()?;
             let max_timestamp = meta.u128()?;
@@ -474,19 +525,27 @@ impl Table {
             if bits.is_empty() {
                 return None;
             }
-            let mut blocks = Vec::new();
+            let mut blocks: Vec<BlockHandle> = Vec::new();
+            let mut unpacked_offset = 0u64;
             for _ in 0..meta.u32()? {
                 let offset = meta.u64()?;
                 let len = meta.u32()?;
                 if offset.checked_add(u64::from(len))? > meta_offset {
                     return None;
                 }
-                let first_key = meta.prefixed_string()?;
-                blocks.push(BlockHandle {
+                let unpacked_len = if has_unpacked_len { meta.u32()? } else { 0 };
+                if u64::from(unpacked_len) > u64::from(len) * MAX_RATIO {
+                    return None;
+                }
+                let block = BlockHandle {
                     offset,
                     len,
-                    first_key,
-                });
+                    unpacked_len,
+                    unpacked_offset,
+                    first_key: meta.prefixed_string()?,
+                };
+                unpacked_offset = unpacked_offset.checked_add(block.unpacked_size())?;
+                blocks.push(block);
             }
             Some(Table {
                 id,
@@ -522,6 +581,12 @@ impl Table {
         self.size
     }
 
+    /// How much the records take up without compression.
+    pub fn unpacked_size(&self) -> u64 {
+        let last = self.blocks.last();
+        last.map_or(0, |block| block.unpacked_offset + block.unpacked_size())
+    }
+
     /// The checksum of all but the records.
     pub fn index_crc(&self) -> u32 {
         self.index_crc
@@ -542,14 +607,23 @@ impl Table {
             .checked_sub(1)
     }
 
-    /// Reads a block from the file, with its checksum at the end, which is right.
+    /// Reads the records of a block from the file, as they are without compression.
     fn load_block(&self, index: usize) -> Result<Vec<u8>> {
         let block = &self.blocks[index];
         let mut bytes = vec![0; block.len as usize];
         let file = self.open_files.get(self.id, &self.path)?;
         read_exact_at(&file, &mut bytes, block.offset)?;
-        checked(&bytes).ok_or_else(|| corrupt(&self.path, "block checksum mismatch"))?;
-        Ok(bytes)
+        let body = checked(&bytes).ok_or_else(|| corrupt(&self.path, "block checksum mismatch"))?;
+        let (len, unpacked_len) = (body.len(), block.unpacked_len as usize);
+        if unpacked_len == 0 {
+            bytes.truncate(len);
+            return Ok(bytes);
+        }
+        let unpacked = lz4_flex::block::decompress(body, unpacked_len);
+        unpacked
+            .ok()
+            .filter(|unpacked| unpacked.len() == unpacked_len)
+            .ok_or_else(|| corrupt(&self.path, "block can't be decompressed"))
     }
 
     fn unreadable(&self) -> DatastoreError {
@@ -568,8 +642,7 @@ impl Table {
                 return Ok(block);
             }
         }
-        let mut block = Block::from(self.load_block(index)?);
-        block.truncate(block.len() - CRC_SIZE);
+        let block = Block::from(self.load_block(index)?);
         self.block_cache().offer(id, &block);
         Ok(block)
     }
@@ -577,7 +650,7 @@ impl Table {
     /// The records of a block, in key order.
     pub fn read_block(&self, index: usize) -> Result<Vec<Record>> {
         let bytes = self.load_block(index)?;
-        let mut cursor = Cursor(&bytes[..bytes.len() - CRC_SIZE]);
+        let mut cursor = Cursor(&bytes);
         let mut records = Vec::new();
         while !cursor.0.is_empty() {
             records.push(cursor.record().ok_or_else(|| self.unreadable())?);
@@ -641,7 +714,7 @@ impl Table {
     }
 
     fn part_of(&self, block: usize) -> u64 {
-        self.blocks[block].offset / PART_SIZE
+        self.blocks[block].unpacked_offset / PART_SIZE
     }
 
     /// The only part that can hold `key`, or `None` if the file doesn't have it.
@@ -674,7 +747,7 @@ impl Table {
             const MOST: usize = PART_SIZE as usize / BLOCK_SIZE + 1;
             let near = block.saturating_sub(MOST)..self.blocks.len().min(block + MOST);
             let first = |part| {
-                let before = |b: &BlockHandle| b.offset / PART_SIZE < part;
+                let before = |b: &BlockHandle| b.unpacked_offset / PART_SIZE < part;
                 near.start + self.blocks[near.clone()].partition_point(before)
             };
             // After another part it begins right there.
@@ -814,8 +887,10 @@ mod tests {
         assert_eq!(write(&[]).get("a").unwrap(), None);
         write(&[record(String::new(), None)]);
         write(&[record("\u{10ffff}".repeat(5000), Some(Vec::new()))]);
-        for size in sizes.into_iter().chain(large) {
-            let value = vec![b'v'; size];
+        let sizes = || sizes.into_iter().chain(large);
+        let repeated = sizes().map(|size| vec![b'v'; size]);
+        let random = sizes().map(|size| (0..size).map(|_| rand::random()).collect());
+        for value in repeated.chain::<Vec<Vec<u8>>>(random.collect()) {
             write(&[record("a".into(), Some(value.clone()))]);
             write(&["a", "b", "c"].map(|key| record(key.into(), Some(value.clone()))));
             write(&[
@@ -823,6 +898,52 @@ mod tests {
                 record("b".into(), None),
                 record("c".into(), Some(b"v".to_vec())),
             ]);
+        }
+    }
+
+    #[test]
+    fn compresses_blocks_only_if_that_saves_enough() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::new(dir.path(), 2, CacheSizes::default());
+        let text =
+            |i: usize| format!("{{\"name\":\"person {i}\",\"city\":\"Paris\"}}").into_bytes();
+        let noise = |_: usize| (0..200).map(|_| rand::random()).collect::<Vec<u8>>();
+        let write = |id, value: &dyn Fn(usize) -> Vec<u8>| {
+            let records: Vec<Record> = (0..1000)
+                .map(|i| record(format!("k{i:05}"), Some(value(i))))
+                .collect();
+            let table = Arc::new(write_table(&folder, FileId::new(id), &records).unwrap());
+            table.check().unwrap();
+            let found: Result<Vec<Record>> = table.iter_from(Bound::Unbounded).collect();
+            assert!(found.unwrap() == records);
+            for record in &records {
+                assert!(table.get(&record.key).unwrap().as_ref() == Some(record));
+            }
+            // Where the blocks would be without compression.
+            let entry = |r: &Record| 25 + r.key.len() + r.value.as_ref().unwrap().len();
+            let entries: usize = records.iter().map(entry).sum();
+            let checksums = table.blocks.len() * CRC_SIZE;
+            assert_eq!(table.unpacked_size(), (entries + checksums) as u64);
+            let file = std::fs::read(folder.path_of(table.id)).unwrap();
+            let meta = u64::from_le_bytes(file[file.len() - 24..][..8].try_into().unwrap());
+            (table, file[meta as usize])
+        };
+        let (small, version) = write(1, &text);
+        assert_eq!(u32::from(version), VERSION);
+        assert!(small.size() * 2 < small.unpacked_size());
+        let (large, version) = write(2, &noise);
+        assert_eq!(u32::from(version), VERSION_WITHOUT_COMPRESSION);
+        assert!(large.blocks.iter().all(|block| block.unpacked_len == 0));
+        let (mixed, version) = write(3, &|i| if i < 500 { text(i) } else { noise(i) });
+        assert_eq!(u32::from(version), VERSION);
+        assert!(mixed.blocks.iter().any(|block| block.unpacked_len == 0));
+        // Parts have about the same size in memory, whatever they take up in the file.
+        for table in [small, large, mixed] {
+            let parts = table.parts(&Bound::Unbounded, &Bound::Unbounded);
+            assert_eq!(
+                parts.len() as u64,
+                table.unpacked_size().div_ceil(PART_SIZE)
+            );
         }
     }
 

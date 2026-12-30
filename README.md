@@ -373,6 +373,8 @@ On SIGTERM or Ctrl+C the server accepts no new connections, finishes the command
 
 ## Disk space
 
+Data files are compressed with LZ4, a block of about 4 KB at a time, where that saves at least an eighth. In our test, small JSON values took up 39% less space. Embeddings, images and other data that hardly gets smaller are stored as they are. Files from before Tortoise compressed them are only compressed once they are merged with others. Versions from before then refuse to open a store with compressed files, and leave it unchanged. `tortoise_uncompressed_bytes` and `tortoise_data_file_bytes` in the [metrics](#health-and-metrics) show how much is saved.
+
 Deleting keys or overwriting them with much smaller values frees their space in the background, once that is worth rewriting the older files for, which is at about a quarter of their size. Until then the old values stay on disk. They also stay as long as a branch still has them, so delete branches that you no longer need, or let them [expire](#branches).
 
 ## Back up and restore

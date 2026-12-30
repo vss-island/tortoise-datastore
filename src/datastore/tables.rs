@@ -174,7 +174,10 @@ pub fn is_stale(files: &[Arc<DataFile>], newer: usize) -> Result<bool> {
             freed += (old.key.len() + old.value.map_or(0, |value| value.len())) as u64 * step;
         }
     }
-    let total: u64 = files.iter().map(|file| file.table().size()).sum();
+    // Compression makes both about as much smaller.
+    let total: u64 = (files.iter())
+        .map(|file| file.table().unpacked_size())
+        .sum();
     Ok(freed * MIN_FREED >= total)
 }
 
