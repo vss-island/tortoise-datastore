@@ -1,7 +1,8 @@
 //! The connection between a server and one that follows it, to be a copy of it.
 //!
-//! The copy connects like any client and sends `COPY.FOLLOW 1`. After `+OK`, both sides stop to
-//! speak RESP. The copy sends a frame with what it has already, and then the leader sends frames:
+//! The copy connects like any client and sends `COPY.FOLLOW 1`. After the answer, both sides stop
+//! to speak the protocol for clients. The copy sends a frame with what it has already, and then
+//! the leader sends frames:
 //!
 //! ```text
 //! frame : kind u8, length u64, crc32 u32, payload
@@ -15,28 +16,22 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, ErrorKind, Read};
-use std::net::IpAddr;
-use std::path::Path;
-use std::pin::{pin, Pin};
+use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use openssl::ssl::{SslConnector, SslMethod};
-use socket2::SockRef;
-use tokio::io::{
-    split, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
-use tokio::net::TcpStream;
+use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
-use tokio_openssl::SslStream;
 use tracing::{error, info, warn};
 
 use crate::auth::TokenFeed;
+use crate::client::{Address, Client, Stream};
 use crate::error::DatastoreError;
 use crate::metrics::InProgress;
-use crate::resp::RespMetrics;
+use crate::server::{stopped, ServerMetrics};
 use crate::{AccessControl, Feed, FileStamp, Follower, Held, LsmEngine, Part, Result};
 
 /// Goes up when servers can't understand each other any more.
@@ -57,7 +52,6 @@ const PIECE: usize = 1024 * 1024;
 /// The length of what comes is only believed up to this before it is there.
 const MAX_RESERVED: u64 = 16 * 1024 * 1024;
 const HEADER_LEN: usize = 13;
-const DEFAULT_PORT: u16 = 8089;
 
 mod kind {
     pub const HELD: u8 = b'h';
@@ -306,10 +300,6 @@ fn is_stopping(stop: &watch::Receiver<bool>) -> bool {
     *stop.borrow() || stop.has_changed().is_err()
 }
 
-async fn stopped(stop: &mut watch::Receiver<bool>) {
-    let _ = stop.wait_for(|stop| *stop).await;
-}
-
 fn silent() -> io::Error {
     io::Error::new(
         ErrorKind::TimedOut,
@@ -320,123 +310,48 @@ fn silent() -> io::Error {
 /// The server to follow.
 #[derive(Clone)]
 pub struct Leader {
-    host: String,
-    port: u16,
-    tls: Option<SslConnector>,
+    address: Address,
+    ca: Option<PathBuf>,
     token: Option<String>,
 }
 
 impl fmt::Display for Leader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let scheme = if self.tls.is_some() {
-            "rediss"
-        } else {
-            "redis"
-        };
-        write!(f, "{}://{}:{}", scheme, self.host, self.port)
+        self.address.fmt(f)
     }
 }
 
 impl Leader {
-    /// The address is like `redis://host:8089`, or `rediss://host:8089` for TLS. Then the server
-    /// needs a certificate for its name from an authority that the system trusts, or from the one
-    /// in the file `ca`.
+    /// With `tortoises://`, the server needs a certificate for its name from an authority that
+    /// the system trusts, or from the one in the file `ca`.
     pub fn new(address: &str, ca: Option<&Path>, token: Option<String>) -> anyhow::Result<Leader> {
-        let (is_tls, place) = match address.split_once("://") {
-            Some(("redis", place)) => (false, place),
-            Some(("rediss", place)) => (true, place),
-            _ => anyhow::bail!("the address must start with redis:// or rediss://"),
-        };
-        let place = place.trim_end_matches('/');
+        let address: Address = address.parse()?;
         anyhow::ensure!(
-            !place.is_empty() && !place.contains(['/', '@', '?', ' ']),
-            "the address must be like redis://host:{DEFAULT_PORT}, without a user or token"
+            address.branch().is_empty(),
+            "a copy has all branches, so the address can't name one"
         );
-        // An IPv6 address has colons too, and is in brackets.
-        let (host, port) = match place.rsplit_once(':') {
-            Some((host, port)) if !port.ends_with(']') => (host, port.parse()?),
-            _ => (place, DEFAULT_PORT),
-        };
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        anyhow::ensure!(!host.is_empty(), "the address has no host");
-        anyhow::ensure!(
-            is_tls || ca.is_none(),
-            "a certificate authority is only of use with rediss://"
-        );
-        let tls = match is_tls {
-            true => {
-                let mut builder = SslConnector::builder(SslMethod::tls())?;
-                if let Some(ca) = ca {
-                    builder
-                        .set_ca_file(ca)
-                        .map_err(|e| anyhow::anyhow!("could not load {}: {}", ca.display(), e))?;
-                }
-                Some(builder.build())
-            }
-            false => None,
-        };
+        // Finds out now if the file can't be used.
+        address.connector(ca)?;
         Ok(Leader {
-            host: host.to_string(),
-            port,
-            tls,
+            address,
+            ca: ca.map(Path::to_path_buf),
             token,
         })
     }
 
     /// Whether somebody on the network could read the token.
     pub fn exposes_token(&self) -> bool {
-        let is_local = self.host == "localhost"
-            || self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-        self.token.is_some() && self.tls.is_none() && !is_local
+        self.token.is_some() && self.address.is_exposed()
     }
 
     async fn connect(&self, held: &Held) -> Result<Stream> {
-        let stream = TcpStream::connect((self.host.as_str(), self.port)).await?;
-        stream.set_nodelay(true)?;
-        SockRef::from(&stream).set_keepalive(true)?;
-        let stream: Box<dyn Both> = match &self.tls {
-            None => Box::new(stream),
-            Some(tls) => {
-                let ssl = tls.configure().map_err(io::Error::other)?;
-                let ssl = ssl.into_ssl(&self.host).map_err(io::Error::other)?;
-                let mut stream = SslStream::new(ssl, stream).map_err(io::Error::other)?;
-                let connected = Pin::new(&mut stream).connect().await;
-                connected.map_err(io::Error::other)?;
-                Box::new(stream)
-            }
-        };
-        let mut stream = BufReader::new(stream);
-        if let Some(token) = &self.token {
-            // With a user, a server that has no tokens accepts this too.
-            ask(&mut stream, &[b"AUTH", b"default", token.as_bytes()]).await?;
-        }
+        let token = self.token.as_deref();
+        let mut client = Client::connect(&self.address, self.ca.as_deref(), token).await?;
         let protocol = PROTOCOL.to_string();
-        ask(&mut stream, &[b"COPY.FOLLOW", protocol.as_bytes()]).await?;
+        client.call(&["COPY.FOLLOW", &protocol]).await?;
+        let mut stream = client.into_stream();
         write(&mut stream, kind::HELD, &serde_json::to_vec(held)?).await?;
         Ok(stream)
-    }
-}
-
-trait Both: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Both for T {}
-type Stream = BufReader<Box<dyn Both>>;
-
-/// Sends a command that is answered with OK.
-async fn ask(stream: &mut Stream, parts: &[&[u8]]) -> Result<()> {
-    let mut command = format!("*{}\r\n", parts.len()).into_bytes();
-    for part in parts {
-        command.extend(format!("${}\r\n", part.len()).bytes());
-        command.extend_from_slice(part);
-        command.extend(b"\r\n");
-    }
-    stream.write_all(&command).await?;
-    stream.flush().await?;
-    let mut answer = String::new();
-    (&mut *stream).take(1000).read_line(&mut answer).await?;
-    match answer.trim_end() {
-        "+OK" => Ok(()),
-        "" => Err(io::Error::from(ErrorKind::UnexpectedEof).into()),
-        refused => Err(io::Error::other(format!("it answered {refused:?}")).into()),
     }
 }
 
@@ -446,7 +361,7 @@ pub async fn follow(
     mut follower: Follower,
     access: AccessControl,
     leader: Leader,
-    metrics: Arc<RespMetrics>,
+    metrics: Arc<ServerMetrics>,
     mut stop: watch::Receiver<bool>,
 ) {
     metrics.heard_leader();
@@ -522,7 +437,7 @@ fn is_lasting(e: &DatastoreError) -> bool {
 async fn receive(
     follower: Follower,
     access: AccessControl,
-    metrics: Arc<RespMetrics>,
+    metrics: Arc<ServerMetrics>,
     leader: &Leader,
     stream: Stream,
     stop: watch::Receiver<bool>,
@@ -580,7 +495,7 @@ struct Receiver<R> {
     saved: watch::Sender<u64>,
     /// Counts this server as a complete copy, once it is.
     complete: Option<InProgress>,
-    metrics: Arc<RespMetrics>,
+    metrics: Arc<ServerMetrics>,
     from: std::io::BufReader<Input<R>>,
 }
 
@@ -589,7 +504,7 @@ struct Input<R> {
     from: R,
     handle: Handle,
     stop: watch::Receiver<bool>,
-    metrics: Arc<RespMetrics>,
+    metrics: Arc<ServerMetrics>,
 }
 
 impl<R: AsyncRead + Unpin> Read for Input<R> {
@@ -699,37 +614,11 @@ mod tests {
     }
 
     #[test]
-    fn reads_addresses() {
-        let token = Some("t".to_string());
-        for (address, shown, exposed) in [
-            ("redis://a", "redis://a:8089", true),
-            ("redis://a.b:1/", "redis://a.b:1", true),
-            ("rediss://a:1", "rediss://a:1", false),
-            ("redis://127.0.0.1:1", "redis://127.0.0.1:1", false),
-            ("redis://localhost", "redis://localhost:8089", false),
-        ] {
-            let leader = Leader::new(address, None, token.clone()).unwrap();
-            assert_eq!(leader.to_string(), shown);
-            assert_eq!(leader.exposes_token(), exposed);
-        }
-        for (address, host, port) in [
-            ("redis://[::1]:5", "::1", 5),
-            ("redis://[::1]", "::1", 8089),
-        ] {
-            let leader = Leader::new(address, None, None).unwrap();
-            assert_eq!((leader.host.as_str(), leader.port), (host, port));
-        }
-        for wrong in [
-            "a:1",
-            "http://a",
-            "redis://",
-            "redis://:1",
-            "redis://u:p@a",
-            "redis://a:x",
-        ] {
-            assert!(Leader::new(wrong, None, None).is_err(), "{wrong}");
-        }
-        let ca = Some(Path::new("ca.pem"));
-        assert!(Leader::new("redis://a", ca, None).is_err());
+    fn refuses_addresses_that_can_not_be_followed() {
+        let ca = Some(Path::new("missing.pem"));
+        assert!(Leader::new("tortoise://a", None, None).is_ok());
+        assert!(Leader::new("tortoise://a/try-1", None, None).is_err());
+        assert!(Leader::new("tortoise://a", ca, None).is_err());
+        assert!(Leader::new("tortoises://a", ca, None).is_err());
     }
 }

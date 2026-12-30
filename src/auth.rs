@@ -424,6 +424,7 @@ impl<T> Deref for Allowed<T> {
 /// Whoever sent a request. The token is checked when the request arrives, so that nobody can
 /// upload anything without one, and again by each method here, because it may have been revoked
 /// while the rest of the request was on its way.
+#[derive(Clone)]
 pub struct Caller {
     token: Option<String>,
     access: AccessControl,

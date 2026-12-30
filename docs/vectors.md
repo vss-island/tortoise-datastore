@@ -1,30 +1,47 @@
 # Vectors
 
-A vector is a list of numbers, such as the embedding of a text, that is close to the vectors of similar things. Tortoise keeps vectors in sets, and finds those that are most similar to another one. The commands are those of [Redis' vector sets](https://redis.io/docs/latest/develop/data-types/vector-sets/), so clients that have methods for them can use those:
+A vector is a list of numbers, such as the embedding of a text, that is close to the vectors of similar things. Tortoise keeps vectors in sets, and finds those that are most similar to another one. For example, in Python:
 
 ```python
-import redis
+import json
+import struct
+import tortoise_client
 
-store = redis.from_url("redis://127.0.0.1:8089", decode_responses=True)
-facts = store.vset()
-facts.vadd("facts", [0.1, 0.9, 0.2], "fact-1", attributes={"status": "active", "tags": ["food"]})
-facts.vadd("facts", [0.8, 0.1, 0.3], "fact-2", attributes={"status": "old", "tags": []})
-facts.vsim("facts", [0.2, 0.8, 0.1], with_scores=True, count=5,
-           filter='.status == "active" and "food" in .tags')
+store = tortoise_client.connect("tortoise://127.0.0.1:8089", text=True)
+
+def vector(numbers):
+    return struct.pack(f"<{len(numbers)}f", *numbers)
+
+store.call("VADD", "facts", "FP32", vector([0.1, 0.9, 0.2]), "fact-1",
+           "SETATTR", json.dumps({"status": "active", "tags": ["food"]}))
+store.call("VADD", "facts", "FP32", vector([0.8, 0.1, 0.3]), "fact-2",
+           "SETATTR", json.dumps({"status": "old", "tags": []}))
+found = store.call("VSIM", "facts", "FP32", vector([0.2, 0.8, 0.1]), "WITHSCORES", "COUNT", 5,
+                   "FILTER", '.status == "active" and "food" in .tags')
+print(found[0]["element"], round(found[0]["score"], 3))
+# fact-1 0.993
 ```
+
+`FP32` takes the numbers as bytes, 4 for each, in the format that most computers have in memory. That is faster than `VALUES`, which takes them as text.
 
 ## Commands
 
 | Command | Answer |
 | --- | --- |
-| `VADD set FP32 bytes \| VALUES count number ... element [SETATTR json]` | 1 if the element is new, or 0 if its vector was replaced. Makes a set that compares by cosine if there is none, and all vectors in it must then have as many numbers as the first. Without `SETATTR`, the element keeps the attributes that it has. |
-| `VSIM set ELE element \| FP32 bytes \| VALUES count number ... [WITHSCORES] [WITHATTRIBS] [COUNT count] [EPSILON distance] [FILTER expression]` | The most similar elements, best first, and those with the same score by name. 10 unless `COUNT` says otherwise, and at most 1,000. |
-| `VREM set element` | 1, or 0 if there was no such element. |
+| `VADD set FP32 bytes \| VALUES count number ... element [SETATTR json]` | True if the element is new, or false if its vector was replaced. Makes a set that compares by cosine if there is none, and all vectors in it must then have as many numbers as the first. Without `SETATTR`, the element keeps the attributes that it has. |
+| `VSIM set ELE element \| FP32 bytes \| VALUES count number ... [WITHSCORES] [WITHATTRIBS] [COUNT count] [EPSILON distance] [FILTER expression]` | The most similar ones, each with its `element`, and its `score` and `attributes` if you ask for them. The best comes first, and those with the same score are in order of their names. 10 unless `COUNT` says otherwise, and at most 1,000. |
+| `VREM set element` | True, or false if there was no such element. |
 | `VSETATTR set element json`, `VGETATTR set element` | Changes or reads the attributes, a JSON object. An empty text removes them. |
 | `VEMB set element` | The numbers, just as they were stored. |
 | `VCARD set`, `VDIM set`, `VINFO set` | How many vectors there are, how many numbers each has, or both. `VCARD` and `VINFO` go through the whole set. |
-| `VISMEMBER set element` | 1 or 0. |
+| `VISMEMBER set element` | True or false. |
 | `VRANGE set start end [count]` | Elements by name, from `-` or `[first` or `(before` to `+` or `[last` or `(behind`. Up to 1,000 at once. |
+
+[Commands](commands.md#vectors) has those that work on whole sets.
+
+- Names of elements are UTF-8 text, attributes a JSON object, and numbers finite.
+- Sets have names of their own, apart from the keys. `GET` and `DEL` don't work on them, so delete a set with `VEC.DROP`. A set stays when its last vector is removed.
+- `VEC.DROP` makes the set disappear at once and then deletes its vectors in steps. If a merge brings back the set before the last step, or after a crash in between, the vectors that weren't deleted yet are in it again.
 
 ## Scores
 
@@ -38,17 +55,17 @@ Scores depend on how the set compares vectors. Use what the maker of your embedd
 
 ## Filters, branches and transactions
 
-- **Filters** are the [expressions of Redis](https://redis.io/docs/latest/develop/data-types/vector-sets/filtered-search/): `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `and`, `or`, `not`, arithmetic and parentheses. A vector without one of the fields is never found, even with `or`, and `not` applies only to what is right behind it, so write `not (.year == 1999)`.
+- **Filters** are the same [expressions as in Redis](https://redis.io/docs/latest/develop/data-types/vector-sets/filtered-search/): `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `and`, `or`, `not`, arithmetic and parentheses. A vector without one of the fields is never found, even with `or`, and `not` applies only to what is right behind it, so write `not (.year == 1999)`.
 - **Branches:** a set can be changed and searched in each branch. The branches share the vectors that they have in common, on disk and in memory. A merge works for each vector, like for any other key.
-- **Transactions:** `MULTI` can store a vector together with other keys. To add one only if nothing similar is there, let everyone who adds one also write to the same ordinary key. `WATCH` that key, search, and then add the vector and write to the key in `MULTI`.
+- **Together with keys:** a vector can be stored in [the same request](commands.md#several-commands-together) as keys, and then both are saved or neither.
 
 ## Search by words and vectors together
 
 Vectors find what has a similar meaning, but are bad at names, numbers and error codes. Words find exactly those, but miss what is said differently. `VEC.SEARCH` does both. Put the text into an attribute, and pass the question twice, as words and as a vector:
 
 ```sh
-redis-cli -p 8089 VADD facts VALUES 3 0.1 0.9 0.2 fact-1 SETATTR '{"text":"The deploy fails with E1042 if the disk is full"}'
-redis-cli -p 8089 VEC.SEARCH facts TEXT text "what does E1042 mean" VALUES 3 0.2 0.8 0.1 COUNT 5
+tortoise VADD facts VALUES 3 0.1 0.9 0.2 fact-1 SETATTR '{"text":"The deploy fails with E1042 if the disk is full"}'
+tortoise VEC.SEARCH facts TEXT text "what does E1042 mean" VALUES 3 0.2 0.8 0.1 COUNT 5
 ```
 
 - **Together:** each search ranks the elements by itself, and an element gets 1 / (60 + rank) points from each of the two. So those that both find come first. This is called reciprocal rank fusion. The score is the sum. From each search, the best 100 count, or four times `COUNT` if that is more.
@@ -58,16 +75,6 @@ redis-cli -p 8089 VEC.SEARCH facts TEXT text "what does E1042 mean" VALUES 3 0.2
 - **Filters** and branches work as in `VSIM`. With a filter, only the elements that it lets through count when it comes to how rare a word is.
 
 Nothing has to be set up, and writes don't get slower. The first search in an attribute counts the words of all texts, and keeps that in memory for the next ones, together with the vectors. The words can have up to a quarter of `TORTOISE_VECTOR_MEMORY_MB`. On a machine with 4 cores and with 100,000 texts of about 40 words, later searches took 6 ms by words, and 11 ms by words and vectors together, compared to 3 ms by vectors alone. The words took up 23 MB. Without room for them, a search by words took 27 ms.
-
-## Differences from Redis
-
-- Redis only compares by cosine, so it has no `VEC.CREATE`. It has no `VEC.SEARCH` either, but `FT.HYBRID`, which works on an index of keys.
-- Every search looks at all vectors of the set, so it finds the best ones ([almost certainly](#speed-and-memory)). Redis only finds most of them, but is faster in large sets. The options `EF`, `M`, `CAS`, `FILTER-EF`, `TRUTH` and `NOTHREAD` only matter for the way Redis searches, so they change nothing here.
-- Vectors are stored as they are, and Redis rounds them by default. Scores can therefore differ slightly. `NOQUANT` is accepted, and `Q8`, `BIN`, `REDUCE` and `VEMB` with `RAW` are errors.
-- Sets have names of their own, apart from the keys. `GET`, `SET`, `EXISTS`, `DEL` and `WATCH` don't work on them, so delete a set with `VEC.DROP`. A set stays when its last vector is removed.
-- `VEC.DROP` makes the set disappear at once and then deletes its vectors in steps. If a merge brings back the set before the last step, or after a crash in between, the vectors that weren't deleted yet are in it again.
-- Names of elements must be UTF-8 text, attributes a JSON object, and numbers finite.
-- `VLINKS` and `VRANDMEMBER` don't exist.
 
 ## Speed and memory
 

@@ -1,5 +1,6 @@
 use thiserror::Error;
 
+use crate::client::ClientError;
 use crate::datastore::MAX_KEY_LEN;
 
 #[derive(Error, Debug)]
@@ -116,6 +117,15 @@ pub enum DatastoreError {
 
     #[error("Could not get random bytes: {0}")]
     Random(String),
+}
+
+impl From<ClientError> for DatastoreError {
+    fn from(e: ClientError) -> DatastoreError {
+        match e {
+            ClientError::Connection(e) => e.into(),
+            refused => std::io::Error::other(format!("it answered: {refused}")).into(),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, DatastoreError>;

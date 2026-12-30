@@ -6,3 +6,4 @@ wal.log
 *.pem
 !/tests/formats/**/wal.log
 .DS_Store
+__pycache__/

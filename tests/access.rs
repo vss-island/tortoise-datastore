@@ -5,7 +5,7 @@ mod client;
 use std::time::Duration;
 
 use client::{command, Client, Server, ADMIN};
-use tortoise_datastore::{AccessControl, LsmEngine};
+use tortoise_datastore::{AccessControl, ClientError, LsmEngine};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Needs {
@@ -19,7 +19,7 @@ enum Needs {
 
 /// Every command that uses data, on the branch "mine", and the least that a token has to allow
 /// for it. The last ones are about another branch.
-const COMMANDS: [(&[&str], Needs); 50] = [
+const COMMANDS: [(&[&str], Needs); 49] = [
     (&["GET", "a"], Needs::Read),
     (&["MGET", "a"], Needs::Read),
     (&["EXISTS", "a"], Needs::Read),
@@ -64,13 +64,15 @@ const COMMANDS: [(&[&str], Needs); 50] = [
     (&["BACKUP.LIST"], Needs::ReadAll),
     (&["BACKUP.CREATE"], Needs::WriteAll),
     (&["TOKEN.CREATE", "*", "WRITE"], Needs::Admin),
-    (&["COPY.FOLLOW", "1"], Needs::Admin),
     (&["TOKEN.LIST"], Needs::Admin),
     (&["TOKEN.REVOKE", "none"], Needs::Admin),
     (&["BRANCH.CHANGES", "other"], Needs::ReadAll),
     (&["BRANCH.USE", "other"], Needs::ReadAll),
     (&["BRANCH.USE", "main"], Needs::ReadAll),
 ];
+
+/// These are about what a connection remembers, and in Tortoise's own protocol it doesn't.
+const ONLY_REDIS: [&str; 3] = ["WATCH", "UNWATCH", "BRANCH.USE"];
 
 #[tokio::test]
 async fn every_command_checks_the_token() {
@@ -98,6 +100,26 @@ async fn every_command_checks_the_token() {
                 "{parts:?} with {access} on {branch}: {answer}"
             );
         }
+        let own = (&["COPY.FOLLOW", "1"][..], Admin);
+        for (parts, needs) in COMMANDS.into_iter().chain([own]) {
+            if ONLY_REDIS.contains(&parts[0]) {
+                continue;
+            }
+            let mut client = server.native("mine", Some(&token.0)).await.unwrap();
+            let answer = client.call(parts).await;
+            let refused = matches!(&answer, Err(ClientError::Refused(e)) if e.code == "NOPERM");
+            assert_eq!(
+                refused,
+                !allowed.contains(&needs),
+                "{parts:?} with {access} on {branch}: {answer:?}"
+            );
+        }
+        // Several commands need what each of them needs.
+        let mut client = server.native("mine", Some(&token.0)).await.unwrap();
+        let read = [&["GET", "a"][..], &["GET", "b"]];
+        assert!(client.transact(&read).await.is_ok());
+        let write = [&["GET", "a"][..], &["SET", "a", "1"]];
+        assert_eq!(client.transact(&write).await.is_ok(), access == "write");
         // A transaction needs what its commands need.
         let mut client = server.log_in(&["mine", &token.0]).await;
         client.expect(&["MULTI"], "OK").await;
@@ -110,6 +132,18 @@ async fn every_command_checks_the_token() {
             _ => client.expect_error(&["EXEC"], "NOPERM").await,
         }
     }
+    let mut stranger = server.native("mine", None).await.unwrap();
+    for parts in COMMANDS
+        .map(|(parts, _)| parts)
+        .iter()
+        .chain([&&["PING"][..], &&["NONSENSE"][..]])
+    {
+        match stranger.call(parts).await {
+            Err(ClientError::Refused(e)) => assert_eq!(e.code, "NOAUTH", "{parts:?}"),
+            other => panic!("{parts:?}: {other:?}"),
+        }
+    }
+    assert!(server.native("mine", Some("wrong")).await.is_err());
     let mut stranger = server.connect().await;
     for (parts, _) in COMMANDS {
         stranger.expect_error(parts, "NOAUTH").await;

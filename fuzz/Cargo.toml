@@ -43,3 +43,10 @@ path = "fuzz_targets/table.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false

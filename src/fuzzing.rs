@@ -1,16 +1,19 @@
 //! What the fuzzers run. Each function takes any bytes, and panics if Tortoise does something
 //! that it must never do. Only in tests and in builds of `cargo fuzz`, see docs/testing.md.
 
+use std::collections::HashSet;
 use std::path::Path;
 
-use crate::resp::converse;
+use crate::native::{encode_request, read_answer, FRAME_START, GREETING};
+use crate::server::converse;
 use crate::LsmEngine;
 
 pub use crate::datastore::fuzzing::{log, table};
+pub use crate::native::read_in_pieces as frames;
 pub use crate::resp::parse_in_pieces as requests;
 
 /// Runs commands on an empty store in `dir`: one in each line, with spaces between its parts.
-/// Every command must get exactly one answer, and nothing may break the server.
+/// Every command must get exactly one answer in either protocol, and nothing may break the server.
 pub fn commands(dir: &Path, input: &[u8]) {
     let mut lines: Vec<&[u8]> = input
         .split(|byte| *byte == b'\n')
@@ -46,6 +49,28 @@ pub fn commands(dir: &Path, input: &[u8]) {
             rest = after_reply(rest).unwrap_or_else(|| panic!("no whole answer to {line}"));
         }
         assert!(rest.is_empty(), "more answers than commands");
+
+        // It would make a copy of this server out of the client.
+        lines.retain(|line| !line.to_ascii_uppercase().starts_with(b"COPY.FOLLOW"));
+        let mut sent = GREETING.to_vec();
+        for (id, line) in (1..).zip(&lines) {
+            let parts: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
+            encode_request(&mut sent, id, "", &[parts]);
+        }
+        let answers = converse(engine.clone(), sent).await;
+        let mut rest = answers.strip_prefix(GREETING).expect("a greeting");
+        let mut waiting: HashSet<u32> = (1..).take(lines.len()).collect();
+        while let Some((start, after)) = rest.split_first_chunk::<FRAME_START>() {
+            let length = u32::from_le_bytes(start[..4].try_into().unwrap()) as usize - 4;
+            let id = u32::from_le_bytes(start[4..].try_into().unwrap());
+            assert!(waiting.remove(&id), "no request waits for answer {id}");
+            assert!(read_answer(&after[..length]).is_some(), "a garbled answer");
+            rest = &after[length..];
+        }
+        assert!(
+            rest.is_empty() && waiting.is_empty(),
+            "no answer to {waiting:?}"
+        );
         assert!(engine.is_writable(), "the store doesn't work any more");
     });
 }
@@ -178,6 +203,11 @@ mod tests {
     #[test]
     fn requests() {
         repeat("requests", 20_000, super::requests);
+    }
+
+    #[test]
+    fn frames() {
+        repeat("frames", 20_000, super::frames);
     }
 
     #[test]

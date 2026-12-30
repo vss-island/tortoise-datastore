@@ -18,8 +18,8 @@ use tempfile::TempDir;
 fn server_command(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
     command
+        .env("TORTOISE_MONITORING_ADDR", "127.0.0.1:0")
         .env("TORTOISE_ADDR", "127.0.0.1:0")
-        .env("TORTOISE_RESP_ADDR", "127.0.0.1:0")
         .env("TORTOISE_DATA_DIR", dir)
         .env("NO_COLOR", "1")
         .env_remove("RUST_LOG")
@@ -157,9 +157,9 @@ fn metrics_describe_commands_without_naming_keys_or_branches() {
 
     let metrics = server.get("/metrics");
     for line in [
-        r#"tortoise_resp_commands_total{command="GET",result="ok"} 1"#,
-        r#"tortoise_resp_commands_total{command="unknown",result="ERR"} 1"#,
-        r#"tortoise_resp_command_seconds_count{command="GET"} 1"#,
+        r#"tortoise_commands_total{command="GET",result="ok"} 1"#,
+        r#"tortoise_commands_total{command="unknown",result="ERR"} 1"#,
+        r#"tortoise_command_seconds_count{command="GET"} 1"#,
         "tortoise_branches 2",
         "tortoise_writable 1",
         "tortoise_log_write_seconds_count 1",
@@ -444,7 +444,7 @@ fn a_copy_follows_and_takes_over() {
     // The copy itself is without TLS, so that the test can talk to it.
     let leader = Server::start(&settings);
     let port = leader.resp_address.rsplit_once(':').unwrap().1;
-    let address = format!("rediss://localhost:{port}");
+    let address = format!("tortoises://localhost:{port}");
     let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
     connector.set_ca_file(&cert).unwrap();
     let connector = connector.build();
@@ -489,14 +489,21 @@ fn a_copy_follows_and_takes_over() {
         &["BRANCH.DROP", "b"],
         &["TOKEN.REVOKE", id],
         &["TOKEN.CREATE", "b", "READ"],
-        &["COPY.FOLLOW", "1"],
         &["INFO"],
     ]);
     assert!(
         refused.starts_with("+OK\r\n$3\r\none\r\n-READONLY"),
         "{refused}"
     );
-    assert_eq!(refused.matches("-READONLY").count(), 5, "{refused}");
+    assert_eq!(refused.matches("-READONLY").count(), 4, "{refused}");
+    // A copy can't have copies of its own.
+    let follow = Command::new(env!("CARGO_BIN_EXE_tortoise"))
+        .args(["-u", &format!("tortoise://{}", copy.resp_address)])
+        .args(["COPY.FOLLOW", "1"])
+        .env("TORTOISE_TOKEN", ADMIN)
+        .output()
+        .unwrap();
+    assert!(follow.stderr.starts_with(b"READONLY"), "{follow:?}");
     assert!(refused.contains("role:slave\r\nmaster_link_status:up"));
     assert!(ask(&[&["INFO"]]).contains("role:master\r\nconnected_slaves:1"));
     let log_in: &[&[&str]] = &[&["AUTH", token]];
@@ -533,7 +540,7 @@ fn a_copy_follows_and_takes_over() {
 fn a_server_that_is_stopped_passes_on_every_confirmed_write() {
     for _ in 0..3 {
         let mut leader = Server::start(&[]);
-        let address = format!("redis://{}", leader.resp_address);
+        let address = format!("tortoise://{}", leader.resp_address);
         let copy = Server::start(&[("TORTOISE_FOLLOW", &address)]);
         leader.commands(&[&["SET", "ready", "yes"]]);
         wait_for(&copy, &[&["GET", "ready"]], |answer| answer.contains("yes"));
@@ -587,7 +594,7 @@ fn a_server_that_is_stopped_passes_on_every_confirmed_write() {
 fn a_copy_that_was_too_slow_starts_over() {
     let admin = [("TORTOISE_ADMIN_TOKEN", ADMIN)];
     let leader = Server::start(&admin);
-    let address = format!("redis://{}", leader.resp_address);
+    let address = format!("tortoise://{}", leader.resp_address);
     let copy = Server::start(&[admin[0], ("TORTOISE_FOLLOW", &address)]);
     let log_in: &[&str] = &["AUTH", ADMIN];
     let made = leader.commands(&[
@@ -660,9 +667,9 @@ fn a_copy_needs_the_right_token_and_certificate() {
         ("TORTOISE_TLS_KEY", &key),
     ]);
     let port = leader.resp_address.rsplit_once(':').unwrap().1;
-    let address = format!("rediss://localhost:{port}");
-    let by_number = format!("rediss://127.0.0.1:{port}");
-    let plain = format!("redis://localhost:{port}");
+    let address = format!("tortoises://localhost:{port}");
+    let by_number = format!("tortoises://127.0.0.1:{port}");
+    let plain = format!("tortoise://localhost:{port}");
     let wrong = "another-admin-token-for-tests";
     for (address, ca, token, reason) in [
         (&address, &cert, wrong, "WRONGPASS"),
@@ -676,7 +683,7 @@ fn a_copy_needs_the_right_token_and_certificate() {
             ("TORTOISE_FOLLOW", address.as_str()),
             ("TORTOISE_FOLLOW_TOKEN", token),
         ];
-        if address.starts_with("rediss") {
+        if address.starts_with("tortoises") {
             settings.push(("TORTOISE_FOLLOW_CA", ca));
         }
         let copy = Server::start(&settings);

@@ -9,6 +9,13 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// each of their keys while other writes wait.
 pub(crate) const MAX_KEYS: usize = 1000;
 pub(crate) const MAX_VALUE_LEN: usize = 4 * 1024 * 1024;
+/// The most that the arguments of one command can take up: the largest value, and some room for
+/// its key and options.
+pub(crate) const MAX_COMMAND_BYTES: usize = MAX_VALUE_LEN + 64 * 1024;
+/// Enough for the largest update, in which each of 1,000 conditions and changes has 3 arguments.
+pub(crate) const MAX_ARGUMENTS: usize = 8 * 1024;
+/// How long a client may take to send a token. Those without one take up places that others need.
+pub(crate) const TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How much work the server takes on at once. Refusing more at once keeps memory bounded, and the
 /// requests that were accepted fast.

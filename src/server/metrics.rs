@@ -5,39 +5,38 @@ use prometheus::core::Collector;
 use prometheus::proto::MetricFamily;
 use prometheus::{Gauge, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts};
 
-use super::reply::Reply;
+use crate::commands::Reply;
 use crate::copying::Progress;
 use crate::metrics::SECONDS;
 
 /// Counts commands and connections.
-pub struct RespMetrics {
+pub struct ServerMetrics {
     commands: IntCounterVec,
     seconds: HistogramVec,
-    pub(super) connections: IntGauge,
-    pub(super) copies: IntGauge,
+    pub(crate) connections: IntGauge,
+    pub(crate) copies: IntGauge,
     progress: Mutex<Vec<Weak<Progress>>>,
     pub(crate) following: IntGauge,
     /// Only set on a server that follows another one.
     heard_leader: Mutex<Option<Instant>>,
 }
 
-impl Default for RespMetrics {
-    fn default() -> RespMetrics {
+impl Default for ServerMetrics {
+    fn default() -> ServerMetrics {
         let commands = Opts::new(
-            "tortoise_resp_commands_total",
+            "tortoise_commands_total",
             "Answered commands. The result is ok or the first word of the error.",
         );
         let seconds = HistogramOpts::new(
-            "tortoise_resp_command_seconds",
+            "tortoise_command_seconds",
             "Time from reading a command to having its answer.",
         )
         .buckets(SECONDS.to_vec());
         let valid = "the names and labels are valid";
-        RespMetrics {
+        ServerMetrics {
             commands: IntCounterVec::new(commands, &["command", "result"]).expect(valid),
             seconds: HistogramVec::new(seconds, &["command"]).expect(valid),
-            connections: IntGauge::new("tortoise_resp_connections", "Connected clients.")
-                .expect(valid),
+            connections: IntGauge::new("tortoise_connections", "Connected clients.").expect(valid),
             copies: IntGauge::new(
                 "tortoise_copies",
                 "Servers that are connected to be a copy of this one.",
@@ -60,7 +59,7 @@ fn seconds(name: &str, help: &str, value: Duration) -> Vec<MetricFamily> {
     gauge.collect()
 }
 
-impl RespMetrics {
+impl ServerMetrics {
     pub(crate) fn collect(&self) -> Vec<MetricFamily> {
         let mut families = [
             self.commands.collect(),
@@ -87,7 +86,7 @@ impl RespMetrics {
         families
     }
 
-    pub(super) fn new_copy(&self) -> Arc<Progress> {
+    pub(crate) fn new_copy(&self) -> Arc<Progress> {
         let new = Arc::new(Progress::new());
         let mut all = self.progress.lock().unwrap();
         all.retain(|progress| progress.strong_count() > 0);
@@ -96,7 +95,7 @@ impl RespMetrics {
     }
 
     /// Whether any copy has been connected since the start.
-    pub(super) fn had_copies(&self) -> bool {
+    pub(crate) fn had_copies(&self) -> bool {
         !self.progress.lock().unwrap().is_empty()
     }
 
@@ -112,12 +111,12 @@ impl RespMetrics {
     }
 
     /// `None` on a server that doesn't follow another one.
-    pub(super) fn leader_silence(&self) -> Option<Duration> {
+    pub(crate) fn leader_silence(&self) -> Option<Duration> {
         self.heard_leader.lock().unwrap().map(|at| at.elapsed())
     }
 
     /// `command` must come from a fixed list, or clients could create any number of time series.
-    pub(super) fn record(&self, command: &'static str, started: Instant, reply: &Reply) {
+    pub(crate) fn record(&self, command: &'static str, started: Instant, reply: &Reply) {
         let result = match reply {
             Reply::Failure(failure) => failure.code,
             _ => "ok",

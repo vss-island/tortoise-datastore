@@ -23,8 +23,8 @@ Settings are environment variables, and all of them are optional.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `TORTOISE_ADDR` | `127.0.0.1:8088` | Address and port for [monitoring](#health-and-metrics) over HTTP. |
-| `TORTOISE_RESP_ADDR` | `127.0.0.1:8089` | Address and port for clients. Servers on the same machine each need their own two. |
+| `TORTOISE_ADDR` | `127.0.0.1:8089` | Address and port for clients. |
+| `TORTOISE_MONITORING_ADDR` | `127.0.0.1:8088` | Address and port for [monitoring](#health-and-metrics) over HTTP. Servers on the same machine each need their own two. |
 | `TORTOISE_DATA_DIR` | `data` | Folder for the data files. Created if it is missing. |
 | `TORTOISE_BACKUP_DIR` | not set | Folder for [backups](recovery.md#back-up-and-restore). Created if it is missing. |
 | `TORTOISE_TLS_CERT` | not set | Certificate chain file, in PEM format. Set it together with the key to use [TLS](#tls). |
@@ -36,7 +36,7 @@ Settings are environment variables, and all of them are optional.
 | `TORTOISE_VECTOR_MEMORY_MB` | `1024` | How much memory to use for [vectors](vectors.md#speed-and-memory) that were searched, and for the words in their attributes. |
 | `TORTOISE_BLOCK_MEMORY_MB` | `128` | How much memory to use for blocks of data files that were read for single keys, so that reading them again is faster. `0` turns this off. |
 | `TORTOISE_RECENT_MEMORY_MB` | `256` | Memory for changes that are not in a data file yet, over all branches together. Above it, Tortoise moves some to data files early, so less memory means more and smaller files. Writes only wait at twice as much. The whole server needs more than this, up to about twice as much when it starts. |
-| `TORTOISE_FOLLOW` | not set | Address of the server to be [a live copy](recovery.md#keep-a-live-copy-on-another-server) of, like `rediss://first.example:8089`, or `redis://` if it has no TLS. |
+| `TORTOISE_FOLLOW` | not set | Address of the server to be [a live copy](recovery.md#keep-a-live-copy-on-another-server) of, like `tortoises://first.example:8089`, or `tortoise://` if it has no TLS. |
 | `TORTOISE_FOLLOW_TOKEN` | `TORTOISE_ADMIN_TOKEN` | Admin token of that server, if it has another one. |
 | `TORTOISE_FOLLOW_CA` | not set | Certificate authority to trust for that server, in PEM format, besides those of the system. |
 | `RUST_LOG` | `warn,server=info,`<br>`tortoise_datastore::copying=info` | Log filter. For example, `info` also logs how data files are merged. |
@@ -44,7 +44,7 @@ Settings are environment variables, and all of them are optional.
 For example:
 
 ```sh
-TORTOISE_RESP_ADDR=127.0.0.1:9000 TORTOISE_DATA_DIR=/tmp/tortoise cargo run --release --bin server
+TORTOISE_ADDR=127.0.0.1:9000 TORTOISE_DATA_DIR=/tmp/tortoise cargo run --release --bin server
 ```
 
 ### Listen on other addresses
@@ -59,7 +59,7 @@ With a certificate, both ports only accept TLS. To try it locally, make a self-s
 openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj '/CN=localhost' \
   -addext 'subjectAltName=DNS:localhost' -keyout key.pem -out cert.pem
 TORTOISE_TLS_CERT=cert.pem TORTOISE_TLS_KEY=key.pem cargo run --release --bin server
-redis-cli --tls --cacert cert.pem -h localhost -p 8089 PING
+TORTOISE_CA=cert.pem tortoise -u tortoises://localhost PING
 ```
 
 Run the last command in a second terminal.
@@ -77,6 +77,12 @@ The data is in the volume, and the server doesn't run as root. A folder of your 
 
 The `127.0.0.1` after each `-p` keeps the server reachable from your own machine only. Read [the note on other addresses](#listen-on-other-addresses) before you change that. In a container the server always needs an [admin token](access.md), because it can't tell who can reach it. Keep the token, as you need it for every connection.
 
+The image also has [the command line tool](commands.md#from-the-command-line):
+
+```sh
+docker exec -e TORTOISE_TOKEN=$TORTOISE_ADMIN_TOKEN tortoise tortoise SET user:1 Ada
+```
+
 ## Health and metrics
 
 These are served over HTTP, on a port of their own, because that is what monitoring tools use.
@@ -90,15 +96,15 @@ Worth an alert:
 
 - `tortoise_writable` is 0: the log failed, for example because of a broken disk. Restart the server.
 - `tortoise_log_write_failures_total` or `tortoise_data_file_failures_total` goes up: often a full disk.
-- `tortoise_resp_commands_total` with result `BUSY` or `FAILED` goes up: more commands at once than the server allows, or a problem with the server or its disk.
-- `tortoise_resp_command_seconds`, `tortoise_log_write_seconds` and `tortoise_log_rewrite_seconds` show where time goes.
+- `tortoise_commands_total` with result `BUSY` or `FAILED` goes up: more commands at once than the server allows, or a problem with the server or its disk.
+- `tortoise_command_seconds`, `tortoise_log_write_seconds` and `tortoise_log_rewrite_seconds` show where time goes.
 - With a [live copy](recovery.md#keep-a-live-copy-on-another-server), `tortoise_copies` is lower than it should be, or `tortoise_copy_behind_seconds` stays high: the copy lacks changes that are that old. On the copy, `tortoise_following` is 0 while it isn't connected or not complete yet, and `tortoise_following_silence_seconds` tells for how long it has heard nothing.
 - `tortoise_vector_reads_total` keeps going up while `tortoise_vector_memory_bytes` is near its limit: searches read vectors from disk each time. Raise `TORTOISE_VECTOR_MEMORY_MB`.
 - `tortoise_block_reads_total` goes up much faster than `tortoise_block_hits_total`: few reads find their block in memory. If `tortoise_block_memory_bytes` is also near its limit and reads are too slow, raise `TORTOISE_BLOCK_MEMORY_MB`. That doesn't help if most keys are read only once, or for values above about 64 KB, which are never kept.
 
 ## Overload
 
-Above `TORTOISE_MAX_REQUESTS`, a command gets a `BUSY` error right away and has no effect, so it is safe to send again. The same happens if the large commands that are arriving at one moment, or the transactions that aren't finished, take up too much memory together. `/health` and `/metrics` are still answered.
+Above `TORTOISE_MAX_REQUESTS`, a command gets a `BUSY` error right away and has no effect, so it is safe to send again. The same happens if the large commands that are arriving at one moment, or the [transactions](redis.md#transactions) that aren't finished, take up too much memory together. `/health` and `/metrics` are still answered.
 
 A client has 30 seconds to send each command, and 10 seconds to send a token after it connects, or is disconnected. Otherwise a connection can stay open and idle. Up to 10,000 clients can be connected, or fewer if the system allows less than 22,000 open files.
 

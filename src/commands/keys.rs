@@ -6,13 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 use super::arguments::Arguments;
-use super::parser::MAX_COMMAND_BYTES;
 use super::reply::{Failure, Reply};
 use super::run_in_order;
 use super::vectors::VectorCommand;
 use crate::blocking::run_blocking;
 use crate::datastore::{key_range, Record};
-use crate::limits::MAX_KEYS;
+use crate::limits::{MAX_COMMAND_BYTES, MAX_KEYS};
 use crate::{
     Branch, Condition, Edit, Expected, Key, PageLimit, Result, Snapshot, Update, Updated, Value,
     Version,
@@ -394,16 +393,20 @@ impl UpdateWrite {
             }
             (Updated::Done { versions, .. }, Answer::Versions) => {
                 let versions = versions.into_iter().map(|written| written.version.into());
-                Reply::List(vec![
-                    Reply::Status("UPDATED"),
-                    Reply::List(versions.collect()),
+                Reply::Record(vec![
+                    ("status", Reply::Status("UPDATED")),
+                    ("versions", Reply::List(versions.collect())),
                 ])
             }
             (Updated::Refused(keys), Answer::Versions) => {
-                let keys = keys
-                    .into_iter()
-                    .map(|current| Reply::List(vec![current.key.into(), current.version.into()]));
-                Reply::List(vec![Reply::Status("REFUSED"), Reply::List(keys.collect())])
+                let keys = keys.into_iter().map(|current| {
+                    let version = current.version.into();
+                    Reply::Record(vec![("key", current.key.into()), ("version", version)])
+                });
+                Reply::Record(vec![
+                    ("status", Reply::Status("REFUSED")),
+                    ("keys", Reply::List(keys.collect())),
+                ])
             }
             (Updated::Refused(_), _) => Reply::Null,
         })
@@ -476,6 +479,8 @@ pub struct Transaction {
     pub watched: Vec<Watched>,
     /// A command that fails gets its own answer, and the others still take effect.
     pub separate: bool,
+    /// Roughly what it takes up in memory.
+    pub bytes: usize,
 }
 
 /// What a transaction does if the branch is as it is in a snapshot.
@@ -488,6 +493,33 @@ struct Plan {
 impl Transaction {
     pub fn writes(&self) -> bool {
         self.commands.iter().any(KeyCommand::is_write)
+    }
+
+    /// Adds a command, unless it can't be together with those before it.
+    pub fn add(&mut self, command: KeyCommand) -> std::result::Result<(), Failure> {
+        let writes = command.is_write() || self.writes();
+        let needs_none = |command: &KeyCommand| command.needs_no_writes();
+        if writes && (needs_none(&command) || self.commands.iter().any(needs_none)) {
+            return Err(Failure::new(
+                "KV.GET and commands that go through many keys, like KV.SCAN and VSIM, only work in \
+                 transactions that don't change anything",
+            ));
+        }
+        let keys: usize = self.commands.iter().map(KeyCommand::key_count).sum();
+        if keys + command.key_count() > MAX_KEYS {
+            return Err(Failure::new(format!(
+                "A transaction can have up to {MAX_KEYS} keys"
+            )));
+        }
+        self.bytes += command.bytes();
+        if self.bytes > MAX_COMMAND_BYTES {
+            return Err(Failure::new(format!(
+                "The transaction is too large. The most is {MAX_COMMAND_BYTES} bytes. For more, \
+                 make the changes in a branch and merge it"
+            )));
+        }
+        self.commands.push(command);
+        Ok(())
     }
 
     /// Works on a snapshot, and then makes the changes if everything that was read is still the
@@ -608,7 +640,10 @@ fn answer_first(
 
 fn with_version(record: Record) -> Reply {
     let version = record.version();
-    Reply::List(vec![record.value.into(), version.into()])
+    Reply::Record(vec![
+        ("value", record.value.into()),
+        ("version", version.into()),
+    ])
 }
 
 /// A snapshot with changes on top that have not been made yet.
@@ -708,13 +743,16 @@ impl View<'_> {
                     let version = record.version();
                     let value_len = record.value.as_ref().map_or(0, |value| value.len());
                     self.count_bytes(record.key.len() + value_len)?;
-                    items.push(Reply::List(vec![
-                        record.key.into(),
-                        record.value.into(),
-                        version.into(),
+                    items.push(Reply::Record(vec![
+                        ("key", record.key.into()),
+                        ("value", record.value.into()),
+                        ("version", version.into()),
                     ]));
                 }
-                Reply::List(vec![page.next.into(), Reply::List(items)])
+                Reply::Record(vec![
+                    ("next", page.next.into()),
+                    ("items", Reply::List(items)),
+                ])
             }
             KeyCommand::CountExisting(keys) => {
                 let mut count = 0;

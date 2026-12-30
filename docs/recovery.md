@@ -10,10 +10,10 @@
 Set `TORTOISE_BACKUP_DIR`, ideally to a folder on another disk. Then ask the running server for a backup:
 
 ```sh
-redis-cli -p 8089 BACKUP.CREATE
+tortoise BACKUP.CREATE
 ```
 
-It copies the whole store, with all branches, as it is at that moment. The answer comes once the copy is complete and has been read back, and has the name of its folder. That can take [longer than some clients wait](commands.md#connect) by default. `BACKUP.LIST` lists the complete backups, oldest first. With [tokens](access.md) on, making a backup needs one that can write to `*`, and listing them one that can read it.
+It copies the whole store, with all branches, as it is at that moment. The answer comes once the copy is complete and has been read back, and has the name of its folder. That can take longer than some clients wait. `BACKUP.LIST` lists the complete backups, oldest first. With [tokens](access.md) on, making a backup needs one that can write to `*`, and listing them one that can read it.
 
 Reads and writes go on during a backup. Each backup is complete on its own. Data files that the backup before has too are stored only once, as hard links, so a backup takes little room if little has changed. `new_bytes` in the answer says how much. The server makes one at a time and never deletes any, so remove old ones yourself, in any order. If the file system has no hard links, each backup takes as much room as the store.
 
@@ -41,8 +41,8 @@ Access tokens are not part of a backup, because restoring them could bring back 
 A second server can hold a copy that is at most moments behind, to take over if the first one fails. Start it with an empty data folder, the same admin token, and the address of the first server:
 
 ```sh
-TORTOISE_ADDR=127.0.0.1:9088 TORTOISE_RESP_ADDR=127.0.0.1:9089 TORTOISE_DATA_DIR=copy \
-  TORTOISE_FOLLOW=redis://127.0.0.1:8089 cargo run --release --bin server
+TORTOISE_ADDR=127.0.0.1:9089 TORTOISE_MONITORING_ADDR=127.0.0.1:9088 TORTOISE_DATA_DIR=copy \
+  TORTOISE_FOLLOW=tortoise://127.0.0.1:8089 cargo run --release --bin server
 ```
 
 It logs `Now a copy of` once it has everything. Until then, it answers with what it has so far. After a restart of either server it connects again by itself, and only gets the data files that it lacks.
@@ -53,7 +53,7 @@ It logs `Now a copy of` once it has everything. Until then, it answers with what
 
 ### Let the copy take over
 
-1. If the first server still runs, stop it, and it passes on what is left. If it doesn't, `INFO` on the copy shows for how long it has heard nothing, as `master_last_io_seconds_ago`.
+1. If the first server still runs, stop it, and it passes on what is left. If it doesn't, [the metrics](operations.md#health-and-metrics) of the copy show for how long it has heard nothing, as `tortoise_following_silence_seconds`.
 2. Make sure that the first server won't be started again by itself. Tortoise doesn't check that, and two servers that both take changes can't be brought together again.
 3. Restart the copy without `TORTOISE_FOLLOW`, and point the clients to it.
 4. To use the first server again, let it follow the new one, with an empty data folder. Keep the old one until you know that nothing in it is missing.
@@ -74,7 +74,7 @@ Stop the server, start the new version with the same data folder, and it reads t
 
 There is no way back once the new version has stored something that the old one doesn't know. The old one then usually refuses to start and changes nothing. Versions from before vectors do open a store that has some, and show them as ordinary keys. So make a [backup](#back-up-and-restore) before you upgrade.
 
-Earlier versions had an HTTP API instead of the Redis protocol. Clients have to change to the [commands](commands.md), because HTTP is now only for monitoring.
+Earlier versions had an HTTP API, which is now only for monitoring, so clients have to change to the [commands](commands.md). Later, `TORTOISE_ADDR` was the address for monitoring, and `TORTOISE_RESP_ADDR` the one for clients. They are now `TORTOISE_MONITORING_ADDR` and `TORTOISE_ADDR`, and the server refuses to start if the old name is set. `TORTOISE_FOLLOW` starts with `tortoise://` or `tortoises://` instead of `redis://` or `rediss://`, and `resp_` is gone from the names of the metrics.
 
 Keys that start with a NUL character are now reserved. If an earlier version stored any, `KV.SCAN` only lists them with `PREFIX` and that character, and no command can change them, so give them other names before you upgrade.
 
