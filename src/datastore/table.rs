@@ -48,8 +48,9 @@ const BLOCK_SIZE: usize = 4096;
 const MIN_SAVED: usize = 8;
 /// LZ4 can't make anything smaller than this.
 const MAX_RATIO: u64 = 255;
-/// The blocks that start in the same stretch of this many bytes, without compression, are kept in memory together for
-/// searches, and have an index together. Each is a part, numbered by its stretch.
+/// The blocks that start in the same stretch of this many bytes, without compression, are kept in
+/// memory together for searches, and have an index together. Each is a part, numbered by its
+/// stretch.
 const PART_SIZE: u64 = 256 * 1024;
 const FOOTER_SIZE: usize = 24;
 const CRC_SIZE: usize = 4;
