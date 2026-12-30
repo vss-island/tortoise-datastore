@@ -135,6 +135,16 @@ impl MergePlan {
         let key = change.key.clone();
         let step = if current == change.after {
             Step::Nothing
+        } else if let Some((expected, side)) = self.options.resolved.get(&change.key) {
+            // Even if this is no conflict any more. Who resolved it has seen something else.
+            match (
+                expected.holds(record.as_ref().and_then(Record::version)),
+                side,
+            ) {
+                (true, Side::Branch) => write(record.as_ref(), change),
+                (true, Side::Parent) => Step::Nothing,
+                (false, _) => conflict(record.as_ref(), change),
+            }
         } else if current == change.before {
             write(record.as_ref(), change)
         } else {
@@ -146,15 +156,6 @@ impl MergePlan {
 
     /// What to do with a key that both changed to different values, given what the parent has.
     fn settle(&self, change: Change, current: Option<&Record>) -> Step {
-        let version = current.and_then(Record::version);
-        if let Some((expected, side)) = self.options.resolved.get(&change.key) {
-            if expected.holds(version) {
-                return match side {
-                    Side::Branch => write(current, change),
-                    Side::Parent => Step::Nothing,
-                };
-            }
-        }
         let on_conflict = self.options.on_conflict;
         let parent = current.and_then(|record| record.value.as_ref());
         if let (true, Some(after), Some(parent)) = (self.options.by_field, &change.after, parent) {
@@ -170,13 +171,7 @@ impl MergePlan {
         match on_conflict {
             OnConflict::UseParent => Step::Nothing,
             OnConflict::UseBranch => write(current, change),
-            OnConflict::Fail => Step::Conflict(Conflict {
-                key: change.key,
-                base: change.before,
-                branch: change.after,
-                parent: parent.cloned(),
-                version,
-            }),
+            OnConflict::Fail => conflict(current, change),
         }
     }
 
@@ -232,6 +227,16 @@ impl MergePlan {
 /// Makes the change in the parent, given what that has.
 fn write(current: Option<&Record>, change: Change) -> Step {
     record_after(current, change.key, change.after).map_or(Step::Nothing, Step::Write)
+}
+
+fn conflict(current: Option<&Record>, change: Change) -> Step {
+    Step::Conflict(Conflict {
+        key: change.key,
+        base: change.before,
+        branch: change.after,
+        parent: current.and_then(|record| record.value.clone()),
+        version: current.and_then(Record::version),
+    })
 }
 
 fn check_stop(stop: &AtomicBool) -> Result<()> {

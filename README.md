@@ -303,9 +303,9 @@ If both sides set a key to different values, a merge or a refresh changes nothin
 redis-cli -p 8089 BRANCH.MERGE try-1 FIELDS
 ```
 
-**Pick a side.** `ONCONFLICT BRANCH` or `ONCONFLICT PARENT` picks one for all conflicts. With `FIELDS`, it picks only the fields in conflict. A refresh is a good time to do that for a branch that is in use for long, because it changes nothing in the parent, and you can check the result before you merge.
+**Pick a side.** `ONCONFLICT BRANCH` or `ONCONFLICT PARENT` picks one for all conflicts. With `FIELDS`, it picks only the fields in conflict, but still the whole value if the two can't be combined: if one of them or the value before isn't a JSON object, has the same field twice, or if the result would be longer than 4 MiB. A refresh is a good time to do that for a branch that is in use for long, because it changes nothing in the parent, and you can check the result before you merge.
 
-**Resolve keys one by one.** `RESOLVE key version BRANCH` uses the value of the branch for that key, and `RESOLVE key version PARENT` that of the parent, always the whole value. To combine them yourself, first store the result in the branch. The version is the last item of the conflict, or `MISSING` if it is null. If the parent's value was changed since, the key is a conflict again, so you never overwrite what you haven't seen:
+**Resolve keys one by one.** `RESOLVE key version BRANCH` uses the value of the branch for that key, and `RESOLVE key version PARENT` that of the parent, always the whole value. To combine them yourself, first store the result in the branch. The version is the last item of the conflict, or `MISSING` if it is null. If the parent's value was changed since, the key is a conflict again, whatever the other options say, so you never overwrite what you haven't seen:
 
 ```sh
 redis-cli -u redis://try-1@127.0.0.1:8089 SET user:1 'Ada King, Countess of Lovelace'
@@ -323,6 +323,8 @@ while True:
     if store.execute_command("BRANCH.MERGE", "try-1", "IFCURRENT")[0] == "MERGED":
         break
 ```
+
+**Replace, don't mix.** A merge only brings over what the branch changed. If several branches each hold another complete solution to the same problem, merging a second one keeps what the first one changed in all other keys, also with `ONCONFLICT BRANCH`, and the mix of both can be wrong. So compare the branches and merge only the best one, with `IFCURRENT`. If another one is in the parent already, refresh your branch, store the whole solution in it again, and then merge with `IFCURRENT`.
 
 ### After a merge
 

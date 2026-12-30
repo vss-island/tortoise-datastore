@@ -1212,7 +1212,7 @@ impl Worker {
     fn merge(&mut self) -> Checked {
         let name = self.branch();
         let (on_conflict, refresh) = (self.policy(), self.rng.gen_bool(0.4));
-        let if_current = !refresh && self.is_alone_in_parent(&name) && self.rng.gen_bool(0.3);
+        let if_current = !refresh && self.model.knows_news(&name) && self.rng.gen_bool(0.3);
         let ask = Ask::Merge {
             name: name.clone(),
             on_conflict,
@@ -1387,6 +1387,25 @@ impl Worker {
             lanes.push(steps);
         }
 
+        // These can bring keys of other workers from main into a branch, or make another one with
+        // the same name from it. Then nobody can tell what a merge finds in the parent.
+        let brings_news = |ask: &Ask| match ask {
+            Ask::Drop { .. } => true,
+            Ask::Merge {
+                name: other,
+                refresh,
+                ..
+            } => *refresh && *other != name,
+            _ => false,
+        };
+        if lanes.iter().flatten().any(brings_news) {
+            for ask in lanes.iter_mut().flatten() {
+                if let Ask::Merge { if_current, .. } = ask {
+                    *if_current = false;
+                }
+            }
+        }
+
         // A backup that ends now has to wait, to get all states that it may show.
         let shared_history = self.history.clone();
         let mut history = shared_history.lock().unwrap();
@@ -1463,15 +1482,8 @@ impl Worker {
             name: name.to_string(),
             on_conflict: self.policy(),
             refresh,
-            if_current: !refresh && self.is_alone_in_parent(name) && self.rng.gen_bool(0.3),
+            if_current: !refresh && self.model.knows_news(name) && self.rng.gen_bool(0.3),
         }
-    }
-
-    /// Whether nobody else writes to the branch that this one was made from. All workers write to
-    /// main, so there they can't tell what is new.
-    fn is_alone_in_parent(&self, name: &str) -> bool {
-        let list = self.model.list();
-        !matches!(list.get(name), Some(Some(parent)) if parent == MAIN)
     }
 
     fn policy(&mut self) -> OnConflict {

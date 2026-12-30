@@ -714,6 +714,19 @@ async fn conflicts_can_be_resolved_one_by_one() {
     main.expect(&old, &format!("[CONFLICTS 1 [[a 1 2+3 4 {now}]]]"))
         .await;
     main.expect(&["MGET", "a", "b", "c"], "[4 3 nil]").await;
+    // No other option takes over then, and it doesn't matter that this is no conflict any more.
+    let last = ["FIELDS", "ONCONFLICT", "BRANCH"];
+    let stale = [&old[..], &last].concat();
+    let refused = main.call(&stale).await;
+    assert!(refused.starts_with("[CONFLICTS 1 [[a "), "{refused}");
+    main.expect(&["SET", "a", "1"], "OK").await;
+    let refused = main.call(&old).await;
+    assert!(
+        refused.starts_with("[CONFLICTS 1 [[a 1 2+3 1 "),
+        "{refused}"
+    );
+    main.expect(&["SET", "a", "4"], "OK").await;
+    let now = version_of(&mut main, "a").await;
     let new: Vec<String> = merge(now);
     let new: Vec<&str> = new.iter().map(String::as_str).collect();
     main.expect(&new, "[MERGED 2]").await;

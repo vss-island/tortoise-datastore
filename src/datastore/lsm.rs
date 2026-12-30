@@ -244,8 +244,9 @@ pub struct MergeOptions {
     /// Does nothing if the parent has values that the branch didn't start from, no matter which
     /// keys they are for.
     pub if_current: bool,
-    /// Which value to use for single keys, if the parent still holds what is expected there. It
-    /// is used as it is, also with `by_field`. The rest of the options is for all other keys.
+    /// Which value to use for single keys, if the parent still holds what is expected there. If
+    /// not, the key is a conflict. The value is used as it is, also with `by_field`. The rest of
+    /// the options is for all other keys.
     pub resolved: BTreeMap<String, (Expected, Side)>,
 }
 
