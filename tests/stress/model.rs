@@ -275,6 +275,16 @@ impl Model {
         parent.is_none_or(|parent| parent.main_state == branch.main_state)
     }
 
+    /// Has to be called if a branch may have been refreshed or made at more than one moment. What
+    /// it then has of `main` can be keys of other workers, which nobody compares, so states that
+    /// differ in that look the same.
+    pub fn forget_news(&mut self) {
+        for (_, branch) in self.branches.iter_mut().filter(|(name, _)| *name != MAIN) {
+            branch.main_state = self.next_id;
+            self.next_id += 1;
+        }
+    }
+
     /// Merges the branch into its parent, or takes in the changes of the parent.
     pub fn merge(
         &mut self,
