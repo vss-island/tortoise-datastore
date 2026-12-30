@@ -9,7 +9,7 @@ This is for anyone who changes what is stored, or who needs to read a data folde
 | `wal.log` | The log: which data files belong to which branch, and every change that isn't in a data file yet. | [wal.rs](../src/datastore/wal.rs) |
 | `sst/N.sst` | A data file: records sorted by key. It never changes, and its number is never used again. | [table.rs](../src/datastore/table.rs) |
 | `sst/00.sst` | Invalid on purpose. It makes versions without branches refuse the folder. | [tables.rs](../src/datastore/tables.rs) |
-| `tokens.json` | The hashes of [API tokens](../README.md#limit-access). Not part of a backup. | [auth.rs](../src/auth.rs) |
+| `tokens.json` | The hashes of [API tokens](access.md). Not part of a backup. | [auth.rs](../src/auth.rs) |
 | `history.json` | Only there if another store is, or was, a copy of this one, or the other way round: the random name of their common history, and whether this one is the copy. Not part of a backup. | [history.rs](../src/datastore/history.rs) |
 | `sst/LOCK` | Keeps a second server out. | |
 
@@ -48,6 +48,8 @@ Compression didn't need a new version of the log. Earlier versions open every da
 A log keeps its version until Tortoise writes it anew, which it does whenever the log has grown enough.
 
 ## Version 1.0
+
+Version 1.0 isn't released yet. Until then, the format may still change without following the rules below.
 
 Log version 3 with data files of versions 1 and 2 is the format of Tortoise 1.0, including everything in the table above. The stores in `tests/formats` have all of it between them. It can still grow, by the rules below, but nothing that it has may change its meaning or be dropped.
 
