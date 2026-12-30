@@ -732,8 +732,18 @@ async fn conflicts_can_be_resolved_one_by_one() {
     main.expect(&new, "[MERGED 2]").await;
     main.expect(&["MGET", "a", "b", "c"], "[2+3 3 2]").await;
 
+    // This can also leave out a change that is no conflict.
+    main.expect(&["BRANCH.REFRESH", "try"], "[REFRESHED 0]")
+        .await;
+    agent.expect(&["MSET", "a", "5", "b", "5"], "OK").await;
+    let b = version_of(&mut main, "b").await;
+    let merge = ["BRANCH.MERGE", "try", "RESOLVE", "b", &b, "PARENT"];
+    main.expect(&merge, "[MERGED 1]").await;
+    main.expect(&["MGET", "a", "b"], "[5 3]").await;
+
     for wrong in [
-        &["RESOLVE", "a", "x", "BRANCH"][..],
+        &["RESOLVE", "\0v", "MISSING", "BRANCH"][..],
+        &["RESOLVE", "a", "x", "BRANCH"],
         &["RESOLVE", "a", "MISSING", "FAIL"],
         &["RESOLVE", "a", "MISSING"],
         &[

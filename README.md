@@ -312,7 +312,7 @@ redis-cli -u redis://try-1@127.0.0.1:8089 SET user:1 'Ada King, Countess of Love
 redis-cli -p 8089 BRANCH.MERGE try-1 RESOLVE user:1 1a2be031368-3df5cf7e BRANCH
 ```
 
-A merge can resolve up to 1,000 keys. For vectors, use `ONCONFLICT`.
+With `PARENT`, this also leaves out a change of the branch that is no conflict. A merge can resolve up to 1,000 keys. For vectors, use `ONCONFLICT`. `FIELDS` makes no difference for them.
 
 **Merge only what you checked.** Some mistakes are in no single key. If two branches each lower a count from 5 to 4, both wrote the same value, so that is not a conflict, and the merged count is wrong. For such data, refresh the branch, work out values that depend on several keys again, and merge with `IFCURRENT`. If anything in the parent changed since the refresh, nothing is merged and the answer is `OUTDATED`. Then start over with the refresh:
 

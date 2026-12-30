@@ -997,7 +997,7 @@ fn merge_options(arguments: &mut Arguments, refresh: bool) -> Result<MergeOption
             // A refresh takes in what is new in the parent, so there it makes no sense.
             "IFCURRENT" if !refresh => options.if_current = true,
             "RESOLVE" => {
-                let key = arguments.text()?;
+                let key = String::from(arguments.key()?);
                 let version = arguments.text()?;
                 let expected = match version.eq_ignore_ascii_case("MISSING") {
                     true => Expected::Missing,

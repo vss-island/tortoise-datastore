@@ -158,7 +158,9 @@ impl MergePlan {
     fn settle(&self, change: Change, current: Option<&Record>) -> Step {
         let on_conflict = self.options.on_conflict;
         let parent = current.and_then(|record| record.value.as_ref());
-        if let (true, Some(after), Some(parent)) = (self.options.by_field, &change.after, parent) {
+        // Tortoise's own records can be JSON objects too, but their fields belong together.
+        let by_field = self.options.by_field && !change.key.starts_with('\0');
+        if let (true, Some(after), Some(parent)) = (by_field, &change.after, parent) {
             match combine(change.before.as_ref(), after, parent, on_conflict) {
                 Combined::Parent => return Step::Nothing,
                 Combined::Both(value) => {

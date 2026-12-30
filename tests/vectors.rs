@@ -517,6 +517,46 @@ async fn branches_that_make_the_same_set_can_be_merged() {
     client.expect(&["VCARD", "s"], "2").await;
 }
 
+/// The definition of a set is a JSON object too, but a mix of two would be neither.
+#[tokio::test]
+async fn sets_are_never_combined_by_field() {
+    for (remakes_in_branch, command) in [
+        (true, "BRANCH.MERGE"),
+        (false, "BRANCH.MERGE"),
+        (true, "BRANCH.REFRESH"),
+        (false, "BRANCH.REFRESH"),
+    ] {
+        let server = Server::start(None).await;
+        let mut main = server.connect().await;
+        let mut b = server.connect().await;
+        main.expect(&["VADD", "s", "VALUES", "1", "1", "old"], "1")
+            .await;
+        main.expect(&["BRANCH.CREATE", "b"], "OK").await;
+        b.expect(&["BRANCH.USE", "b"], "OK").await;
+        main.expect(&["VEC.DROP", "s"], "1").await;
+        b.expect(&["VEC.DROP", "s"], "1").await;
+        let (remade, side) = match remakes_in_branch {
+            true => (&mut b, "BRANCH"),
+            false => (&mut main, "PARENT"),
+        };
+        remade
+            .expect(&["VADD", "s", "VALUES", "1", "1", "new"], "1")
+            .await;
+        let answer = main.call(&[command, "b", "FIELDS"]).await;
+        assert!(answer.starts_with("[CONFLICTS 1 [[[s] "), "{answer}");
+        let answer = main
+            .call(&[command, "b", "FIELDS", "ONCONFLICT", side])
+            .await;
+        assert!(!answer.starts_with("[CONFLICTS"), "{answer}");
+        let changed = match command {
+            "BRANCH.MERGE" => &mut main,
+            _ => &mut b,
+        };
+        changed.expect(&["VRANGE", "s", "-", "+"], "[new]").await;
+        changed.expect(&["VCARD", "s"], "1").await;
+    }
+}
+
 fn main_branch() -> BranchName {
     "main".parse().unwrap()
 }
