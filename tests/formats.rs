@@ -110,7 +110,7 @@ async fn reads_the_stores_of_earlier_versions() {
         check_indexes(&engine);
         stores += 1;
     }
-    assert!(stores >= 23 && with_vectors >= 2 && with_distances >= 1);
+    assert!(stores >= 25 && with_vectors >= 2 && with_distances >= 1);
     assert!(with_indexes >= 1);
 }
 

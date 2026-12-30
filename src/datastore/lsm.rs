@@ -2312,6 +2312,13 @@ pub(super) mod tests {
         name.parse().unwrap()
     }
 
+    /// Text that can't be compressed.
+    fn noise(len: usize) -> String {
+        let letters = rand::distributions::Alphanumeric;
+        let mut rng = rand::thread_rng();
+        (0..len).map(|_| char::from(rng.sample(letters))).collect()
+    }
+
     async fn read(engine: &LsmEngine, key: &str) -> Option<String> {
         let value = engine.get(key.to_string()).await.unwrap()?.value?;
         Some(value.as_text().unwrap().to_string())
@@ -4034,41 +4041,49 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn deleting_data_frees_its_space() {
-        let options = Options {
-            max_recent_records: 100,
-            ..Options::default()
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
-        let used = || data_files(dir.path()).values().map(Vec::len).sum::<usize>();
-        for i in 0..4000 {
-            let value = "v".repeat(1000);
-            engine
-                .put(to_key(format!("k{:04}", i)), value.into())
-                .await
-                .unwrap();
-        }
-        let old = engine.main().create_branch(named("old")).await.unwrap();
-        for i in 0..4000 {
-            engine.delete(format!("k{:04}", i)).await.unwrap();
-        }
-        engine.settle().await;
-        assert!(used() > 3_900_000, "the branch still has the data");
-        for i in (0..4000).step_by(100) {
-            assert!(old.get(format!("k{:04}", i)).await.unwrap().is_some());
-        }
+        for compressible in [false, true] {
+            let options = Options {
+                max_recent_records: 100,
+                ..Options::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let engine = LsmEngine::open_with(dir.path(), options.clone()).unwrap();
+            let used = || data_files(dir.path()).values().map(Vec::len).sum::<usize>();
+            for i in 0..4000 {
+                let value = if compressible {
+                    "v".repeat(1000)
+                } else {
+                    noise(1000)
+                };
+                engine
+                    .put(to_key(format!("k{:04}", i)), value.into())
+                    .await
+                    .unwrap();
+            }
+            let old = engine.main().create_branch(named("old")).await.unwrap();
+            for i in 0..4000 {
+                engine.delete(format!("k{:04}", i)).await.unwrap();
+            }
+            engine.settle().await;
+            if !compressible {
+                assert!(used() > 3_900_000, "the branch still has the data");
+            }
+            for i in (0..4000).step_by(100) {
+                assert!(old.get(format!("k{:04}", i)).await.unwrap().is_some());
+            }
 
-        old.drop_branch().await.unwrap();
-        engine.settle().await;
-        assert!(used() < 100_000, "{} bytes are still used", used());
-        assert_eq!(read(&engine, "k0000").await, None);
-        engine.put(to_key("k0000"), "new".into()).await.unwrap();
-        drop((engine, old));
-        let engine = LsmEngine::open_with(dir.path(), options).unwrap();
-        assert_eq!(read(&engine, "k0000").await.as_deref(), Some("new"));
-        let main = engine.main();
-        let all = main.scan(Bound::Unbounded, Bound::Unbounded, 9999).await;
-        assert_eq!(all.unwrap().len(), 1);
+            old.drop_branch().await.unwrap();
+            engine.settle().await;
+            assert!(used() < 100_000, "{} bytes are still used", used());
+            assert_eq!(read(&engine, "k0000").await, None);
+            engine.put(to_key("k0000"), "new".into()).await.unwrap();
+            drop((engine, old));
+            let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+            assert_eq!(read(&engine, "k0000").await.as_deref(), Some("new"));
+            let main = engine.main();
+            let all = main.scan(Bound::Unbounded, Bound::Unbounded, 9999).await;
+            assert_eq!(all.unwrap().len(), 1);
+        }
     }
 
     /// Each check of the same files would read samples of them again.
@@ -4143,7 +4158,7 @@ pub(super) mod tests {
             let engine = engine.clone();
             async move {
                 for i in 0..110 {
-                    let value = format!("{}{}", round, "v".repeat(size));
+                    let value = format!("{}{}", round, noise(size));
                     engine
                         .put(to_key(format!("{}{}", prefix, i)), value.into())
                         .await
@@ -4191,10 +4206,7 @@ pub(super) mod tests {
         for round in 0..30 {
             for _ in 0..1000 {
                 let key = format!("k{:04}", rng.gen_range(0..5000));
-                engine
-                    .put(to_key(key), "v".repeat(100).into())
-                    .await
-                    .unwrap();
+                engine.put(to_key(key), noise(100).into()).await.unwrap();
             }
             let name = format!("b{}", round);
             let branch = engine.main().create_branch(named(&name)).await.unwrap();

@@ -95,9 +95,12 @@ impl EngineMetrics {
             "Blocks of data files that reads of single keys had to read, because they were not in memory.",
         );
         block_reads.inc_by(misses);
-        let (files, bytes) = branches
-            .file_sizes()
-            .fold((0, 0), |(files, bytes), size| (files + 1, bytes + size));
+        let (mut files, mut bytes, mut unpacked_bytes) = (0, 0, 0);
+        for (size, unpacked_size) in branches.file_sizes() {
+            files += 1;
+            bytes += size;
+            unpacked_bytes += unpacked_size;
+        }
         [
             current(
                 "tortoise_writable",
@@ -114,6 +117,11 @@ impl EngineMetrics {
                 "tortoise_data_file_bytes",
                 "Total size of the data files in use.",
                 bytes as i64,
+            ),
+            current(
+                "tortoise_uncompressed_bytes",
+                "Size of the records in the data files in use, without compression.",
+                unpacked_bytes as i64,
             ),
             current(
                 "tortoise_vector_memory_bytes",

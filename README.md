@@ -359,7 +359,7 @@ Worth an alert:
 - `tortoise_resp_command_seconds`, `tortoise_log_write_seconds` and `tortoise_log_rewrite_seconds` show where time goes.
 - With a [live copy](#keep-a-live-copy-on-another-server), `tortoise_copies` is lower than it should be, or `tortoise_copy_behind_seconds` stays high: the copy lacks changes that are that old. On the copy, `tortoise_following` is 0 while it isn't connected or not complete yet, and `tortoise_following_silence_seconds` tells for how long it has heard nothing.
 - `tortoise_vector_reads_total` keeps going up while `tortoise_vector_memory_bytes` is near its limit: searches read vectors from disk each time. Raise `TORTOISE_VECTOR_MEMORY_MB`.
-- `tortoise_block_reads_total` goes up much faster than `tortoise_block_hits_total`: the keys that are read often don't fit in memory. If reads are too slow, raise `TORTOISE_BLOCK_MEMORY_MB`.
+- `tortoise_block_reads_total` goes up much faster than `tortoise_block_hits_total`: few reads find their block in memory. If `tortoise_block_memory_bytes` is also near its limit and reads are too slow, raise `TORTOISE_BLOCK_MEMORY_MB`. That doesn't help if most keys are read only once, or for values above about 64 KB, which are never kept.
 
 ### Overload
 
@@ -372,6 +372,8 @@ A client has 30 seconds to send each command, and 10 seconds to send a token aft
 On SIGTERM or Ctrl+C the server accepts no new connections, finishes the commands in progress within 8 seconds, and exits. A second signal stops it at once. Either way, and even if it is killed, every change it confirmed is saved.
 
 ## Disk space
+
+Data files are compressed with LZ4, a block of about 4 KB at a time, where that saves at least an eighth. In our test, small JSON values took up 39% less space. Embeddings, images and other data that hardly gets smaller are stored as they are. Files from before Tortoise compressed them are only compressed once they are merged with others. Versions from before then refuse to open a store with compressed files, and leave it unchanged. `tortoise_uncompressed_bytes` and `tortoise_data_file_bytes` in the [metrics](#health-and-metrics) show how much is saved.
 
 Deleting keys or overwriting them with much smaller values frees their space in the background, once that is worth rewriting the older files for, which is at about a quarter of their size. Until then the old values stay on disk. They also stay as long as a branch still has them, so delete branches that you no longer need, or let them [expire](#branches).
 
