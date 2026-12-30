@@ -33,6 +33,10 @@ use crate::Result;
 const MERGE_WIDTH: usize = 4;
 /// And at most. More than that only wait if writes were faster than merging for a while.
 const MAX_MERGE_WIDTH: usize = 64;
+/// A large merge stops if it would leave less disk space than this for new data.
+const MIN_FREE: u64 = 1024 * 1024 * 1024;
+/// After how many bytes it looks at that, at most.
+const CHECK_SPACE_EVERY: u64 = 4 * 1024 * 1024;
 /// Above this many files in a branch, a merge may also combine files that other branches
 /// share with files that they don't. That costs disk space but keeps reads fast.
 const MAX_SPLIT_FILES: usize = 16;
@@ -276,9 +280,23 @@ pub fn merge_files(
         .filter(|file| !files[*file].is_done())
         .collect();
     order.sort_by(|a, b| compare_next(&files, *a, *b));
+    let size = inputs.iter().map(|input| input.table().size()).sum::<u64>();
+    let min_free = (size / 16).min(MIN_FREE);
+    let check_every = (size / 64).min(CHECK_SPACE_EVERY);
+    let mut next_check = check_every;
     while let Some(&first) = order.first() {
         if stop.load(SeqCst) {
             return Ok(None);
+        }
+        // How large the new file gets isn't known before, nor what is written meanwhile. So this
+        // ends early enough that no write fails for it.
+        if builder.len() > next_check {
+            next_check = builder.len() + check_every;
+            let needed = min_free + builder.len_of_rest();
+            if fs::free_space(&folder.path).is_some_and(|free| free < needed) {
+                let reason = "stopped, to leave some disk space for writes";
+                return Err(std::io::Error::new(ErrorKind::StorageFull, reason).into());
+            }
         }
         // Older copies of the same key.
         while (order.get(1)).is_some_and(|second| files[*second].key() == files[first].key()) {
@@ -625,6 +643,7 @@ fn read_legacy_file(path: &Path, records: &mut BTreeMap<String, Record>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datastore::disk::Disk;
     use crate::datastore::folder::CacheSizes;
     use rand::{rngs::StdRng, Rng, SeedableRng};
     use tempfile::{tempdir, TempDir};
@@ -822,6 +841,27 @@ mod tests {
         assert_eq!(pick_merge(&[1, 1, 1, 1, 1, 1], &split), Some(2..6));
         // Too many files for fast reads.
         assert!(pick_merge(&[1; 17], &[true; 16]).is_some());
+    }
+
+    #[test]
+    fn a_merge_stops_before_the_disk_is_full() {
+        let dir = tempdir().unwrap();
+        let disk = Disk::watch(dir.path());
+        let value: String = (0..2000).map(|_| rand::random::<char>()).collect();
+        let files = [1, 2].map(|id| {
+            let records = (0..200).map(|i| record(&format!("k{i:05}-{id}"), &value, 1));
+            file(&dir, id, &records.collect::<Vec<_>>())
+        });
+        let size: u64 = files.iter().map(|file| file.table().size()).sum();
+        let merge = |id| {
+            let stop = AtomicBool::new(false);
+            merge_files(&folder(&dir), FileId::new(id), &files, false, &stop)
+        };
+        disk.leave_space(size);
+        assert!(merge(3).is_err());
+        assert_eq!(file_names(&dir), ["1.sst", "2.sst"]);
+        disk.leave_space(size * 5 / 4);
+        assert_eq!(merge(4).unwrap().unwrap().table().count(), 400);
     }
 
     #[test]

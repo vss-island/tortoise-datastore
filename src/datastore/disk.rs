@@ -32,29 +32,33 @@ mod real {
 #[cfg(test)]
 mod simulated;
 
-/// How many bytes can still be written to the disk that has this folder. `None` if that isn't
-/// known.
-#[cfg(unix)]
-pub fn free_space(dir: &std::path::Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-    // SAFETY: all fields are numbers, for which zero is valid.
-    let mut found: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir` ends with a NUL, and the call only writes to `found`. Both outlive the call.
-    if unsafe { libc::statvfs(dir.as_ptr(), &mut found) } != 0 {
-        return None;
+mod space {
+    /// How many bytes can still be written to the disk that has this folder. `None` if that isn't
+    /// known.
+    #[cfg(unix)]
+    pub fn free_space(dir: &std::path::Path) -> Option<u64> {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: all fields are numbers, for which zero is valid.
+        let mut found: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir` ends with a NUL, and the call only writes to `found`. Both outlive the call.
+        if unsafe { libc::statvfs(dir.as_ptr(), &mut found) } != 0 {
+            return None;
+        }
+        // The types differ between systems.
+        #[allow(clippy::unnecessary_cast)]
+        Some((found.f_bavail as u64).saturating_mul(found.f_frsize as u64))
     }
-    // The types differ between systems.
-    #[allow(clippy::unnecessary_cast)]
-    Some((found.f_bavail as u64).saturating_mul(found.f_frsize as u64))
-}
 
-#[cfg(not(unix))]
-pub fn free_space(_: &std::path::Path) -> Option<u64> {
-    None
+    #[cfg(not(unix))]
+    pub fn free_space(_: &std::path::Path) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(not(test))]
 pub use real::*;
 #[cfg(test)]
 pub use simulated::*;
+#[cfg(not(test))]
+pub use space::free_space;

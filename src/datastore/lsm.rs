@@ -50,6 +50,11 @@ const INDEX_STEP: usize = 1000;
 const INDEX_STEP_BYTES: usize = 4 * 1024 * 1024;
 /// How many merges of data files go on at once.
 const MAX_MERGES: usize = 3;
+/// A merge is small if the free disk space is this many times the size of its files.
+const SMALL_FOR_SPACE: u64 = 16;
+/// After a failed merge, one that may not fit on the disk waits this many times as long as that took.
+const MERGE_PAUSE: u32 = 10;
+const MIN_MERGE_PAUSE: Duration = Duration::from_secs(10);
 const SPACE_WARNING_EVERY: Duration = Duration::from_secs(60);
 /// How many large merges of branches are prepared at once.
 const MAX_PLANS: usize = 2;
@@ -534,6 +539,7 @@ impl LsmEngine {
             to_flush: VecDeque::new(),
             merging: Vec::new(),
             waits_for_merge: BTreeSet::new(),
+            large_merges_paused_until: None,
             lacked_space: None,
             planning: Vec::new(),
             waiting: VecDeque::new(),
@@ -1354,6 +1360,8 @@ struct Writer {
     merging: Vec<Merging>,
     /// Branches with nothing to merge as long as those go on.
     waits_for_merge: BTreeSet<BranchId>,
+    /// Set after a merge failed. Until then, only those that surely fit on the disk are started.
+    large_merges_paused_until: Option<Instant>,
     /// When the log last said that the disk has no room for a merge.
     lacked_space: Option<Instant>,
     /// Large merges of branches, and those that wait for their turn.
@@ -1382,6 +1390,7 @@ struct Merging {
     size: u64,
     /// What is written until the new file is complete.
     output: PathBuf,
+    started: Instant,
     thread: JoinHandle<()>,
 }
 
@@ -1703,7 +1712,8 @@ impl Writer {
                 inputs,
                 output,
             } => {
-                self.merging.retain(|merging| merging.inputs != inputs);
+                let at = self.merging.iter().position(|m| m.inputs == inputs);
+                let merging = at.map(|at| self.merging.remove(at));
                 // Not after a failure, or the same merge would start again right away.
                 if output.is_ok() {
                     self.check_for_merges.append(&mut self.waits_for_merge);
@@ -1733,7 +1743,11 @@ impl Writer {
                     // The inputs are untouched, so reads still work. The next flush tries again.
                     Err(e) => {
                         self.metrics.data_file_failures.inc();
-                        warn!("Could not merge data files: {}", e)
+                        warn!("Could not merge data files: {}", e);
+                        // What failed after long shouldn't start again soon.
+                        let took = merging.map_or(Duration::ZERO, |m| m.started.elapsed());
+                        let pause = (took * MERGE_PAUSE).max(MIN_MERGE_PAUSE);
+                        self.large_merges_paused_until = Some(Instant::now() + pause);
                     }
                 }
             }
@@ -2130,20 +2144,23 @@ impl Writer {
         id
     }
 
-    /// Whether the disk has room for one more merge besides those that are going on. A merge that
-    /// fills the disk would also stop writes, until it fails.
+    /// Whether the disk surely has room for one more merge besides those that are going on.
     fn has_space_for(&self, inputs: &[Arc<DataFile>]) -> bool {
         let Some(free) = fs::free_space(&self.folder.path) else {
             return true;
         };
         let size = inputs.iter().map(|file| file.table().size()).sum::<u64>();
+        // Small merges also go on while a large one takes the last space. They end soon, and
+        // without them the small files would pile up.
+        if size <= free / SMALL_FOR_SPACE {
+            return true;
+        }
         let others = self.merging.iter().map(|merging| {
             let written = fs::metadata(&merging.output).map_or(0, |file| file.len());
             merging.size.saturating_sub(written)
         });
-        // Something is left for the log and for new files. Small merges need less, because without
-        // them reads and writes would soon get slow.
-        free >= size + others.sum::<u64>() + size.min(self.options.max_recent_memory)
+        // New data keeps arriving until the merge is done, the more the longer it takes.
+        free >= size + size / 4 + others.sum::<u64>()
     }
 
     /// Starts merging data files if that is due, but only a few merges at once. A large one can take
@@ -2167,7 +2184,11 @@ impl Writer {
                 continue;
             }
             // The next new file or finished merge of the branch leads here again.
-            if !self.has_space_for(&inputs) {
+            // It can still work, because old values and deleted keys don't take up space any more
+            // afterwards. That is the only way to free the space of those, so it is worth a try,
+            // and stops in time. But not all the time.
+            let is_paused = (self.large_merges_paused_until).is_some_and(|at| Instant::now() < at);
+            if is_paused && !self.has_space_for(&inputs) {
                 let last = self.lacked_space;
                 if last.is_none_or(|last| last.elapsed() > SPACE_WARNING_EVERY) {
                     warn!(
@@ -2211,6 +2232,7 @@ impl Writer {
                         inputs: numbers,
                         size,
                         output,
+                        started: Instant::now(),
                         thread,
                     });
                     // It may have more to merge.
@@ -2587,6 +2609,7 @@ fn next_timestamp(now: u128, current: Option<&Record>) -> u128 {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::datastore::disk::Disk;
     use crate::datastore::index::tests::check_matches;
     use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
     use std::fs;
@@ -4731,6 +4754,41 @@ pub(super) mod tests {
             let main = engine.main();
             let all = main.scan(Bound::Unbounded, Bound::Unbounded, 9999).await;
             assert_eq!(all.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_data_frees_its_space_on_a_disk_that_is_nearly_full() {
+        let options = Options {
+            max_recent_records: 100,
+            max_recent_in_main: 100,
+            // Else the log could get shorter during the test, and leave more space.
+            max_log_growth: u64::MAX / 2,
+            ..Options::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Disk::watch(dir.path());
+        let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+        let main = engine.main();
+        // Files are written after 101 records, so none are left in memory.
+        for i in 0..303 {
+            main.put(to_key(format!("large{i}")), noise(10_000).into())
+                .await
+                .unwrap();
+        }
+        engine.settle().await;
+        let used = || -> usize { data_files(dir.path()).values().map(Vec::len).sum() };
+        let before = used();
+        // Less is free than a single file takes up, but what is left after the deletes fits.
+        disk.leave_space(before as u64 / 3);
+        let deletes = (10..303).map(|i| Edit::Delete(format!("large{i}")));
+        let update = Update::new(Vec::new(), deletes.collect()).unwrap();
+        main.update(update).await.unwrap();
+        put_many(&main, "small", 300).await;
+        engine.settle().await;
+        assert!(used() < before / 4, "{} of {before} bytes", used());
+        for i in 0..10 {
+            assert!(read(&engine, &format!("large{i}")).await.is_some());
         }
     }
 

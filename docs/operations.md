@@ -112,7 +112,7 @@ Data files are compressed with LZ4, a block of about 4 KB at a time, where that 
 
 Deleting keys or overwriting them with much smaller values frees their space in the background, once that is worth rewriting the older files for, which is at about a quarter of their size. Until then the old values stay on disk. They also stay as long as a branch still has them, so delete branches that you no longer need, or let them [expire](branches.md).
 
-Merging data files needs room for a copy of them until it is done, at times of nearly all data. If the disk doesn't have that much left, Tortoise leaves those files as they are and logs a warning. Everything still works, but reads get slower the more files there are, and old values stay on disk.
+Merging data files needs room for the new file until the old ones are deleted, at times for nearly all data again. If the disk doesn't have that much left, Tortoise stops the merge in time, leaves the files as they are, and logs a warning. It tries again later. Everything still works, but reads get slower the more files there are, and old values stay on disk.
 
 ## Large stores
 

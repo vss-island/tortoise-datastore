@@ -565,6 +565,17 @@ impl TableBuilder {
         Ok(())
     }
 
+    /// How long the file is so far.
+    pub fn len(&self) -> u64 {
+        self.offset
+    }
+
+    /// About how much `finish` adds to that.
+    pub fn len_of_rest(&self) -> u64 {
+        let keys = self.last_key.len() + size_of::<BlockHandle>();
+        (self.bloom.bits.len() + self.block.len() + self.blocks.len() * keys) as u64
+    }
+
     fn finish_block(&mut self) -> Result<()> {
         if self.block.is_empty() {
             return Ok(());
