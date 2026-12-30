@@ -15,6 +15,7 @@ use super::vectors::{self, VectorCommand};
 use super::Shared;
 use crate::auth::{expiry, Access, AccessError, Caller, NewToken, TokenFeed, TokenInfo};
 use crate::copying::PROTOCOL;
+use crate::datastore::MAX_KEY_LEN;
 use crate::error::DatastoreError;
 use crate::limits::MAX_KEYS;
 use crate::{
@@ -914,6 +915,12 @@ impl<'a> Session<'a> {
             return Err(Failure::new(format!(
                 "WAIT can be up to {} milliseconds",
                 MAX_WAIT.as_millis()
+            )));
+        }
+        // Otherwise clients that wait could fill up the memory with them.
+        if prefix.len() > MAX_KEY_LEN {
+            return Err(Failure::new(format!(
+                "No key is longer than {MAX_KEY_LEN} bytes, so PREFIX can't be either"
             )));
         }
         // Without what else it comes with, because that would hold up whoever revokes the token.

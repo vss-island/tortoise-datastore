@@ -219,6 +219,10 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                 Step::Other(task) if labels.is_empty() => {
                     // Until the answer is there, the command still takes up its room.
                     let _reserved = self.reserved.take();
+                    if name == "KV.CHANGES" {
+                        // It can wait for long, and the answers before it must not.
+                        self.flush().await?;
+                    }
                     let reply = self.run_task(name, task).await;
                     self.record(name, started, &reply);
                     return Ok(Ok(()));

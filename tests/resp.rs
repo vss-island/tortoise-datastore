@@ -810,7 +810,11 @@ async fn clients_hear_which_keys_changed() {
     client.expect(&nothing, &format!("[{now} []]")).await;
     assert!(started.elapsed().as_millis() >= 50);
     let long = command(&[&wait[..], &["wait", "3600000"]].concat());
-    client.send(&(long + &command(&["PING"]))).await;
+    // Both in one go, and the answer before doesn't wait for the one after.
+    client
+        .send(&(command(&["GET", "a"]) + &long + &command(&["PING"])))
+        .await;
+    assert_eq!(client.read().await, "3");
     other.expect(&["SET", "x", "1"], "OK").await;
     other.expect(&["SET", "w1", "1"], "OK").await;
     assert!(client.read().await.ends_with(" [w1]]"));
@@ -823,6 +827,7 @@ async fn clients_hear_which_keys_changed() {
         &["KV.CHANGES", "SINCE", &now, "WAIT", "-1"],
         &["KV.CHANGES", "LIMIT", "0"],
         &["KV.CHANGES", "BLOCK", "1"],
+        &["KV.CHANGES", "PREFIX", &"p".repeat(16 * 1024 + 1)],
     ] {
         client.expect_error(refused, "ERR").await;
     }
