@@ -18,6 +18,7 @@ async fn works_with_more_branches_than_open_files() {
     }
     let options = Options {
         max_recent_records: 5,
+        max_recent_in_main: 5,
         ..Options::default()
     };
     let dir = tempfile::tempdir().unwrap();

@@ -878,7 +878,7 @@ pub(super) mod tests {
     async fn notices_files_that_differ_or_are_damaged() {
         let (dir, copy) = (tempdir().unwrap(), tempdir().unwrap());
         let leader = LsmEngine::open_with(dir.path(), SMALL).unwrap();
-        for i in 0..30 {
+        for i in 0..60 {
             let key = format!("k{i}").parse().unwrap();
             leader.put(key, "v".into()).await.unwrap();
         }

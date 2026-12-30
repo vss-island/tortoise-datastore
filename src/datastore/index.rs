@@ -483,7 +483,7 @@ pub mod tests {
     use rand::Rng;
 
     use super::*;
-    use crate::datastore::{Branch, LsmEngine, Page, PageLimit};
+    use crate::datastore::{Branch, Page, PageLimit};
 
     /// Compares what scans with a condition find with all values of the branch. The values that
     /// they should find have a field called `t`, with some of the letters from a to c.
@@ -530,7 +530,7 @@ pub mod tests {
         let _in_use = crate::datastore::table::SHORTCUTS_IN_USE.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let disk = crate::datastore::disk::Disk::watch(dir.path());
-        let engine = LsmEngine::open(dir.path()).unwrap();
+        let engine = crate::datastore::lsm::tests::open(dir.path()).unwrap();
         for i in 0..6000 {
             let rare = if i % 1000 == 7 { ",\"rare\"" } else { "" };
             let value = format!("{{\"tags\":[\"common\"{rare}],\"fill\":\"{:200}\"}}", "");

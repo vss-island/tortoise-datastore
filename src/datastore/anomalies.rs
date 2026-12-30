@@ -30,6 +30,7 @@ use crate::{check_store, Result};
 
 const TINY: Options = Options {
     max_recent_records: 4,
+    max_recent_in_main: 12,
     max_recent_bytes: 2_000,
     max_recent_memory: 2_500,
     max_log_growth: 1_500,
@@ -975,6 +976,7 @@ async fn no_shortcut_changes_what_the_store_holds() {
     const NEVER: usize = usize::MAX / 1024;
     let nothing_moves = Options {
         max_recent_records: NEVER,
+        max_recent_in_main: NEVER,
         max_recent_bytes: u64::MAX / 1024,
         max_recent_memory: u64::MAX / 1024,
         max_log_growth: u64::MAX / 1024,

@@ -35,6 +35,7 @@ fn folder() -> PathBuf {
 fn options() -> Options {
     Options {
         max_recent_records: 50,
+        max_recent_in_main: 50,
         max_recent_memory: 60_000,
         max_log_growth: 20_000,
         ..Options::default()

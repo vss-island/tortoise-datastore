@@ -28,7 +28,7 @@ use super::scan::merge;
 use super::stored_index::{is_entry, Stage, StoredIndex};
 use super::table::takes_shortcuts;
 use super::tables::{get_from, get_from_memory, pick_merge, pick_stale, DataFile, FileList, Scan};
-use super::vectors::Sources;
+use super::vectors::{ReservedKey, Sources};
 use super::wal::{add_line, Entry, SavedState, VERSION};
 use super::{Record, Value};
 use crate::error::DatastoreError;
@@ -45,6 +45,8 @@ pub type Recent = OrdMap<Arc<str>, Arc<InMemory>>;
 
 /// About how much memory a recent record takes up besides its key and value.
 const MEMORY_OVERHEAD: u64 = 250;
+
+const VECTOR_WEIGHT: usize = 10;
 
 /// How much memory the recent records of all branches take up. Each counts once, however many
 /// branches have it, and until the last reader is done with it.
@@ -90,6 +92,16 @@ impl PartialEq for InMemory {
     }
 }
 
+/// How many records this one counts as when a branch decides whether to move them to a file. A
+/// search has to look at each vector that is only in memory, which takes far longer than looking at
+/// the codes that it keeps of those in files.
+fn weight(record: &Record) -> usize {
+    match ReservedKey::parse(&record.key) {
+        Some(ReservedKey::Vector { .. }) => VECTOR_WEIGHT,
+        _ => 1,
+    }
+}
+
 fn footprint(record: &Record) -> u64 {
     size(record) + MEMORY_OVERHEAD
 }
@@ -102,7 +114,9 @@ pub struct State {
     recent: Recent,
     /// How much memory these take up, also if other states have them too.
     memory: u64,
-    /// How many recent records were there when the branch was made.
+    /// How many recent records there are, where a vector counts as several, see `weight`.
+    count: usize,
+    /// How many of them were there when the branch was made.
     inherited: usize,
     /// Bytes written since the branch was made or last moved its records to a file.
     written: u64,
@@ -253,7 +267,7 @@ impl State {
 
     /// Whether more than this was written since the `earlier` state, with no flush in between.
     pub fn has_grown(&self, earlier: &State, max_records: usize, max_bytes: u64) -> bool {
-        self.recent.len().saturating_sub(earlier.recent.len()) > max_records
+        self.count.saturating_sub(earlier.count) > max_records
             || self.written.saturating_sub(earlier.written) > max_bytes
     }
 
@@ -282,7 +296,7 @@ impl State {
     /// What a branch made from this one starts with.
     fn for_child(&self) -> State {
         State {
-            inherited: self.recent.len(),
+            inherited: self.count,
             written: 0,
             ..self.clone()
         }
@@ -304,8 +318,12 @@ impl State {
     /// Returns the recent record that the key had before.
     fn replace(&mut self, record: Arc<InMemory>) -> Option<Arc<InMemory>> {
         self.memory += footprint(&record);
+        self.count += weight(&record);
         let replaced = self.recent.insert(record.key.as_str().into(), record);
-        self.memory -= replaced.as_ref().map_or(0, |replaced| footprint(replaced));
+        if let Some(replaced) = &replaced {
+            self.memory -= footprint(replaced);
+            self.count -= weight(replaced);
+        }
         replaced
     }
 
@@ -330,15 +348,14 @@ impl State {
     /// Whether to move the recent records to a file. A branch waits until it has as many of
     /// its own as it inherited, because the inherited ones are written again for it.
     pub fn is_full(&self, max_records: usize, max_bytes: u64) -> bool {
-        let own = self.recent.len().saturating_sub(self.inherited);
+        let own = self.count.saturating_sub(self.inherited);
         (own > max_records && own >= self.inherited) || self.written > max_bytes
     }
 
     /// About how much memory the records take up that it hasn't inherited.
     fn own_memory(&self) -> u64 {
-        let len = self.recent.len() as u64;
-        let own = len.saturating_sub(self.inherited as u64);
-        self.memory * own / len.max(1)
+        let own = self.count.saturating_sub(self.inherited);
+        self.memory.saturating_mul(own as u64) / self.count.max(1) as u64
     }
 
     pub fn without_files(self) -> State {
@@ -381,6 +398,7 @@ impl State {
         State {
             files,
             memory: recent.values().map(|record| footprint(record)).sum(),
+            count: recent.values().map(|record| weight(record)).sum(),
             written: recent.values().map(|record| size(record)).sum(),
             inherited: 0,
             last_flush: Some(file),
@@ -1201,6 +1219,7 @@ impl Loader {
                 for key in removed {
                     if let Some(removed) = state.recent.remove(key.as_str()) {
                         state.memory -= footprint(&removed);
+                        state.count -= weight(&removed);
                     }
                 }
                 for record in records {
