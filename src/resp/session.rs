@@ -19,8 +19,8 @@ use crate::datastore::MAX_KEY_LEN;
 use crate::error::DatastoreError;
 use crate::limits::MAX_KEYS;
 use crate::{
-    first_page, Branch, BranchName, Checked, Indexed, Key, Merged, OnConflict, PageLimit, Position,
-    SetName, Stage,
+    first_page, Branch, BranchName, Checked, Expected, Indexed, Key, MergeOptions, Merged,
+    OnConflict, PageLimit, Position, SetName, Side, Stage,
 };
 
 type Answer = Result<Reply, Failure>;
@@ -583,17 +583,17 @@ impl<'a> Session<'a> {
             "BRANCH.CHANGES" => self.changes(arguments).await,
             "BRANCH.MERGE" => {
                 let name = arguments.branch()?;
-                let on_conflict = on_conflict(&mut arguments)?;
+                let options = merge_options(&mut arguments, false)?;
                 // This changes the parent too, so access to the branch isn't enough.
                 let engine = self.caller()?.store(Access::Write)?;
-                merged("MERGED", engine.branch(name).merge(on_conflict).await?)
+                merged("MERGED", engine.branch(name).merge(options).await?)
             }
             "BRANCH.REFRESH" => {
                 let name = arguments.branch()?;
-                let on_conflict = on_conflict(&mut arguments)?;
+                let options = merge_options(&mut arguments, true)?;
                 // This shows what is in the parent, so access to the branch isn't enough.
                 let engine = self.caller()?.store(Access::Write)?;
-                merged("REFRESHED", engine.branch(name).refresh(on_conflict).await?)
+                merged("REFRESHED", engine.branch(name).refresh(options).await?)
             }
             "COPY.FOLLOW" => {
                 let protocol: u64 = arguments.number()?;
@@ -981,20 +981,47 @@ fn busy() -> Failure {
     Failure::with_code("BUSY", "Too many requests at once, try again later")
 }
 
-/// The last option of a command that merges.
-fn on_conflict(arguments: &mut Arguments) -> Result<OnConflict, Failure> {
-    let on_conflict = match arguments.option()?.as_deref() {
-        None => OnConflict::Fail,
-        Some("ONCONFLICT") => match arguments.text()?.to_ascii_uppercase().as_str() {
-            "FAIL" => OnConflict::Fail,
-            "BRANCH" => OnConflict::UseBranch,
-            "PARENT" => OnConflict::UseParent,
-            _ => return Err(Failure::new("ONCONFLICT must be FAIL, BRANCH or PARENT")),
-        },
-        Some(option) => return Err(arguments.unknown_option(option)),
-    };
-    arguments.end()?;
-    Ok(on_conflict)
+fn merge_options(arguments: &mut Arguments, refresh: bool) -> Result<MergeOptions, Failure> {
+    let mut options = MergeOptions::from(OnConflict::Fail);
+    while let Some(option) = arguments.option()? {
+        match option.as_str() {
+            "ONCONFLICT" => {
+                options.on_conflict = match arguments.text()?.to_ascii_uppercase().as_str() {
+                    "FAIL" => OnConflict::Fail,
+                    "BRANCH" => OnConflict::UseBranch,
+                    "PARENT" => OnConflict::UseParent,
+                    _ => return Err(Failure::new("ONCONFLICT must be FAIL, BRANCH or PARENT")),
+                }
+            }
+            "FIELDS" => options.by_field = true,
+            // A refresh takes in what is new in the parent, so there it makes no sense.
+            "IFCURRENT" if !refresh => options.if_current = true,
+            "RESOLVE" => {
+                let key = arguments.text()?;
+                let version = arguments.text()?;
+                let expected = match version.eq_ignore_ascii_case("MISSING") {
+                    true => Expected::Missing,
+                    false => Expected::Version(version.parse()?),
+                };
+                let side = match arguments.text()?.to_ascii_uppercase().as_str() {
+                    "BRANCH" => Side::Branch,
+                    "PARENT" => Side::Parent,
+                    _ => return Err(Failure::new("RESOLVE must end with BRANCH or PARENT")),
+                };
+                let resolved = &mut options.resolved;
+                if resolved.insert(key.clone(), (expected, side)).is_some() {
+                    return Err(DatastoreError::RepeatedKey(key).into());
+                }
+                if resolved.len() > MAX_KEYS {
+                    return Err(Failure::new(format!(
+                        "A merge can resolve up to {MAX_KEYS} keys"
+                    )));
+                }
+            }
+            _ => return Err(arguments.unknown_option(&option)),
+        }
+    }
+    Ok(options)
 }
 
 fn merged(done: &'static str, merged: Merged) -> Answer {
@@ -1005,6 +1032,7 @@ fn merged(done: &'static str, merged: Merged) -> Answer {
                 Reply::Number(count as u64),
             ]))
         }
+        Merged::Outdated => return Ok(Reply::List(vec![Reply::Status("OUTDATED")])),
         Merged::Conflicts(conflicts) => conflicts,
     };
     let total = conflicts.len() as u64;

@@ -1212,10 +1212,12 @@ impl Worker {
     fn merge(&mut self) -> Checked {
         let name = self.branch();
         let (on_conflict, refresh) = (self.policy(), self.rng.gen_bool(0.4));
+        let if_current = !refresh && self.is_alone_in_parent(&name) && self.rng.gen_bool(0.3);
         let ask = Ask::Merge {
             name: name.clone(),
             on_conflict,
             refresh,
+            if_current,
         };
         if name == MAIN {
             return self.expect(ask, Answer::IsMain);
@@ -1224,8 +1226,9 @@ impl Worker {
             return self.expect(ask, Answer::NoBranch);
         }
         let mut after = self.model.clone();
-        match after.merge(&name, on_conflict, refresh) {
+        match after.merge(&name, on_conflict, refresh, if_current) {
             Merge::NoParent => self.expect(ask, Answer::NoParent),
+            Merge::Outdated => self.expect(ask, Answer::Outdated),
             Merge::Conflicts(listed, total) => self.expect(ask, Answer::Conflicts(listed, total)),
             Merge::Done(count) => {
                 self.shared.merges.fetch_add(1, SeqCst);
@@ -1288,6 +1291,7 @@ impl Worker {
                 name: name.clone(),
                 on_conflict: OnConflict::Branch,
                 refresh: false,
+                if_current: false,
             }];
             lanes.push(vec![Ask::DropSet {
                 branch: parent.clone(),
@@ -1454,11 +1458,20 @@ impl Worker {
     }
 
     fn random_merge(&mut self, name: &str) -> Ask {
+        let refresh = self.rng.gen_bool(0.4);
         Ask::Merge {
             name: name.to_string(),
             on_conflict: self.policy(),
-            refresh: self.rng.gen_bool(0.4),
+            refresh,
+            if_current: !refresh && self.is_alone_in_parent(name) && self.rng.gen_bool(0.3),
         }
+    }
+
+    /// Whether nobody else writes to the branch that this one was made from. All workers write to
+    /// main, so there they can't tell what is new.
+    fn is_alone_in_parent(&self, name: &str) -> bool {
+        let list = self.model.list();
+        !matches!(list.get(name), Some(Some(parent)) if parent == MAIN)
     }
 
     fn policy(&mut self) -> OnConflict {
@@ -1589,6 +1602,7 @@ impl Worker {
             name: name.clone(),
             on_conflict: OnConflict::Fail,
             refresh: false,
+            if_current: false,
         };
         self.write(ask, after, |_, _, answer| match answer {
             Answer::Merged(3) => Ok(true),

@@ -82,8 +82,8 @@ Any other command or option is an error, never ignored. Keys must be UTF-8 text 
 | `BRANCH.EXPIRE name seconds \| NEVER` | `OK`. The branch is dropped that many seconds from now, or not any more. |
 | `BRANCH.LIST` | Each branch, what it was made from, and when it expires, in seconds since 1970, or null. |
 | `BRANCH.CHANGES name [START key] [LIMIT count]` | Like `KV.SCAN`, a page of keys that the branch changed, with their values before and after. |
-| `BRANCH.MERGE name [ONCONFLICT FAIL \| BRANCH \| PARENT]` | `MERGED` and how many keys changed, or `CONFLICTS`, how many there are, and the first ones: key, value before, in the branch and in its parent. |
-| `BRANCH.REFRESH name [ONCONFLICT FAIL \| BRANCH \| PARENT]` | `REFRESHED` and how many changes the branch still has of its own, or conflicts as above. |
+| `BRANCH.MERGE name [IFCURRENT] [FIELDS] [ONCONFLICT FAIL \| BRANCH \| PARENT] [RESOLVE key version BRANCH \| PARENT ...]` | `MERGED` and how many keys changed, or `CONFLICTS`, how many there are, and the first ones: key, value before, in the branch and in its parent, and the version in the parent. With `IFCURRENT`, `OUTDATED` if the parent has news. See [below](#when-both-sides-changed). |
+| `BRANCH.REFRESH name [FIELDS] [ONCONFLICT ...] [RESOLVE ...]` | `REFRESHED` and how many changes the branch still has of its own, or conflicts as above. |
 | `BRANCH.DROP name` | `OK`. |
 | `TOKEN.CREATE branch READ \| WRITE [EXPIRESIN seconds]` | The token and what it allows. |
 | `TOKEN.LIST`, `TOKEN.REVOKE id` | The tokens without their secrets, and 1, or 0 if there is no such token. |
@@ -91,7 +91,7 @@ Any other command or option is an error, never ignored. Keys must be UTF-8 text 
 
 A page ends once its keys and values reach 4 MiB, so it can hold fewer items than `LIMIT`, which is 100 by default and at most 1,000, even if more follow. The key for the next page is null only on the last one.
 
-A merge with conflicts and a refused update are answers and not errors, so check the first word.
+A merge with conflicts, an outdated one and a refused update are answers and not errors, so check the first word.
 
 ### Find keys by what is in their values
 
@@ -293,11 +293,40 @@ redis-cli -p 8089 BRANCH.EXPIRE try-2 86400
 
 The second command gives it another day from now. Using or merging the branch doesn't. Once the time is over, the server drops the branch within a few seconds, with its unmerged changes and [its tokens](#limit-access), just like `BRANCH.DROP`. That goes by the clock of the server, and if the server was stopped at that time, by when it starts again. This is also true for a [backup](#back-up-and-restore) that you start later.
 
-If both sides set a key to different values, a merge or a refresh changes nothing. It answers `CONFLICTS`, how many there are, and up to 1,000 of them or 4 MiB, each with the key, its value before, in the branch, and in its parent.
+### When both sides changed
 
-Add `ONCONFLICT BRANCH` or `ONCONFLICT PARENT` to pick a side for all of them. A refresh is a good time to do that for a branch that is in use for long, because it changes nothing in the parent, and you can check the result before you merge.
+If both sides set a key to different values, a merge or a refresh changes nothing. It answers `CONFLICTS`, how many there are, and up to 1,000 of them or 4 MiB, each with the key, its value before, in the branch, and in its parent, and the version in the parent.
 
-After a merge the branch stays, and the next merge only looks at later changes. It doesn't pick up what others changed in the parent, so refresh it for that.
+**Combine fields.** With `FIELDS`, values that are JSON objects are combined, also objects inside of them. If one agent set the priority of a ticket and another its assignee, the result has both. Only a field that both sides set to different values is still a conflict, and so is a list that both changed. Leave the option out if the fields of a value depend on each other.
+
+```sh
+redis-cli -p 8089 BRANCH.MERGE try-1 FIELDS
+```
+
+**Pick a side.** `ONCONFLICT BRANCH` or `ONCONFLICT PARENT` picks one for all conflicts. With `FIELDS`, it picks only the fields in conflict. A refresh is a good time to do that for a branch that is in use for long, because it changes nothing in the parent, and you can check the result before you merge.
+
+**Resolve keys one by one.** `RESOLVE key version BRANCH` uses the value of the branch for that key, and `RESOLVE key version PARENT` that of the parent, always the whole value. To combine them yourself, first store the result in the branch. The version is the last item of the conflict, or `MISSING` if it is null. If the parent's value was changed since, the key is a conflict again, so you never overwrite what you haven't seen:
+
+```sh
+redis-cli -u redis://try-1@127.0.0.1:8089 SET user:1 'Ada King, Countess of Lovelace'
+redis-cli -p 8089 BRANCH.MERGE try-1 RESOLVE user:1 1a2be031368-3df5cf7e BRANCH
+```
+
+A merge can resolve up to 1,000 keys. For vectors, use `ONCONFLICT`.
+
+**Merge only what you checked.** Some mistakes are in no single key. If two branches each lower a count from 5 to 4, both wrote the same value, so that is not a conflict, and the merged count is wrong. For such data, refresh the branch, work out values that depend on several keys again, and merge with `IFCURRENT`. If anything in the parent changed since the refresh, nothing is merged and the answer is `OUTDATED`. Then start over with the refresh:
+
+```python
+while True:
+    store.execute_command("BRANCH.REFRESH", "try-1", "FIELDS", "ONCONFLICT", "PARENT")
+    count_again(agent)
+    if store.execute_command("BRANCH.MERGE", "try-1", "IFCURRENT")[0] == "MERGED":
+        break
+```
+
+### After a merge
+
+The branch stays, and the next merge only looks at later changes. It doesn't pick up what others changed in the parent, so refresh it for that.
 
 Names have up to 100 letters, digits, dots, dashes and underscores, and can't start with a dot.
 

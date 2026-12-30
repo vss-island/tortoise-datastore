@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Bound;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ use super::tables::{
     clear_unused_files, has_data_files, has_guard, is_stale, merge_files, open_unbranched,
     remove_temporary_files, write_guard, write_table, DataFile,
 };
-use super::update::{Edit, KeyVersion, Update, Updated};
+use super::update::{Edit, Expected, KeyVersion, Update, Updated, Version};
 use super::vectors::{self, Definition, Hit, Mentions, Nearest, SetName, VectorSet};
 use super::wal::{add_line, sync_parent_dir, Contents, Entries, Entry, Wal, WrittenLog};
 use crate::datastore::{Record, Value};
@@ -234,6 +234,38 @@ pub enum OnConflict {
     UseParent,
 }
 
+/// How to merge or refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeOptions {
+    pub on_conflict: OnConflict,
+    /// Combines values that are JSON objects. Then only fields that both branches changed to
+    /// different values are a conflict, and `on_conflict` is about those.
+    pub by_field: bool,
+    /// Does nothing if the parent has values that the branch didn't start from, no matter which
+    /// keys they are for.
+    pub if_current: bool,
+    /// Which value to use for single keys, if the parent still holds what is expected there. It
+    /// is used as it is, also with `by_field`. The rest of the options is for all other keys.
+    pub resolved: BTreeMap<String, (Expected, Side)>,
+}
+
+impl From<OnConflict> for MergeOptions {
+    fn from(on_conflict: OnConflict) -> MergeOptions {
+        MergeOptions {
+            on_conflict,
+            by_field: false,
+            if_current: false,
+            resolved: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Branch,
+    Parent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Merged {
     /// How many keys changed in the parent, or how many changes the branch still has after
@@ -241,6 +273,8 @@ pub enum Merged {
     Done(usize),
     /// Nothing was merged, because of these keys.
     Conflicts(Vec<Conflict>),
+    /// Nothing was merged, because of `MergeOptions::if_current`.
+    Outdated,
 }
 
 /// The values of a key that both branches changed. `None` means that the key doesn't exist.
@@ -251,6 +285,8 @@ pub struct Conflict {
     pub base: Option<Value>,
     pub branch: Option<Value>,
     pub parent: Option<Value>,
+    /// The version of the value in the parent.
+    pub version: Option<Version>,
 }
 
 /// Stops the writer thread when the last engine is dropped, and waits for it. Else it
@@ -879,24 +915,24 @@ impl Branch {
     /// Makes this branch's changes in the branch it was made from, all at once. Changes made
     /// there in the meantime are kept, and don't show up in this branch. This branch stays
     /// usable, and the next merge only looks at what it changes from here on.
-    pub async fn merge(&self, on_conflict: OnConflict) -> Result<Merged> {
-        self.combine(on_conflict, false).await
+    pub async fn merge(&self, options: impl Into<MergeOptions>) -> Result<Merged> {
+        self.combine(options.into(), false).await
     }
 
     /// Takes in everything that has changed in the branch that this one was made from, all at
     /// once, as if this branch had been made just now and then changed in the same way. Its own
     /// changes stay, and `Merged::Done` has their number. Nothing changes in the other branch.
-    pub async fn refresh(&self, on_conflict: OnConflict) -> Result<Merged> {
-        self.combine(on_conflict, true).await
+    pub async fn refresh(&self, options: impl Into<MergeOptions>) -> Result<Merged> {
+        self.combine(options.into(), true).await
     }
 
-    async fn combine(&self, on_conflict: OnConflict, refresh: bool) -> Result<Merged> {
+    async fn combine(&self, options: MergeOptions, refresh: bool) -> Result<Merged> {
         let name = self.name.clone();
         self.engine
             .send(|answer| {
                 Command::Merge(MergeRequest {
                     name,
-                    on_conflict,
+                    options: Arc::new(options),
                     refresh,
                     answer,
                 })
@@ -1116,7 +1152,7 @@ type Confirm = Box<dyn FnOnce(Option<&str>)>;
 /// Changes that take effect together, once the log has them.
 struct MergeRequest {
     name: BranchName,
-    on_conflict: OnConflict,
+    options: Arc<MergeOptions>,
     /// Changes the branch instead of its parent, see `Branch::refresh`.
     refresh: bool,
     answer: Answer<Merged>,
@@ -1545,7 +1581,7 @@ impl Writer {
                 // made with its name while this waits.
                 let found = batch.branches.find(&request.name).cloned();
                 match found {
-                    Ok(branch) if self.must_plan(&branch, request.refresh) => {
+                    Ok(branch) if self.must_plan(batch, &branch, &request) => {
                         self.waiting.push_back(Queued {
                             branch: branch.id,
                             parent: branch.parent,
@@ -1705,14 +1741,16 @@ impl Writer {
 
     /// Whether a merge would hold up writes for long, or has to wait for one that is on its way,
     /// because that changes what the branch is compared with.
-    fn must_plan(&self, branch: &BranchData, refresh: bool) -> bool {
+    fn must_plan(&self, batch: &Batch, branch: &BranchData, request: &MergeRequest) -> bool {
+        let max = self.options.max_quick_merge;
+        let parent = || batch.branches.by_id(branch.parent);
         let planned = self.planning.iter().map(|planning| &planning.merge);
         planned
             .chain(&self.waiting)
-            .any(|other| other.clashes(branch.id, branch.parent, refresh))
-            || branch
-                .state
-                .is_far_from(&branch.base, self.options.max_quick_merge)
+            .any(|other| other.clashes(branch.id, branch.parent, request.refresh))
+            || branch.state.is_far_from(&branch.base, max)
+            || (request.options.if_current
+                && parent().is_some_and(|parent| parent.state.is_far_from(&branch.base, max)))
     }
 
     /// The first merge that doesn't have to wait for another one.
@@ -1739,7 +1777,7 @@ impl Writer {
                     continue;
                 }
             };
-            let (on_conflict, stop) = (request.on_conflict, self.stop.clone());
+            let (options, stop) = (request.options.clone(), self.stop.clone());
             let commands = self.commands.clone();
             let thread = thread::Builder::new()
                 .name("plan-merge".to_string())
@@ -1747,7 +1785,7 @@ impl Writer {
                     // An answer is needed in any case, or later merges would wait forever.
                     let plan = panic::catch_unwind(AssertUnwindSafe(|| {
                         let (state, base) = (&branch.state, &branch.base);
-                        MergePlan::new(state, base, &parent.state, on_conflict, &stop)
+                        MergePlan::new(state, base, &parent.state, options, &stop)
                     }));
                     // The writer waits for this thread, so nothing slow may come after the answer.
                     drop((branch, parent));
@@ -2207,7 +2245,7 @@ fn merge(batch: &mut Batch, id: BranchId, request: &MergeRequest) -> Outcome<Mer
         &branch.state,
         &branch.base,
         &parent.state,
-        request.on_conflict,
+        request.options.clone(),
         &AtomicBool::new(false),
     )?;
     to_entry(batch, plan, &branch, request.refresh)
@@ -2241,7 +2279,8 @@ fn finish_plan(
 ) -> Outcome<Merged> {
     let (branch, parent) = to_merge(&batch.branches, id, &request.name)?;
     touched.extend(batch.touched.iter().cloned());
-    touched.retain(|(written, key)| *written == id || (*written == parent.id && plan.has(key)));
+    touched
+        .retain(|(written, key)| *written == id || (*written == parent.id && plan.depends_on(key)));
     let keys: BTreeSet<String> = touched.into_iter().map(|(_, key)| key).collect();
     for key in keys {
         plan.recheck(key, &branch.state, &branch.base, &parent.state)?;
@@ -2258,7 +2297,7 @@ fn to_entry(
 ) -> Outcome<Merged> {
     let (mut records, mut in_indexes) = match plan.finish() {
         Ok(records) => records,
-        Err(conflicts) => return Ok((Merged::Conflicts(conflicts), None)),
+        Err(refused) => return Ok((refused, None)),
     };
     let merged = Merged::Done(records.len());
     // Also right for a refresh, because the branch then starts with what its parent has.
@@ -2366,17 +2405,9 @@ fn change_index(
     })
 }
 
-/// The record that sets or deletes the key, or `None` if there is nothing to delete.
-pub(super) fn next_record(
-    state: &State,
-    key: String,
-    value: Option<Value>,
-) -> Result<Option<Record>> {
-    // Includes delete markers, because a new record must be newer than those too.
-    Ok(record_after(state.get(&key)?.as_ref(), key, value))
-}
-
-/// The same, given the record that the key has now.
+/// The record that sets or deletes the key, or `None` if there is nothing to delete. `current` is
+/// the record that the key has now, also if that is a delete marker, because the new one must be
+/// newer than that too.
 pub(super) fn record_after(
     current: Option<&Record>,
     key: String,
@@ -2410,9 +2441,7 @@ fn next_timestamp(current: Option<&Record>) -> u128 {
 pub(super) mod tests {
     use super::*;
     use crate::datastore::index::tests::check_matches;
-    use crate::datastore::{Expected, Version};
     use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
-    use std::collections::BTreeMap;
     use std::fs;
 
     const RECOVER: Options = Options {
@@ -3294,10 +3323,15 @@ pub(super) mod tests {
                     OnConflict::UseParent,
                 ][rng.gen_range(0..3)];
                 let refresh = rng.gen_bool(0.4);
+                let if_current = !refresh && rng.gen_bool(0.3);
                 let merged = if refresh {
                     branch.refresh(policy).await
                 } else {
-                    branch.merge(policy).await
+                    let options = MergeOptions {
+                        if_current,
+                        ..policy.into()
+                    };
+                    branch.merge(options).await
                 };
                 let child = model[&name].clone();
                 if name == BranchName::main() {
@@ -3309,6 +3343,10 @@ pub(super) mod tests {
                     assert!(matches!(merged, Err(DatastoreError::NoParent(_))));
                     return;
                 };
+                if if_current && parent.values != child.base {
+                    assert_eq!(merged.unwrap(), Merged::Outdated);
+                    return;
+                }
                 let mut result = parent.values.clone();
                 let mut conflicts = Vec::new();
                 for change in changed(&child.base, &child.values) {
@@ -3320,6 +3358,7 @@ pub(super) mod tests {
                             base: change.before,
                             branch: change.after,
                             parent: current,
+                            version: None,
                         });
                         continue;
                     }
@@ -3329,7 +3368,7 @@ pub(super) mod tests {
                     };
                 }
                 if policy == OnConflict::Fail && !conflicts.is_empty() {
-                    assert_eq!(merged.unwrap(), Merged::Conflicts(conflicts));
+                    assert_eq!(unversioned(merged.unwrap()), Merged::Conflicts(conflicts));
                     return;
                 }
                 let count = changed(&parent.values, &result).len();
@@ -3358,6 +3397,17 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    /// Without the versions in conflicts, which depend on the time.
+    fn unversioned(mut merged: Merged) -> Merged {
+        if let Merged::Conflicts(conflicts) = &mut merged {
+            for conflict in conflicts {
+                assert_eq!(conflict.version.is_some(), conflict.parent.is_some());
+                conflict.version = None;
+            }
+        }
+        merged
     }
 
     pub fn empty_model() -> Model {
@@ -3551,14 +3601,22 @@ pub(super) mod tests {
             }
             let now = (child.data().unwrap(), main.data().unwrap());
 
-            for policy in [
-                OnConflict::Fail,
-                OnConflict::UseBranch,
-                OnConflict::UseParent,
-            ] {
+            let current = MergeOptions {
+                if_current: true,
+                ..OnConflict::Fail.into()
+            };
+            for options in [
+                OnConflict::Fail.into(),
+                OnConflict::UseBranch.into(),
+                OnConflict::UseParent.into(),
+                current,
+            ]
+            .map(Arc::<MergeOptions>::new)
+            {
                 let plan = |(child, main): &(Arc<BranchData>, Arc<BranchData>)| {
                     let stop = AtomicBool::new(false);
-                    MergePlan::new(&child.state, &child.base, &main.state, policy, &stop).unwrap()
+                    let options = options.clone();
+                    MergePlan::new(&child.state, &child.base, &main.state, options, &stop).unwrap()
                 };
                 let result = |plan: MergePlan| {
                     plan.finish().map(|(records, _)| {
@@ -3568,7 +3626,7 @@ pub(super) mod tests {
                 };
                 let mut updated = plan(&earlier);
                 for (on_main, key) in &touched {
-                    if !on_main || updated.has(key) {
+                    if !on_main || updated.depends_on(key) {
                         let (child, main) = &now;
                         updated
                             .recheck(key.clone(), &child.state, &child.base, &main.state)
@@ -3708,8 +3766,12 @@ pub(super) mod tests {
             base: Some("old".into()),
             branch: Some("new".into()),
             parent: Some("main".into()),
+            version: None,
         };
-        assert_eq!(refreshed.unwrap(), Merged::Conflicts(vec![conflict]));
+        assert_eq!(
+            unversioned(refreshed.unwrap()),
+            Merged::Conflicts(vec![conflict])
+        );
     }
 
     #[tokio::test]
@@ -3735,8 +3797,12 @@ pub(super) mod tests {
             base: Some("old".into()),
             branch: Some("new".into()),
             parent: Some("main".into()),
+            version: None,
         };
-        assert_eq!(merged.unwrap(), Merged::Conflicts(vec![conflict]));
+        assert_eq!(
+            unversioned(merged.unwrap()),
+            Merged::Conflicts(vec![conflict])
+        );
     }
 
     #[tokio::test]
@@ -3762,13 +3828,70 @@ pub(super) mod tests {
                 base: Some("old".into()),
                 branch: Some("new".into()),
                 parent: Some("main".into()),
+                version: None,
             };
             match merged.unwrap() {
                 Merged::Done(_) => continue,
-                merged => return assert_eq!(merged, Merged::Conflicts(vec![conflict])),
+                merged => {
+                    return assert_eq!(unversioned(merged), Merged::Conflicts(vec![conflict]))
+                }
             }
         }
         panic!("the merge never noticed the write");
+    }
+
+    /// Each agent takes in what is new, counts up in its branch, and merges only if that is still
+    /// up to date. Then no count gets lost, though all write the same numbers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_that_merge_if_current_lose_no_count() {
+        for max_quick_merge in [0, 100_000] {
+            let options = Options {
+                max_recent_records: 20,
+                max_recent_in_main: 20,
+                max_quick_merge,
+                ..Options::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let engine = LsmEngine::open_with(dir.path(), options).unwrap();
+            let main = engine.main();
+            main.put(to_key("count"), "0".into()).await.unwrap();
+            let mut agents = Vec::new();
+            for agent in 0..4 {
+                let branch = main.create_branch(named(&format!("a{agent}"))).await;
+                let branch = branch.unwrap();
+                agents.push(tokio::spawn(async move {
+                    let mut refused = 0;
+                    for round in 0..25 {
+                        let own = to_key(format!("a{agent}-{round}"));
+                        branch.put(own, "v".into()).await.unwrap();
+                        loop {
+                            branch.refresh(OnConflict::UseParent).await.unwrap();
+                            let count = branch.get("count".into()).await.unwrap().unwrap();
+                            let count = count.value.unwrap();
+                            let count: u32 = count.as_text().unwrap().parse().unwrap();
+                            let next = (count + 1).to_string();
+                            branch.put(to_key("count"), next.into()).await.unwrap();
+                            let options = MergeOptions {
+                                if_current: true,
+                                ..OnConflict::Fail.into()
+                            };
+                            match branch.merge(options).await.unwrap() {
+                                Merged::Done(2) => break,
+                                Merged::Outdated => refused += 1,
+                                other => panic!("{other:?}"),
+                            }
+                        }
+                    }
+                    refused
+                }));
+            }
+            let mut refused = 0;
+            for agent in agents {
+                refused += agent.await.unwrap();
+            }
+            assert!(refused > 0);
+            assert_eq!(read(&engine, "count").await.as_deref(), Some("100"));
+        }
     }
 
     /// Three generations are written to, merged and refreshed at once. Each writer has keys of

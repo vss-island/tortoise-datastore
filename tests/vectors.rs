@@ -508,8 +508,9 @@ async fn branches_that_make_the_same_set_can_be_merged() {
     client.expect(&["BRANCH.MERGE", "b"], "[MERGED 1]").await;
     client.expect(&["VRANGE", "s", "-", "+"], "[a b]").await;
     let conflict = "[CONFLICTS 1 [[[s] nil [distance-metric cosine vector-dim 2] \
-                    [distance-metric cosine vector-dim 1]]]]";
-    client.expect(&["BRANCH.MERGE", "c"], conflict).await;
+                    [distance-metric cosine vector-dim 1] ";
+    let answer = client.call(&["BRANCH.MERGE", "c"]).await;
+    assert!(answer.starts_with(conflict), "{answer}");
     let merge = ["BRANCH.MERGE", "c", "ONCONFLICT", "PARENT"];
     client.expect(&merge, "[MERGED 1]").await;
     client.expect(&["VRANGE", "s", "-", "+"], "[a b]").await;

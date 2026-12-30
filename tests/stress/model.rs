@@ -172,6 +172,7 @@ pub enum Merge {
     /// Those that the server lists, and how many there are.
     Conflicts(Vec<Conflict>, usize),
     NoParent,
+    Outdated,
 }
 
 #[derive(Clone)]
@@ -255,7 +256,13 @@ impl Model {
     }
 
     /// Merges the branch into its parent, or takes in the changes of the parent.
-    pub fn merge(&mut self, name: &str, on_conflict: OnConflict, refresh: bool) -> Merge {
+    pub fn merge(
+        &mut self,
+        name: &str,
+        on_conflict: OnConflict,
+        refresh: bool,
+        if_current: bool,
+    ) -> Merge {
         let branch = self.branches[name].clone();
         let mut parents = self.branches.iter();
         let Some((parent, _)) = parents.find(|(_, other)| Some(other.id) == branch.parent) else {
@@ -263,6 +270,9 @@ impl Model {
         };
         let parent = parent.clone();
         let mut values = self.branches[&parent].values.clone();
+        if if_current && !changes(&branch.base, &values).is_empty() {
+            return Merge::Outdated;
+        }
         let (mut conflicts, mut count) = (Vec::new(), 0);
         for change in changes(&branch.base, &branch.values) {
             let current = values.get(&change.key).map(|held| held.value.clone());
