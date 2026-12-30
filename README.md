@@ -179,7 +179,7 @@ redis-cli -p 8089 VEC.SEARCH facts TEXT text "what does E1042 mean" VALUES 3 0.2
 - **The attribute** must hold a text or a list of texts. Elements without one are only found by their vector.
 - **Filters** and branches work as in `VSIM`. With a filter, only the elements that it lets through count when it comes to how rare a word is.
 
-Nothing has to be set up, and writes don't get slower, because each search goes through all texts of the set. That took 26 ms for 100,000 texts of about 40 words on a machine with 4 cores, compared to 3 ms for their vectors.
+Nothing has to be set up, and writes don't get slower. The first search in an attribute counts the words of all texts, and keeps that in memory for the next ones, together with the vectors. The words can have up to a quarter of `TORTOISE_VECTOR_MEMORY_MB`. On a machine with 4 cores and with 100,000 texts of about 40 words, later searches took 6 ms by words, and 11 ms by words and vectors together, compared to 3 ms by vectors alone. The words took up 23 MB. Without room for them, a search by words took 27 ms.
 
 ### Differences from Redis
 
@@ -316,7 +316,7 @@ Settings are environment variables, and all of them are optional.
 | `TORTOISE_ALLOW_NO_AUTH` | `0` | Set to `1` to let other machines reach a server without an admin token. |
 | `TORTOISE_RECOVER` | `0` | Set to `1` to open a store with a damaged log. See [Damaged files](#damaged-files). |
 | `TORTOISE_MAX_REQUESTS` | `1024` | Commands to work on at once. Any more get `BUSY`. |
-| `TORTOISE_VECTOR_MEMORY_MB` | `1024` | How much memory to use for [vectors](#speed-and-memory) that were searched. |
+| `TORTOISE_VECTOR_MEMORY_MB` | `1024` | How much memory to use for [vectors](#speed-and-memory) that were searched, and for the words in their attributes. |
 | `TORTOISE_BLOCK_MEMORY_MB` | `128` | How much memory to use for blocks of data files that were read for single keys, so that reading them again is faster. `0` turns this off. |
 | `TORTOISE_RECENT_MEMORY_MB` | `256` | Memory for changes that are not in a data file yet, over all branches together. Above it, Tortoise moves some to data files early, so less memory means more and smaller files. Writes only wait at twice as much. The whole server needs more than this, up to about twice as much when it starts. |
 | `TORTOISE_FOLLOW` | not set | Address of the server to be [a live copy](#keep-a-live-copy-on-another-server) of, like `rediss://first.example:8089`, or `redis://` if it has no TLS. |

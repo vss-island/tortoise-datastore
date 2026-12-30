@@ -1,6 +1,7 @@
 //! Commands for sets of vectors. Except for those with a dot, they are those of Redis.
 
 use std::ops::Bound;
+use std::sync::Arc;
 
 use super::arguments::Arguments;
 use super::keys::{run_blocking, View};
@@ -56,7 +57,7 @@ enum Action {
     /// Finds elements by the words in an attribute, and by a vector too if there is one.
     SearchWords {
         words: Words,
-        field: String,
+        field: Arc<str>,
         target: Option<Target>,
         count: usize,
         filter: Option<Filter>,
@@ -322,12 +323,13 @@ impl VectorCommand {
                     count: *count,
                     min_score: min_score.transpose()?,
                     filter: filter.clone(),
+                    with_attributes: *with_attributes,
                 };
                 let mut hits = view.snapshot.nearest(&set, &query, view.stop)?;
                 for hit in &mut hits {
                     hit.score = shown_score(distance, hit.score);
                 }
-                shown_hits(view, hits, *with_scores, *with_attributes)?
+                shown_hits(view, hits, *with_scores, *with_attributes, None)?
             }
             Action::SearchWords {
                 words,
@@ -357,11 +359,13 @@ impl VectorCommand {
                         count: to_find,
                         min_score: None,
                         filter: query.filter,
+                        with_attributes: false,
                     };
                     let similar = view.snapshot.nearest(&set, &query, view.stop)?;
                     hits = combine(vec![hits, similar], *count);
                 }
-                shown_hits(view, hits, *with_scores, *with_attributes)?
+                let load = with_attributes.then_some(&set);
+                shown_hits(view, hits, *with_scores, *with_attributes, load)?
             }
             Action::Count => Reply::Number(view.snapshot.count_vectors(&set, view.stop)?),
             Action::Describe => {
@@ -401,9 +405,22 @@ impl VectorCommand {
     }
 }
 
-fn shown_hits(view: &mut View, hits: Vec<Hit>, scores: bool, attributes: bool) -> Answer {
+/// With `load`, the hits don't have their attributes yet, and get those from this set. Attributes
+/// can be large, so that is only done for the hits that are shown.
+fn shown_hits(
+    view: &mut View,
+    hits: Vec<Hit>,
+    scores: bool,
+    attributes: bool,
+    load: Option<&VectorSet>,
+) -> Answer {
     let mut found = Vec::with_capacity(hits.len());
-    for hit in hits {
+    for mut hit in hits {
+        if let Some(set) = load {
+            let element = get(view, set, &hit.element)?;
+            let text = element.and_then(|element| element.attributes.into_text());
+            hit.attributes = text.unwrap_or_default();
+        }
         let mut details = Vec::new();
         let mut bytes = hit.element.len();
         if scores {
@@ -606,7 +623,7 @@ fn parse_word_search(arguments: &mut Arguments) -> Result<Action, Failure> {
     let (mut with_scores, mut with_attributes) = (false, false);
     while let Some(option) = arguments.option()? {
         match option.as_str() {
-            "TEXT" => text = Some((arguments.text()?, Words::new(&arguments.text()?)?)),
+            "TEXT" => text = Some((arguments.text()?.into(), Words::new(&arguments.text()?)?)),
             "ELE" | "FP32" | "VALUES" => target = Some(parse_target(arguments, &option)?),
             "WITHSCORES" => with_scores = true,
             "WITHATTRIBS" => with_attributes = true,
