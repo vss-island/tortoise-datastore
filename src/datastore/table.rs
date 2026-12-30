@@ -575,7 +575,8 @@ impl TableBuilder {
 
     /// About how much `finish` adds to that.
     pub fn len_of_rest(&self) -> u64 {
-        (self.bloom.bits.len() + self.block.len() + self.blocks_len) as u64
+        let keys = self.blocks_len + self.last_key.len();
+        (self.bloom.bits.len() + self.block.len() + keys) as u64
     }
 
     fn finish_block(&mut self) -> Result<()> {
@@ -1260,21 +1261,24 @@ mod tests {
     fn knows_how_much_is_left_to_write() {
         let dir = tempfile::tempdir().unwrap();
         let folder = Folder::new(dir.path(), 2, CacheSizes::default());
-        let mut builder = TableBuilder::create(dir.path().join("t.tmp"), 200).unwrap();
-        // The last key says nothing about how long the others are.
-        for i in 0..200 {
-            let key = match i < 100 {
-                true => format!("a{i:03}{}", "k".repeat(16_000)),
-                false => format!("b{i:03}"),
-            };
-            builder.add(&record(key, Some(vec![b'v'; 5000]))).unwrap();
+        // The last key says nothing about how long the others are, but is in the file once more.
+        for (long, count) in [(0..100, 200), (1..2, 2)] {
+            let temporary = dir.path().join("t.tmp");
+            let mut builder = TableBuilder::create(temporary, count).unwrap();
+            for i in 0..count {
+                let key = match long.contains(&i) {
+                    true => format!("{i:03}{}", "k".repeat(16_000)),
+                    false => format!("{i:03}"),
+                };
+                builder.add(&record(key, Some(vec![b'v'; 5000]))).unwrap();
+            }
+            let (len, rest) = (builder.len(), builder.len_of_rest());
+            let id = FileId::FIRST;
+            let table = builder.finish(id, &folder.path_of(id), &folder.open_files);
+            let left = table.unwrap().size() - len;
+            assert!(left > 16_000 * (long.end - long.start));
+            assert!(rest.abs_diff(left) < left / 50, "{rest} instead of {left}");
         }
-        let (len, rest) = (builder.len(), builder.len_of_rest());
-        let id = FileId::FIRST;
-        let table = builder.finish(id, &folder.path_of(id), &folder.open_files);
-        let left = table.unwrap().size() - len;
-        assert!(left > 1_600_000);
-        assert!(rest.abs_diff(left) < left / 50, "{rest} instead of {left}");
     }
 
     /// What follows the records is written and read in pieces. Here it is much longer than those.
