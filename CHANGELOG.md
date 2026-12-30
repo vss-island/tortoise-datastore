@@ -2,6 +2,8 @@
 
 Tortoise follows [semantic versioning](https://semver.org). From 1.0 on, a new major version is needed to change or remove a command, and every version reads the stores of all earlier ones.
 
+No version has been released yet. The first section is what 1.0.0 will have.
+
 To release a version, go through [the checklist](docs/testing.md#before-a-release). Then set the version in `Cargo.toml`, write its section here, merge that, and push a tag with the same version, such as `v1.0.0`. GitHub then tests it, and publishes the image and the release with the text of that section.
 
 ## 1.0.0

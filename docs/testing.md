@@ -1,5 +1,28 @@
 # How Tortoise is tested
 
+## Run the tests
+
+```sh
+cargo test
+```
+
+With a `redis-server` installed, this also compares Tortoise's answers with Redis.
+
+Pull requests must also pass these checks:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo deny check advisories sources  # Known vulnerabilities. Needs `cargo install cargo-deny`.
+docker build -t tortoise . && scripts/test-container.sh tortoise
+```
+
+`tests/formats` has stores that earlier versions wrote, which every version must be able to read. If you change what is stored, follow [the rules for that](format.md#changing-the-format).
+
+To measure what branches cost, run `cargo bench --bench branches`.
+
+## Where the methods come from
+
 The methods come from [how SQLite is tested](https://www.sqlite.org/testing.html). SQLite's own tests are mostly in SQL and use its C interface, so they can't be run against Tortoise. What can be copied is the way they look for trouble: make everything fail that can fail, at every point where it can, and check what is left.
 
 ## The levels

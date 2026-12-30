@@ -121,7 +121,7 @@ fn some(of: fn(&mut StdRng) -> Vec<u8>, rng: &mut StdRng) -> Vec<Vec<u8>> {
     (0..count).map(|_| of(rng)).collect()
 }
 
-/// Commands of which the README says that they do the same in Redis.
+/// Commands of which docs/commands.md says that they do the same in Redis.
 fn random_command(rng: &mut StdRng) -> Vec<Vec<u8>> {
     let names = [
         "GET", "SET", "SET", "SET", "MGET", "MSET", "DEL", "EXISTS", "MULTI", "EXEC", "EXEC",

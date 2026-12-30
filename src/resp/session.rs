@@ -1143,3 +1143,24 @@ fn token_entries(info: TokenInfo) -> Vec<(&'static str, Reply)> {
         ),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_is_described() {
+        let described = [
+            include_str!("../../docs/commands.md"),
+            include_str!("../../docs/vectors.md"),
+        ]
+        .concat();
+        for name in DATA_COMMANDS.into_iter().chain(CONNECTION_COMMANDS) {
+            // Only for servers that follow this one.
+            if name != "COPY.FOLLOW" {
+                let found = [" ", "`"].map(|end| described.contains(&format!("`{name}{end}")));
+                assert!(found.contains(&true), "the docs don't describe {name}");
+            }
+        }
+    }
+}

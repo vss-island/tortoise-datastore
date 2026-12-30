@@ -131,7 +131,7 @@ async fn commands_answer_like_those_of_redis() {
         .await;
 }
 
-/// The README describes this.
+/// docs/vectors.md describes this.
 #[tokio::test(flavor = "multi_thread")]
 async fn similar_vectors_can_be_kept_out() {
     let server = std::sync::Arc::new(Server::start(None).await);
