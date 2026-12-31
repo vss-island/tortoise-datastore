@@ -61,7 +61,7 @@ Reading `user:1` in the branch `try-1`, as request 7:
 
 - **Number:** any except 0. Give each request that has no answer yet one of its own. The server only repeats it.
 - **Branch:** if it is empty, that is the branch that the token is limited to, or else `main`. A few commands, such as `BRANCH.LIST` and `TOKEN.LIST`, don't work on a branch and ignore it.
-- **Commands:** those in [Commands](commands.md) and [Vectors](vectors.md), and `PING`, which is answered with `PONG`. Numbers in arguments are written as text, such as `100`.
+- **Commands:** those in [Commands](commands.md), and `PING`, which is answered with `PONG`. Numbers in arguments are written as text, such as `100`.
 - **More than one command:** they take effect together, or none does. That works for [these commands](commands.md#several-commands-together). The answer is a list with one answer for each. If one is refused, the answer is a single error.
 
 Send as many requests as you like without waiting. The server works on several at once, so **they can take effect in any order**. If one depends on another, put both into one request, or wait for the answer to the first. A `KV.CHANGES` that waits doesn't hold up others.
@@ -100,7 +100,7 @@ So the answer to the request above can be:
 
 ## Errors, and what is safe to repeat
 
-[The codes](commands.md#errors) are for programs, and the texts can change.
+[The codes](errors.md#errors) are for programs, and the texts can change.
 
 | What happened | Was anything changed? |
 | --- | --- |

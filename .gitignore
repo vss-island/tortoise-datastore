@@ -7,3 +7,4 @@ wal.log
 !/tests/formats/**/wal.log
 .DS_Store
 __pycache__/
+node_modules/

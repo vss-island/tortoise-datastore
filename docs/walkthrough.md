@@ -1,8 +1,10 @@
-# Walkthrough: two agents, one set of tickets
+# Tutorial: two agents, one set of tickets
 
 One agent sets the priority of support tickets, and another assigns them to people. Both change the same records at the same time. Each works in its own branch, and nothing they do counts until you merge it.
 
-[Start the server](../README.md#run-it), start Python in the folder `clients/python`, and paste the steps into that one session. The answers that you should see are in the comments. The keys start with `ticket:`, so use a store that has none, as the last step deletes these.
+It takes about ten minutes. You will review a branch, merge it, combine two changes to the same record, and settle a conflict.
+
+[Start the server](quickstart.md#1-start-the-server), start Python in the folder `clients/python`, and paste the steps into that one session. The answers that you should see are in the comments. The keys start with `ticket:`, so use a store that has none, as the last step deletes these.
 
 ## 1. Store the tickets
 
@@ -131,10 +133,11 @@ A branch fits work that someone checks before it counts, work that may be thrown
 
 For small changes that should count right away, agents can write to `main` directly. [Safe updates](safe-updates.md) keep them from overwriting each other.
 
-If several agents each work out a *complete* solution to the same problem, merge only the best one. Merging a second one can mix the two, see [Replace, don't mix](branches.md#replace-dont-mix).
+If several agents each work out a *complete* solution to the same problem, merge only the best one. Merging a second one can mix the two, see [Replace, don't mix](conflicts.md#replace-dont-mix).
 
 ## Next
 
-- [Branches](branches.md): merge only what you checked, and take in changes from the parent.
+- [Branches](branches.md): the whole life of a branch, step by step.
+- [Settle conflicts](conflicts.md): which way to use when both sides changed the same key.
 - [Commands](commands.md): everything else that you can send.
 - [Limit access](access.md): hold agents to their branch.

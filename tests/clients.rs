@@ -1,10 +1,11 @@
-//! The command line tool, the Python client, and the Python code in the documentation, all with a
-//! real server. Python is needed in CI, and otherwise these tests do nothing without it.
+//! The command line tool, the Python client, and the examples in the documentation, all with a real
+//! server. Python is needed in CI, and otherwise these tests do nothing without it.
 
 mod client;
 
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use client::{Server, ADMIN};
@@ -119,9 +120,13 @@ async fn the_python_code_in_the_docs_works() {
     for page in [
         "README.md",
         "docs/commands.md",
-        "docs/finding-keys.md",
+        "docs/connect.md",
+        "docs/index.md",
+        "docs/quickstart.md",
+        "docs/safe-updates.md",
         "docs/vectors.md",
         "docs/walkthrough.md",
+        "docs/watching.md",
     ] {
         let path = format!("{}/{page}", env!("CARGO_MANIFEST_DIR"));
         let text = fs::read_to_string(path).unwrap();
@@ -134,4 +139,87 @@ async fn the_python_code_in_the_docs_works() {
         python(format!("# {page}\n{script}")).await;
     }
     assert!(tested > 10);
+}
+
+/// Whether two answers are the same, except for what differs each time, such as versions and
+/// times: long words with a digit. `known` has what those in the documentation are here.
+fn same_answer(shown: &str, answer: &str, known: &mut Vec<(String, String)>) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        let mut words = vec![String::new()];
+        for c in text.chars().filter(|c| !c.is_whitespace()) {
+            if c.is_alphanumeric() || "-_.".contains(c) {
+                words.last_mut().unwrap().push(c);
+            } else {
+                words.extend([c.to_string(), String::new()]);
+            }
+        }
+        words
+    };
+    let differs = |word: &str| word.len() >= 10 && word.contains(|c: char| c.is_ascii_digit());
+    let (shown, answer) = (words(shown), words(answer));
+    shown.len() == answer.len()
+        && shown.into_iter().zip(answer).all(|(shown, answer)| {
+            if differs(&shown) && differs(&answer) {
+                known.push((shown, answer));
+                return true;
+            }
+            shown == answer
+        })
+}
+
+/// Runs the `tortoise` commands of each page in order, and compares the answers with the comments
+/// below them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_commands_in_the_docs_answer_as_shown() {
+    let folder = Path::new(env!("CARGO_BIN_EXE_tortoise")).parent().unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut tested = 0;
+    for page in [
+        "branches",
+        "commands-branches",
+        "commands-keys",
+        "commands-server",
+        "commands-vectors",
+        "conflicts",
+        "finding-keys",
+        "quickstart",
+        "safe-updates",
+        "text-search",
+        "watching",
+    ] {
+        let file = format!("{}/docs/{page}.md", env!("CARGO_MANIFEST_DIR"));
+        let text = fs::read_to_string(file).unwrap();
+        let server = Server::start(Some(ADMIN)).await;
+        let mut known: Vec<(String, String)> = Vec::new();
+        for block in text.split("```sh\n").skip(1) {
+            let lines: Vec<&str> = block.split("```").next().unwrap().lines().collect();
+            for (at, line) in lines.iter().enumerate() {
+                // These servers have no folder for backups.
+                if !line.starts_with("tortoise ") || line.contains("BACKUP.") {
+                    continue;
+                }
+                let shown = lines[at + 1..].iter().map_while(|l| l.strip_prefix('#'));
+                let shown = shown.collect::<String>();
+                assert!(!shown.is_empty(), "{page}: no answer below {line}");
+                let mut script = line.to_string();
+                for (shown, here) in &known {
+                    script = script.replace(shown, here);
+                }
+                let mut command = Command::new("sh");
+                command
+                    .args(["-c", &script])
+                    .env("PATH", format!("{}:{path}", folder.display()))
+                    .env("TORTOISE_URL", format!("tortoise://{}", server.address))
+                    .env("TORTOISE_TOKEN", ADMIN);
+                let output = output(command).await;
+                let answer = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+                assert!(
+                    same_answer(&shown, &answer, &mut known),
+                    "{page}: {line}\nshown: {shown}\nanswer: {answer}"
+                );
+                tested += 1;
+            }
+        }
+    }
+    assert!(tested > 80, "only tested {tested}");
 }
