@@ -44,6 +44,7 @@ print(store.call("BRANCH.MERGE", "try-1"))
 | Know what an error means | [Errors and limits](errors.md) |
 | Run it for others | [Run a server](operations.md) |
 | Hold each agent to its own branch | [Limit access](access.md) |
+| See what changed | [Changes](../CHANGELOG.md) |
 
 ## When to use something else
 
