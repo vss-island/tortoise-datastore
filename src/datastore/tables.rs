@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use tracing::{error, info, warn};
 use super::disk as fs;
 use super::folder::Folder;
 use super::ids::{self, FileId};
-use super::table::{sync_dir, takes_shortcuts, Table, TableBuilder, TableIter, Walk};
+use super::table::{sync_dir, takes_shortcuts, Table, TableBuilder, Walk};
 use super::Record;
 use crate::error::DatastoreError;
 use crate::Result;
@@ -249,6 +249,23 @@ fn compare_next(files: &[Walk], a: usize, b: usize) -> Ordering {
         .then_with(|| b.cmp(&a))
 }
 
+/// The files that are not at their end, by their next record. So the next one of all is in the first.
+fn in_order(files: &[Walk]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..files.len())
+        .filter(|file| !files[*file].is_done())
+        .collect();
+    order.sort_by(|a, b| compare_next(files, *a, *b));
+    order
+}
+
+/// Skips the older copies of the next key.
+fn skip_older(files: &mut [Walk], order: &mut Vec<usize>) -> Result<()> {
+    while (order.get(1)).is_some_and(|second| files[*second].key() == files[order[0]].key()) {
+        advance(files, order, 1)?;
+    }
+    Ok(())
+}
+
 /// Goes to the next record of the file at this place in the order, and moves the file to where it
 /// belongs then. All other files are in order.
 fn advance(files: &mut [Walk], order: &mut Vec<usize>, place: usize) -> Result<()> {
@@ -279,12 +296,7 @@ pub fn merge_files(
     for input in inputs {
         files.push(input.table().walk()?);
     }
-    // By their next record, so the next one of all is in the first file. This does the same as
-    // `Scan`, but several times faster.
-    let mut order: Vec<usize> = (0..files.len())
-        .filter(|file| !files[*file].is_done())
-        .collect();
-    order.sort_by(|a, b| compare_next(&files, *a, *b));
+    let mut order = in_order(&files);
     let size = inputs.iter().map(|input| input.table().size()).sum::<u64>();
     let min_free = (size / 16).min(MIN_FREE);
     let check_every = (size / 64).min(CHECK_SPACE_EVERY);
@@ -302,10 +314,7 @@ pub fn merge_files(
         if stop.load(SeqCst) {
             return Ok(None);
         }
-        // Older copies of the same key.
-        while (order.get(1)).is_some_and(|second| files[*second].key() == files[first].key()) {
-            advance(&mut files, &mut order, 1)?;
-        }
+        skip_older(&mut files, &mut order)?;
         let record = files[first].record()?;
         // A single value can be larger than what is written between two checks.
         let next = record.value.map_or(0, |value| value.len() as u64);
@@ -417,43 +426,11 @@ pub fn clear_unused_files(
     Ok(highest)
 }
 
-/// The next record of one file. The heap pops the smallest key first and, for
-/// equal keys, the winning copy first.
-struct Head {
-    record: Record,
-    source: usize,
-}
-
-impl Ord for Head {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .record
-            .key
-            .cmp(&self.record.key)
-            .then(self.record.timestamp.cmp(&other.record.timestamp))
-            .then(self.source.cmp(&other.source))
-    }
-}
-
-impl PartialOrd for Head {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for Head {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for Head {}
-
 pub struct Scan {
-    sources: Vec<TableIter>,
-    heads: BinaryHeap<Head>,
+    files: Vec<Walk>,
+    /// Those that are not at their end, by their next record. See `compare_next`.
+    order: Vec<usize>,
     end: Bound<String>,
-    last_key: Option<String>,
     /// A failed read, reported once before the scan ends.
     error: Option<DatastoreError>,
 }
@@ -462,28 +439,26 @@ impl Scan {
     /// Streams the winning record of each key in the range, in key order, delete markers
     /// included.
     pub fn new(files: &[Arc<DataFile>], start: Bound<String>, end: Bound<String>) -> Scan {
-        let mut scan = Scan {
-            sources: files
-                .iter()
-                .map(|file| file.table().iter_from(start.clone()))
-                .collect(),
-            heads: BinaryHeap::new(),
-            end,
-            last_key: None,
-            error: None,
+        let walks = files.iter().map(|file| file.table().walk_from(&start));
+        let (files, error) = match walks.collect::<Result<Vec<Walk>>>() {
+            Ok(files) => (files, None),
+            Err(error) => (Vec::new(), Some(error)),
         };
-        for source in 0..scan.sources.len() {
-            scan.advance(source);
+        Scan {
+            order: in_order(&files),
+            files,
+            end,
+            error,
         }
-        scan
     }
 
-    fn advance(&mut self, source: usize) {
-        match self.sources[source].next() {
-            Some(Ok(record)) => self.heads.push(Head { record, source }),
-            Some(Err(error)) => self.error = Some(error),
-            None => {}
-        }
+    /// Takes the next record, and skips older ones of the same key.
+    fn take(&mut self, first: usize) -> Result<Record> {
+        let record = Record::from(self.files[first].record()?);
+        let go_on = skip_older(&mut self.files, &mut self.order)
+            .and_then(|()| advance(&mut self.files, &mut self.order, 0));
+        self.error = go_on.err();
+        Ok(record)
     }
 }
 
@@ -491,27 +466,26 @@ impl Iterator for Scan {
     type Item = Result<Record>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(error) = self.error.take() {
-                self.heads.clear();
-                return Some(Err(error));
-            }
-            let Head { record, source } = self.heads.pop()?;
-            let past_end = match &self.end {
-                Bound::Included(end) => record.key > *end,
-                Bound::Excluded(end) => record.key >= *end,
-                Bound::Unbounded => false,
-            };
-            if past_end {
-                self.heads.clear();
-                return None;
-            }
-            self.advance(source);
-            if self.last_key.as_ref() != Some(&record.key) {
-                self.last_key = Some(record.key.clone());
-                return Some(Ok(record));
-            }
+        if let Some(error) = self.error.take() {
+            self.order.clear();
+            return Some(Err(error));
         }
+        let first = *self.order.first()?;
+        let key = self.files[first].key();
+        let past_end = match &self.end {
+            Bound::Included(end) => key > end.as_bytes(),
+            Bound::Excluded(end) => key >= end.as_bytes(),
+            Bound::Unbounded => false,
+        };
+        if past_end {
+            self.order.clear();
+            return None;
+        }
+        let record = self.take(first);
+        if record.is_err() {
+            self.order.clear();
+        }
+        Some(record)
     }
 }
 

@@ -52,6 +52,8 @@ mod merge;
 mod metrics;
 mod name;
 mod page;
+mod prepared;
+mod recent_key;
 mod scan;
 mod stored_index;
 mod table;

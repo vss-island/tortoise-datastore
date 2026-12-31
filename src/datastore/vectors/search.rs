@@ -248,7 +248,10 @@ pub fn search(
         // It was there a moment ago, and neither files nor these recent records change.
         let hit = match &candidate.place {
             Place::Recent => {
-                let value = sources.recent.get(key).and_then(|r| r.value.as_ref());
+                let value = sources
+                    .recent
+                    .get(key.as_bytes())
+                    .and_then(|r| r.value.as_ref());
                 value.and_then(|value| read(value))
             }
             Place::File(source, place) => {
@@ -680,9 +683,9 @@ impl Sources<'_> {
     ) -> Result<Vec<T>> {
         let recent: Vec<_> = self
             .recent
-            .range::<_, str>((Bound::Included(prefix), Bound::Unbounded))
-            .take_while(|(key, _)| key.starts_with(prefix))
-            .map(|(_, record)| &***record)
+            .range::<_, [u8]>((Bound::Included(prefix.as_bytes()), Bound::Unbounded))
+            .take_while(|(key, _)| key.as_bytes().starts_with(prefix.as_bytes()))
+            .map(|(_, record)| &**record)
             .collect();
         let recent: Vec<_> = recent.chunks(RECENT_AT_ONCE).collect();
         let (first, end) = key_range(Some(prefix.to_string()), None, None);
@@ -771,7 +774,7 @@ impl Sources<'_> {
         let replaced_by = |other_timestamp: u128, other: usize| {
             (other_timestamp, other) > (timestamp, source) && other != source
         };
-        if let Some(record) = self.recent.get(key) {
+        if let Some(record) = self.recent.get(key.as_bytes()) {
             if replaced_by(record.timestamp, self.files.len()) {
                 return Ok(false);
             }

@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 use std::thread;
 
+use lz4_flex::block::{compress_into_with_table, get_maximum_output_size, CompressTable};
 use tracing::warn;
 
 use super::blocks::{Block, BlockCache};
@@ -59,6 +60,8 @@ const PART_SIZE: u64 = 256 * 1024;
 const MAX_QUICK_DROP: u64 = 1_000_000;
 /// Unpacking a larger block takes longer than handing the read to another thread.
 const MAX_QUICK_BLOCK: usize = 32 * 1024;
+/// A scan of a whole file adds no more blocks than this to the cache.
+const MAX_OFFERS: usize = 64;
 const FOOTER_SIZE: usize = 24;
 const CRC_SIZE: usize = 4;
 
@@ -437,6 +440,16 @@ pub struct BorrowedRecord<'a> {
     pub timestamp: u128,
 }
 
+impl From<BorrowedRecord<'_>> for Record {
+    fn from(record: BorrowedRecord) -> Record {
+        Record {
+            key: record.key.to_string(),
+            value: record.value.map(Value::from),
+            timestamp: record.timestamp,
+        }
+    }
+}
+
 /// Splits the trailing checksum off `bytes` and verifies it.
 fn checked(bytes: &[u8]) -> Option<&[u8]> {
     let (body, crc) = bytes.split_at(bytes.len().checked_sub(CRC_SIZE)?);
@@ -493,6 +506,10 @@ pub struct TableBuilder {
     unpacked_offset: u64,
     unsynced: usize,
     block: Vec<u8>,
+    /// Where `block` is compressed to, and what that needs. Both are used again for each block,
+    /// because making new ones takes longer than compressing some of them.
+    packed: Vec<u8>,
+    compress_table: CompressTable,
     block_first_key: String,
     blocks: Vec<BlockHandle>,
     /// About how much space the list of blocks takes up in the file.
@@ -514,6 +531,8 @@ impl TableBuilder {
             unpacked_offset: 0,
             unsynced: 0,
             block: Vec::new(),
+            packed: Vec::new(),
+            compress_table: CompressTable::small(),
             block_first_key: String::new(),
             blocks: Vec::new(),
             blocks_len: 0,
@@ -587,10 +606,17 @@ impl TableBuilder {
             return Ok(());
         }
         let mut unpacked_len = 0;
-        let packed = lz4_flex::block::compress(&self.block);
-        if packed.len() <= self.block.len() - self.block.len() / MIN_SAVED {
+        let most = get_maximum_output_size(self.block.len());
+        if self.packed.len() < most {
+            self.packed.resize(most, 0);
+        }
+        let table = &mut self.compress_table;
+        let packed = compress_into_with_table(&self.block, &mut self.packed, table)
+            .expect("there is enough space");
+        if packed <= self.block.len() - self.block.len() / MIN_SAVED {
             unpacked_len = length(&self.block)?;
-            self.block = packed;
+            self.block.clear();
+            self.block.extend_from_slice(&self.packed[..packed]);
         }
         let crc = crc32fast::hash(&self.block);
         self.block.extend_from_slice(&crc.to_le_bytes());
@@ -889,6 +915,21 @@ impl Table {
         Ok(block)
     }
 
+    /// The same for a scan. Those read many blocks once, and would push out what is read often. So
+    /// they only add to the cache what has room there, and don't count as a use of what they find.
+    fn block_for_scan(&self, index: usize, offers: &mut usize) -> Result<Block> {
+        let id = (self.in_cache, index);
+        if let Some(block) = self.block_cache().peek(id) {
+            return Ok(block);
+        }
+        let block = Block::from(self.load_block(index)?);
+        if *offers > 0 {
+            *offers -= 1;
+            self.block_cache().offer_if_room(id, &block);
+        }
+        Ok(block)
+    }
+
     /// The records of a block, in key order.
     pub fn read_block(&self, index: usize) -> Result<Vec<Record>> {
         let bytes = self.load_block(index)?;
@@ -1073,31 +1114,54 @@ impl Table {
 
     /// Goes through all records without making a copy of each, for merges.
     pub fn walk(self: &Arc<Self>) -> Result<Walk> {
-        let mut walk = Walk {
-            table: self.clone(),
-            next_block: 0,
-            block: Vec::new(),
-            key: 0..0,
-            value: None,
-            timestamp: 0,
-            next: 0,
-        };
+        let mut walk = Walk::new(self, 0, false);
         walk.advance()?;
         Ok(walk)
     }
 
-    /// Streams records from `start` to the end of the file, a block at a time.
-    pub fn iter_from(self: &Arc<Self>, start: Bound<String>) -> TableIter {
-        let next_block = match &start {
-            Bound::Included(key) | Bound::Excluded(key) => self.block_for(key).unwrap_or(0),
-            Bound::Unbounded => 0,
+    /// The same from `start` on, for reads. It uses the cache of blocks.
+    pub fn walk_from(self: &Arc<Self>, start: &Bound<String>) -> Result<Walk> {
+        let (key, is_included) = match start {
+            Bound::Unbounded => {
+                let mut walk = Walk::new(self, 0, true);
+                walk.advance()?;
+                return Ok(walk);
+            }
+            Bound::Included(key) => (key, true),
+            Bound::Excluded(key) => (key, false),
         };
-        TableIter {
-            table: self.clone(),
-            next_block,
-            records: Vec::new().into_iter(),
-            start,
+        if takes_shortcuts() && *key > self.last_key {
+            return Ok(Walk::new(self, self.blocks.len(), true));
         }
+        let mut walk = Walk::new(self, self.block_for(key).unwrap_or(0), true);
+        walk.advance()?;
+        while !walk.is_done()
+            && (walk.key() < key.as_bytes() || (!is_included && walk.key() == key.as_bytes()))
+        {
+            walk.advance()?;
+        }
+        Ok(walk)
+    }
+
+    /// All records from `start` on.
+    #[cfg(any(test, fuzzing))]
+    pub fn iter_from(
+        self: &Arc<Self>,
+        start: Bound<String>,
+    ) -> impl Iterator<Item = Result<Record>> {
+        let mut next = Some(self.walk_from(&start));
+        std::iter::from_fn(move || {
+            let mut walk = match next.take()? {
+                Ok(walk) if walk.is_done() => return None,
+                Ok(walk) => walk,
+                Err(error) => return Some(Err(error)),
+            };
+            let record = walk.record().map(Record::from);
+            if record.is_ok() {
+                next = Some(walk.advance().map(|()| walk));
+            }
+            Some(record)
+        })
     }
 }
 
@@ -1134,8 +1198,11 @@ impl Drop for Table {
 pub struct Walk {
     table: Arc<Table>,
     next_block: usize,
+    is_cached: bool,
+    /// How many more blocks this may add to the cache.
+    offers: usize,
     /// Empty after the last record.
-    block: Vec<u8>,
+    block: Block,
     /// Where the record has its key and its value in the block.
     key: Range<usize>,
     value: Option<Range<usize>>,
@@ -1145,6 +1212,27 @@ pub struct Walk {
 }
 
 impl Walk {
+    fn new(table: &Arc<Table>, next_block: usize, is_cached: bool) -> Walk {
+        Walk {
+            table: table.clone(),
+            next_block,
+            is_cached,
+            offers: MAX_OFFERS,
+            block: Block::new(),
+            key: 0..0,
+            value: None,
+            timestamp: 0,
+            next: 0,
+        }
+    }
+
+    fn load(&mut self) -> Result<Block> {
+        match self.is_cached && takes_shortcuts() {
+            true => self.table.block_for_scan(self.next_block, &mut self.offers),
+            false => self.table.load_block(self.next_block).map(Block::from),
+        }
+    }
+
     pub fn is_done(&self) -> bool {
         self.block.is_empty()
     }
@@ -1170,11 +1258,11 @@ impl Walk {
         // No block is empty, but a damaged one could be.
         while self.next >= self.block.len() {
             self.next = 0;
-            self.block.clear();
+            self.block = Block::new();
             if self.next_block >= self.table.blocks.len() {
                 return Ok(());
             }
-            self.block = self.table.load_block(self.next_block)?;
+            self.block = self.load()?;
             self.next_block += 1;
         }
         self.read().ok_or_else(|| self.table.unreadable())
@@ -1197,44 +1285,6 @@ impl Walk {
             _ => return None,
         };
         Some(())
-    }
-}
-
-pub struct TableIter {
-    table: Arc<Table>,
-    next_block: usize,
-    records: std::vec::IntoIter<Record>,
-    start: Bound<String>,
-}
-
-impl Iterator for TableIter {
-    type Item = Result<Record>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            for record in self.records.by_ref() {
-                let before_start = match &self.start {
-                    Bound::Included(key) => record.key < *key,
-                    Bound::Excluded(key) => record.key <= *key,
-                    Bound::Unbounded => false,
-                };
-                if !before_start {
-                    self.start = Bound::Unbounded;
-                    return Some(Ok(record));
-                }
-            }
-            if self.next_block >= self.table.blocks.len() {
-                return None;
-            }
-            match self.table.read_block(self.next_block) {
-                Ok(records) => self.records = records.into_iter(),
-                Err(error) => {
-                    self.next_block = self.table.blocks.len();
-                    return Some(Err(error));
-                }
-            }
-            self.next_block += 1;
-        }
     }
 }
 
@@ -1451,9 +1501,13 @@ mod tests {
         assert!(table.blocks.len() > 3);
         let cache = &folder.open_files.blocks;
 
-        assert_eq!(table.iter_from(Bound::Unbounded).count(), 1000);
+        let mut walk = table.walk().unwrap();
+        while !walk.is_done() {
+            walk.advance().unwrap();
+        }
+        drop(walk);
         table.check().unwrap();
-        assert_eq!(cache.bytes(), 0, "reading everything keeps nothing");
+        assert_eq!(cache.bytes(), 0, "merges and checks keep nothing");
         assert!(table.get_in_memory("k00000", &Cell::new(0)).is_none());
 
         let before = disk.operations();
@@ -1477,6 +1531,57 @@ mod tests {
         assert!(cache.bytes() > 0);
         drop(table);
         assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn scans_keep_what_has_room_and_push_nothing_out() {
+        let _in_use = SHORTCUTS_IN_USE.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Disk::watch(dir.path());
+        let sizes = CacheSizes {
+            blocks: 1024 * 1024,
+            ..CacheSizes::default()
+        };
+        let folder = Folder::new(dir.path(), 2, sizes);
+        let records: Vec<Record> = (0..1000)
+            .map(|i| record(format!("k{i:05}"), Some(vec![b'v'; BLOCK_SIZE])))
+            .collect();
+        let write = |id| Arc::new(write_table(&folder, id, &records).unwrap());
+        let (scanned, read) = (write(FileId::FIRST), write(FileId::FIRST.next()));
+        assert!(scanned.blocks.len() > 4 * MAX_OFFERS);
+        let cache = &folder.open_files.blocks;
+        let reads = |table: &Arc<Table>, start: usize, count: usize| {
+            let before = disk.operations();
+            let start = Bound::Included(records[start].key.clone());
+            let found = table.iter_from(start).take(count).map(Result::unwrap);
+            assert_eq!(found.count(), count);
+            disk.operations() - before
+        };
+
+        assert!(reads(&scanned, 500, 10) >= 10);
+        assert_eq!(reads(&scanned, 500, 10), 0);
+        // A long one doesn't keep everything, though there is room.
+        reads(&scanned, 0, 1000);
+        let kept = cache.bytes();
+        assert!(kept < (MAX_OFFERS + 20) * 4200, "{kept}");
+
+        // Now single reads fill the cache, and use some keys again and again.
+        let hot = &records[..20];
+        for record in &records {
+            read.get(&record.key).unwrap();
+            for record in hot {
+                read.get(&record.key).unwrap();
+            }
+        }
+        let before = cache.bytes();
+        reads(&scanned, 0, 1000);
+        reads(&read, 0, 1000);
+        assert_eq!(cache.bytes(), before);
+        let before = disk.operations();
+        for record in hot {
+            assert_eq!(read.get(&record.key).unwrap().as_ref(), Some(record));
+        }
+        assert_eq!(disk.operations(), before);
     }
 
     /// The filter is stored, so other bits would hide the keys of existing files.

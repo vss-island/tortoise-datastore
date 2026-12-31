@@ -12,8 +12,10 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use super::backup::{self, Checked};
-use super::branches::{size, BranchData, BranchInfo, Branches, Change, Flushed, State};
-use super::change_log::{changed_by, ChangeLog, Changed, ChangedKeys, Position};
+use super::branches::{
+    size, BranchData, BranchInfo, Branches, Change, Flushed, Memory, NewRecord, Recent, State,
+};
+use super::change_log::{changed_by, changed_keys, ChangeLog, Changed, ChangedKeys, Position};
 use super::disk::{self as fs, File};
 use super::folder::{CacheSizes, Folder};
 use super::follow::{self, Feed, FeedSender, FeedStart, Held, SavedBatch, Saving};
@@ -25,6 +27,7 @@ use super::merge::{preview, MergePlan};
 use super::metrics::EngineMetrics;
 use super::name::BranchName;
 use super::page::{first_page, key_range, Page, PageLimit};
+use super::prepared::{Prepared, WriteLine};
 use super::stored_index::{self, is_entry, Indexed, Stage, StoredIndex, MAX_INDEXES};
 use super::table::Table;
 use super::tables::{
@@ -33,7 +36,9 @@ use super::tables::{
 };
 use super::update::{Edit, Expected, KeyVersion, Update, Updated, Version};
 use super::vectors::{self, Definition, Hit, Mentions, Nearest, SetName, VectorSet};
-use super::wal::{add_line, sync_parent_dir, Contents, Entries, Entry, Wal, WrittenLog};
+use super::wal::{
+    add_line, sync_parent_dir, BorrowedEntry, Contents, Entries, Entry, Wal, WrittenLog,
+};
 use crate::blocking::run_blocking;
 use crate::datastore::{Record, Value};
 use crate::error::DatastoreError;
@@ -129,6 +134,8 @@ impl Default for Options {
 pub struct LsmEngine {
     writer: Arc<WriterHandle>,
     branches: Arc<RwLock<Branches>>,
+    /// Of the recent records in all branches.
+    memory: Memory,
     metrics: Arc<EngineMetrics>,
     change_log: Arc<ChangeLog>,
     folder: Folder,
@@ -348,7 +355,7 @@ type Answer<T> = oneshot::Sender<Result<T>>;
 enum Command {
     Update {
         branch: BranchName,
-        update: Update,
+        update: Prepared,
         answer: Answer<Updated>,
     },
     Create {
@@ -526,6 +533,7 @@ impl LsmEngine {
         let (commands, queue) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(RwLock::new(branches.clone()));
+        let memory = branches.memory().clone();
         let metrics = Arc::new(EngineMetrics::default());
         metrics.log_changed(&wal);
         let follows = history.as_ref().is_some_and(|history| history.follows);
@@ -580,6 +588,7 @@ impl LsmEngine {
                 _lock: lock,
             }),
             branches: shared,
+            memory,
             metrics,
             change_log,
             folder: engine_folder,
@@ -880,6 +889,7 @@ impl Branch {
     /// the same as for `LsmEngine::put`.
     pub async fn update(&self, update: Update) -> Result<Updated> {
         let branch = self.name.clone();
+        let update = Prepared::new(update, &self.engine.memory)?;
         self.engine
             .send(|answer| Command::Update {
                 branch,
@@ -1314,6 +1324,30 @@ impl Batch {
         self.branches.apply(entry)
     }
 
+    /// Adds a write to a branch that is in the lines already.
+    fn note_write(&mut self, branch: BranchId, records: Vec<NewRecord>) -> Result<()> {
+        self.note_records(branch, records.iter().map(|record| &**record));
+        if let Some(changed) = &mut self.changed {
+            let keys = changed_keys(records.iter().map(|record| &**record));
+            changed.push((branch, keys));
+        }
+        self.written.push(branch);
+        self.branches.write(branch, records)
+    }
+
+    /// Puts a data file with the recent records of the branch into it, except for the `newer` ones.
+    fn add_flush(&mut self, branch: BranchId, file: DataFile, newer: Recent) -> Result<()> {
+        let entry = BorrowedEntry::FlushOlder {
+            branch,
+            file: file.id,
+            newer: newer.values().map(|record| record.key.as_str()).collect(),
+        };
+        add_line(&mut self.lines, &entry)?;
+        let id = file.id;
+        self.add_file(Arc::new(file));
+        self.branches.flush_older(branch, id, newer)
+    }
+
     fn note_touched(&mut self, entry: &Entry) {
         let (branch, records) = match entry {
             Entry::Write { branch, records } => (Some(*branch), records),
@@ -1323,8 +1357,14 @@ impl Batch {
             }
             _ => return,
         };
-        if let Some(branch) = branch.filter(|id| self.watched.contains(id)) {
-            let records = records.iter().filter(|record| !is_entry(&record.key));
+        if let Some(branch) = branch {
+            self.note_records(branch, records.iter());
+        }
+    }
+
+    fn note_records<'a>(&mut self, branch: BranchId, records: impl Iterator<Item = &'a Record>) {
+        if self.watched.contains(&branch) {
+            let records = records.filter(|record| !is_entry(&record.key));
             let keys = records.map(|record| (branch, record.key.clone()));
             self.touched.extend(keys);
         }
@@ -1662,7 +1702,7 @@ impl Writer {
                 answer,
             } => {
                 let outcome = apply_update(batch, &branch, update);
-                batch.answer(answer, outcome);
+                batch.answer(answer, outcome.map(|updated| (updated, None)));
             }
             Command::Create {
                 name,
@@ -2120,13 +2160,9 @@ impl Writer {
             // Deleted in the meantime.
             return file.delete();
         };
-        let entry = Entry::FlushOlder {
-            branch: id,
-            file: file.id,
-            newer: branch.state.written_since(&flushing.state),
-        };
-        batch.add_file(Arc::new(file));
-        if let Err(e) = batch.add(entry).and_then(|_| self.commit(batch)) {
+        let newer = branch.state.written_since(&flushing.state);
+        let added = batch.add_flush(id, file, newer);
+        if let Err(e) = added.and_then(|_| self.commit(batch)) {
             return self.flush_failed(id, e);
         }
         self.check_for_merges.insert(id);
@@ -2407,11 +2443,10 @@ fn elapsed(since: Instant) -> f64 {
 
 type Outcome<T> = Result<(T, Option<Entry>)>;
 
-fn apply_update(batch: &mut Batch, branch: &BranchName, update: Update) -> Outcome<Updated> {
+fn apply_update(batch: &mut Batch, branch: &BranchName, mut update: Prepared) -> Result<Updated> {
     let branch = batch.branches.find(branch)?.clone();
     let mut refused = Vec::new();
-    let (conditions, changes) = update.into_parts();
-    for (key, expected) in conditions {
+    for (key, expected) in std::mem::take(&mut update.conditions) {
         let version = branch.state.get(&key)?.and_then(|r| r.version());
         if !expected.holds(version) {
             refused.push(KeyVersion { key, version });
@@ -2420,44 +2455,68 @@ fn apply_update(batch: &mut Batch, branch: &BranchName, update: Update) -> Outco
     if !refused.is_empty() {
         // Not an error, because those are sent at once. This may depend on an earlier change
         // in the batch, so it has to wait until that is saved.
-        return Ok((Updated::Refused(refused), None));
+        return Ok(Updated::Refused(refused));
     }
 
-    let mut versions = Vec::with_capacity(changes.len());
-    let mut records = Vec::with_capacity(changes.len());
+    let Prepared {
+        groups,
+        mut versions,
+        json,
+        ..
+    } = update;
+    let mut records = Vec::with_capacity(versions.len());
     let mut replaced = Vec::new();
+    let mut line = WriteLine::new(branch.id, &mut batch.lines)?;
     let now = now();
-    let is_after_files = branch.state.indexes().is_empty() && branch.state.files_end_before(now);
-    for change in changes {
-        let (key, value) = change.into_parts();
-        // A new value has to be newer than what is there, whatever that is. If all files are older,
-        // there is no need to look for the key in them, which can take long in a large store.
-        let current = match value.is_some() && is_after_files {
-            true => branch.state.get_recent(&key),
-            false => branch.state.get(&key)?,
-        };
-        let record = record_at(now, current.as_ref(), key.clone(), value);
-        if record.is_some() && !branch.state.indexes().is_empty() {
-            replaced.push(current);
+    let has_indexes = !branch.state.indexes().is_empty();
+    let is_after_files = !has_indexes && branch.state.files_end_before(now);
+    let is_after_all = is_after_files && branch.state.recent_ends_before(now);
+    let mut index = 0;
+    for mut group in groups {
+        let first = index;
+        for i in 0..group.len() {
+            // A new value has to be newer than what is there, whatever that is. If all files are
+            // older, there is no need to look for the key in them, which can take long in a large
+            // store. The same goes for the recent records.
+            let record = group.get(i);
+            let deletes = record.is_deleted();
+            let current = match deletes {
+                false if is_after_all => None,
+                false if is_after_files => branch.state.get_recent(&record.key),
+                _ => branch.state.get(&record.key)?,
+            };
+            if let Some(timestamp) = timestamp_after(now, current.as_ref(), deletes) {
+                line.add(&json, index, timestamp)?;
+                group.set_timestamp(i, timestamp);
+                let version = &mut versions[index].version;
+                *version = version.map(|version| version.at(timestamp));
+                if has_indexes {
+                    replaced.push(current);
+                }
+            }
+            index += 1;
         }
-        let version = record.as_ref().and_then(Record::version);
-        versions.push(KeyVersion { key, version });
-        records.extend(record);
+        // Each that was written has a timestamp now, and no clock is at 0.
+        let written = (0..index - first).filter(|i| group.get(*i).timestamp > 0);
+        records.extend(written.map(|i| group.take(i)));
     }
     let written = records.len();
-    let writes: Vec<_> = replaced.into_iter().zip(&records).collect();
+    if written == 0 {
+        return Ok(Updated::Done { versions, written });
+    }
+    let writes: Vec<_> = (replaced.into_iter())
+        .zip(records.iter().map(|record| &**record))
+        .collect();
     let in_indexes = stored_index::changes(&branch.state, &writes);
     let in_indexes = in_indexes.collect::<Result<Vec<_>>>()?;
-    let entry = (written > 0).then(|| {
-        batch.written.push(branch.id);
-        // One entry, so that a crash can't split the update.
-        records.extend(in_indexes.into_iter().flatten());
-        Entry::Write {
-            branch: branch.id,
-            records,
-        }
-    });
-    Ok((Updated::Done { versions, written }, entry))
+    for record in in_indexes.into_iter().flatten() {
+        // In the same line, so that a crash can't split the update.
+        line.add_record(&record)?;
+        records.push(NewRecord::new(record, batch.branches.memory()));
+    }
+    line.finish();
+    batch.note_write(branch.id, records)?;
+    Ok(Updated::Done { versions, written })
 }
 
 fn create(
@@ -2663,24 +2722,18 @@ pub(super) fn record_after(
     key: String,
     value: Option<Value>,
 ) -> Option<Record> {
-    record_at(now(), current, key, value)
-}
-
-fn record_at(
-    now: u128,
-    current: Option<&Record>,
-    key: String,
-    value: Option<Value>,
-) -> Option<Record> {
-    let is_live = current.is_some_and(|record| !record.is_deleted());
-    if value.is_none() && !is_live {
-        return None;
-    }
+    let timestamp = timestamp_after(now(), current, value.is_none())?;
     Some(Record {
         key,
         value,
-        timestamp: next_timestamp(now, current),
+        timestamp,
     })
+}
+
+/// When the record that comes after the current one is from, or `None` if it would delete nothing.
+fn timestamp_after(now: u128, current: Option<&Record>, deletes: bool) -> Option<u128> {
+    let is_live = current.is_some_and(|record| !record.is_deleted());
+    (is_live || !deletes).then(|| next_timestamp(now, current))
 }
 
 /// In milliseconds since 1970.

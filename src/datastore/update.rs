@@ -19,6 +19,13 @@ pub struct Version {
     checksum: u32,
 }
 
+impl Version {
+    /// The same value, written at this time.
+    pub(super) fn at(self, timestamp: u128) -> Version {
+        Version { timestamp, ..self }
+    }
+}
+
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:x}-{:08x}", self.timestamp, self.checksum)
