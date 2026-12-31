@@ -1,44 +1,8 @@
----
-layout: home
+# Tortoise
 
-hero:
-  name: Tortoise
-  text: A key-value store and vector database with cheap branches
-  tagline: Let an AI agent, or anyone else, try changes on all of your data. Then look at what they did, and merge it or throw it away.
-  image:
-    src: /tortoise.svg
-    alt: A tortoise with a glowing tree of branches growing from its shell
-  actions:
-    - theme: brand
-      text: Get started
-      link: /quickstart
-    - theme: alt
-      text: How it works
-      link: /concepts
-    - theme: alt
-      text: GitHub
-      link: https://github.com/vss-island/tortoise-datastore
+A key-value store and vector database with cheap branches. Let an AI agent, or anyone else, try changes on all of your data. Then look at what they did, and merge it or throw it away.
 
-features:
-  - title: Branches
-    details: Making one takes the same short time for ten keys and for a billion. See what it changed, preview a merge, and settle conflicts key by key or field by field.
-    link: /branches
-    linkText: Work with branches
-  - title: Vector search
-    details: Find what is similar, filter it by attributes, and combine it with a search by words. Every branch has its own view of the vectors.
-    link: /vectors
-    linkText: Store and search vectors
-  - title: Safe updates
-    details: Agents that write to the same keys don't overwrite each other. Change one key or a thousand, only if nobody else was faster.
-    link: /safe-updates
-    linkText: Update safely
-  - title: Durable
-    details: A write is confirmed only once it is on disk. Backups run while the server does, and a second server can keep a live copy.
-    link: /operations
-    linkText: Run a server
----
-
-## See it
+<p align="center"><img src="images/tortoise.svg" alt="A tortoise with a glowing tree of branches growing from its shell" width="400"></p>
 
 ```python
 import tortoise_client
@@ -60,6 +24,13 @@ print(store.call("BRANCH.MERGE", "try-1"))
 
 > [!IMPORTANT]
 > Tortoise is work in progress and has no release yet. Commands and the way data is stored can still change, so make a [backup](backups.md) before you update.
+
+## What it does
+
+- **[Branches](branches.md).** Making one takes the same short time for ten keys and for a billion. See what it changed, preview a merge, and settle conflicts key by key or field by field.
+- **[Vector search](vectors.md).** Find what is similar, filter it by attributes, and combine it with a search by words. Every branch has its own view of the vectors.
+- **[Safe updates](safe-updates.md).** Agents that write to the same keys don't overwrite each other. Change one key or a thousand, only if nobody else was faster.
+- **[Durable](operations.md).** A write is confirmed only once it is on disk. Backups run while the server does, and a second server can keep a live copy.
 
 ## Find your way
 

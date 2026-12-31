@@ -4,7 +4,7 @@ name: Website
 on:
   push:
     branches: [ main ]
-    paths: &paths [ "docs/**", "site/**", .github/workflows/website.yml ]
+    paths: &paths [ "docs/**", kozuki.toml, .github/workflows/website.yml ]
   pull_request:
     branches: [ main ]
     paths: *paths
@@ -21,21 +21,13 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: site
     steps:
     - uses: actions/checkout@v7
-    - uses: actions/setup-node@v6
-      with:
-        node-version: 22
-        cache: npm
-        cache-dependency-path: site/package-lock.json
-    - run: npm ci --ignore-scripts
-    - run: npm run build
+    - uses: vss-island/kozuki@fcb2894867f6b4784b2ff1616feba1b97c670d4e
+      id: docs
     - uses: actions/upload-pages-artifact@v5
       with:
-        path: target/site
+        path: ${{ steps.docs.outputs.path }}
 
   publish:
     if: github.ref == 'refs/heads/main'
