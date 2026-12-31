@@ -86,7 +86,7 @@ print(answers)
 | --- | --- |
 | Always | `GET`, `MGET`, `EXISTS`, `SET`, `MSET`, `DEL`, and those for vectors that aren't in the other rows |
 | Only if no command in the request writes | `KV.GET`, `KV.SCAN`, `VSIM`, `VEC.SEARCH`, `VRANGE`, `VCARD`, `VINFO` |
-| Never | All others |
+| Never | `VEC.LIST`, `VEC.DROP`, and all others |
 
 If one command is refused, nothing is changed. A request can have up to 1,000 commands, and change up to 1,000 keys with 4 MiB in total.
 
