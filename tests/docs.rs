@@ -92,6 +92,22 @@ fn links_lead_somewhere() {
     assert!(broken.is_empty(), "broken links: {broken:#?}");
 }
 
+#[test]
+fn every_page_is_on_the_website() {
+    let summary = read("site/SUMMARY.md");
+    for page in pages() {
+        let name = match page.file_name().unwrap().to_str().unwrap() {
+            "README.md" => "index.md",
+            "CHANGELOG.md" => "changelog.md",
+            name => name,
+        };
+        assert!(
+            summary.contains(&format!("]({name})")),
+            "site/SUMMARY.md doesn't have {name}"
+        );
+    }
+}
+
 /// Without a password, some clients leave out the branch and write to `main`.
 #[test]
 fn addresses_with_a_branch_have_a_password() {
