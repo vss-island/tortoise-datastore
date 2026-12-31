@@ -21,16 +21,8 @@ wait_until_healthy() {
     exit 1
 }
 
-# Sends each line of the input as a command, and prints the answers on one line. There is no Redis
-# client in the image, but bash can open a connection itself.
-commands() {
-    (echo "AUTH $token" && cat && echo QUIT) | docker exec --interactive "$name" bash -c '
-        exec 3<> /dev/tcp/127.0.0.1/8089
-        while read -r -a words; do
-            printf "*%d\r\n" "${#words[@]}"
-            for word in "${words[@]}"; do printf "$%d\r\n%s\r\n" "${#word}" "$word"; done
-        done >&3
-        timeout 5 cat <&3' | tr -d '\r' | tr '\n' ' '
+tortoise() {
+    docker exec --env TORTOISE_TOKEN="$token" "$name" tortoise "$@"
 }
 
 expect() {
@@ -43,7 +35,7 @@ expect() {
 docker run --detach --name "$name" --volume "$name:/data" \
     --env TORTOISE_ADMIN_TOKEN="$token" "$1" > /dev/null
 wait_until_healthy
-expect "$(echo "SET a saved" | commands)" "+OK +OK +OK "
+expect "$(tortoise SET a saved)" OK
 
 docker stop "$name" > /dev/null
 code=$(docker inspect --format '{{.State.ExitCode}}' "$name")
@@ -55,5 +47,5 @@ fi
 
 docker start "$name" > /dev/null
 wait_until_healthy
-expect "$(echo "GET a" | commands)" "+OK \$5 saved +OK "
+expect "$(tortoise GET a)" saved
 echo "The container works"

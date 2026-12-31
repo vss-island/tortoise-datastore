@@ -1,11 +1,23 @@
 //! Reads the arguments of a command.
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 use super::reply::Failure;
 use crate::error::DatastoreError;
 use crate::limits::MAX_VALUE_LEN;
 use crate::{BranchName, Key, Value};
+
+/// Shorter arguments are copied. Each would otherwise keep the whole buffer that it arrived in,
+/// which can be far larger.
+const MIN_SHARED: usize = 16 * 1024;
+
+/// An argument in the form in which it can be kept.
+pub fn kept(argument: BytesMut) -> Bytes {
+    match argument.len() < MIN_SHARED {
+        true => Bytes::copy_from_slice(&argument),
+        false => argument.freeze(),
+    }
+}
 
 #[derive(Clone)]
 pub struct Arguments {

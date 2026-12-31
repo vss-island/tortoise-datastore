@@ -38,7 +38,7 @@ struct Line {
 impl Line {
     fn new(shared: Arc<Shared>) -> io::Result<Line> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
-        let address = format!("redis://{}", listener.local_addr()?);
+        let address = format!("tortoise://{}", listener.local_addr()?);
         let open = Connections::default();
         let all = open.clone();
         thread::spawn(move || {

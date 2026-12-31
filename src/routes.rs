@@ -4,10 +4,10 @@ use prometheus::TextEncoder;
 use tracing::error;
 
 use crate::auth::{Access, AccessError, Caller};
-use crate::{LsmEngine, RespMetrics};
+use crate::{LsmEngine, ServerMetrics};
 
 /// Adds what monitoring needs over HTTP. It expects an `LsmEngine` and an `AccessControl` as app
-/// data. Everything about the data itself is in `resp`.
+/// data. Everything about the data itself is in `commands`.
 pub fn configure(config: &mut web::ServiceConfig) {
     config
         .route("/", web::get().to(|| async { "Tortoise data store" }))
@@ -27,11 +27,11 @@ async fn health(engine: Data<LsmEngine>) -> impl Responder {
 
 async fn metrics(
     caller: Caller,
-    resp: Option<Data<RespMetrics>>,
+    commands: Option<Data<ServerMetrics>>,
 ) -> Result<HttpResponse, AccessError> {
     let mut families = caller.store(Access::Read)?.metrics();
-    if let Some(resp) = resp {
-        families.extend(resp.collect());
+    if let Some(commands) = commands {
+        families.extend(commands.collect());
     }
     // Before a command is answered there is nothing to report about commands, and the
     // encoder refuses empty families.

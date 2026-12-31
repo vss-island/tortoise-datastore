@@ -10,12 +10,12 @@ cargo run --release --bin server
 The admin token allows everything. Use it to make a token for each agent, limited to the agent's branch:
 
 ```sh
-export REDISCLI_AUTH=$TORTOISE_ADMIN_TOKEN
-redis-cli -p 8089 BRANCH.CREATE try-1
-redis-cli -p 8089 TOKEN.CREATE try-1 WRITE EXPIRESIN 3600
+export TORTOISE_TOKEN=$TORTOISE_ADMIN_TOKEN
+tortoise BRANCH.CREATE try-1
+tortoise TOKEN.CREATE try-1 WRITE EXPIRESIN 3600
 ```
 
-The answer has the token, which starts with `tortoise_`, its id, and what it allows. The agent then connects to `redis://:{token}@127.0.0.1:8089`, and works on its branch. The server only stores a hash, so this is the only time you see the token.
+The answer has the token, which starts with `tortoise_`, its id, and what it allows. The agent then connects with it, and works on its branch without having to name it. For `tortoise`, put the token into `TORTOISE_TOKEN`, and in Python pass it to `connect`. A token is not part of the address, because addresses end up in logs. The server only stores a hash, so this is the only time you see the token.
 
 ## What a token allows
 

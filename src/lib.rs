@@ -1,6 +1,13 @@
+//! A key-value store and vector database with cheap branches. See README.md.
+//!
+//! `datastore` is the database, `commands` is what clients can ask of it, and `native` and `resp`
+//! are the protocols in which they do so.
+
 mod auth;
 mod backups;
 mod blocking;
+mod client;
+mod commands;
 mod copying;
 mod datastore;
 mod error;
@@ -9,11 +16,14 @@ mod error;
 pub mod fuzzing;
 mod limits;
 mod metrics;
+mod native;
 mod resp;
 mod routes;
+mod server;
 
 pub use auth::{Access, AccessControl, AccessError, Caller, Scope};
 pub use backups::BackupFolder;
+pub use client::{Address, Client, ClientError};
 pub use copying::{follow, Leader};
 pub use datastore::{
     check_store, combine, first_page, key_range, Attributes, Branch, BranchInfo, BranchName,
@@ -25,5 +35,6 @@ pub use datastore::{
 };
 pub use error::Result;
 pub use limits::Limits;
-pub use resp::{RespMetrics, RespServer, RespStore};
+pub use native::{Answer, Refused};
 pub use routes::configure;
+pub use server::{Server, ServerMetrics, Store};

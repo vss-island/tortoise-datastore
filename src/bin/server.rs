@@ -13,13 +13,13 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tortoise_datastore::{
     check_store, configure, follow, AccessControl, BackupFolder, Follower, Leader, Limits,
-    LsmEngine, Options, RespMetrics, RespServer, RespStore,
+    LsmEngine, Options, Server, ServerMetrics, Store,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-const DEFAULT_ADDR: &str = "127.0.0.1:8088";
-const DEFAULT_RESP_ADDR: &str = "127.0.0.1:8089";
+const DEFAULT_ADDR: &str = "127.0.0.1:8089";
+const DEFAULT_MONITORING_ADDR: &str = "127.0.0.1:8088";
 const DEFAULT_DATA_DIR: &str = "data";
 const DEFAULT_LOG_FILTER: &str = "warn,server=info,tortoise_datastore::copying=info";
 const DEFAULT_MAX_REQUESTS: usize = 1024;
@@ -43,7 +43,8 @@ struct TlsConfig {
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
     addr: String,
-    resp_addr: String,
+    /// For health checks and metrics over HTTP.
+    monitoring_addr: String,
     data_dir: PathBuf,
     backup_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
@@ -65,6 +66,14 @@ impl Config {
     /// Reads settings through `var`, treating an empty value the same as an unset one.
     fn load(var: impl Fn(&str) -> Option<String>) -> Result<Config> {
         let var = |name: &str| var(name).filter(|value| !value.is_empty());
+        // It used to be the name of the address for clients, and TORTOISE_ADDR the one for HTTP.
+        // Going on would open the wrong ports.
+        if var("TORTOISE_RESP_ADDR").is_some() {
+            bail!(
+                "TORTOISE_RESP_ADDR is now TORTOISE_ADDR, and what was TORTOISE_ADDR is now \
+                 TORTOISE_MONITORING_ADDR. Change both"
+            );
+        }
         let tls = match (var("TORTOISE_TLS_CERT"), var("TORTOISE_TLS_KEY")) {
             (Some(cert), Some(key)) => Some(TlsConfig {
                 cert: cert.into(),
@@ -107,7 +116,8 @@ impl Config {
         };
         Ok(Config {
             addr: var("TORTOISE_ADDR").unwrap_or_else(|| DEFAULT_ADDR.to_string()),
-            resp_addr: var("TORTOISE_RESP_ADDR").unwrap_or_else(|| DEFAULT_RESP_ADDR.to_string()),
+            monitoring_addr: var("TORTOISE_MONITORING_ADDR")
+                .unwrap_or_else(|| DEFAULT_MONITORING_ADDR.to_string()),
             data_dir: var("TORTOISE_DATA_DIR")
                 .unwrap_or_else(|| DEFAULT_DATA_DIR.to_string())
                 .into(),
@@ -194,7 +204,7 @@ fn leader(config: &Config) -> Result<Option<Leader>> {
     let leader = Leader::new(address, config.follow_ca.as_deref(), token.cloned())
         .context("TORTOISE_FOLLOW can't be used")?;
     if leader.exposes_token() {
-        warn!("The access token is sent to {leader} unencrypted. Use rediss:// if it has TLS");
+        warn!("The access token is sent to {leader} unencrypted. Use tortoises:// if it has TLS");
     }
     Ok(Some(leader))
 }
@@ -235,7 +245,7 @@ fn max_connections() -> (usize, usize) {
 #[cfg(unix)]
 fn stop_on_signal(
     server: ServerHandle,
-    resp: AbortHandle,
+    clients: AbortHandle,
     stop: watch::Sender<bool>,
 ) -> Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{signal, SignalKind};
@@ -252,7 +262,7 @@ fn stop_on_signal(
                 info!("Stopping, once the requests in progress are done");
             } else {
                 warn!("Stopping at once");
-                resp.abort();
+                clients.abort();
             }
             // Not awaited, because that would block the next signal.
             drop(server.stop(graceful));
@@ -265,7 +275,7 @@ fn stop_on_signal(
 #[cfg(not(unix))]
 fn stop_on_signal(
     server: ServerHandle,
-    _resp: AbortHandle,
+    _clients: AbortHandle,
     stop: watch::Sender<bool>,
 ) -> Result<impl Future<Output = ()>> {
     Ok(async move {
@@ -304,8 +314,8 @@ async fn main() -> Result<()> {
     // TLS paths are relative to where the server was started, so load them
     // before changing directory below.
     let tls = config.tls.as_ref().map(tls_acceptor).transpose()?;
-    let resp_tls = config.tls.as_ref().map(tls_acceptor).transpose()?;
-    let resp_tls = resp_tls.map(SslAcceptorBuilder::build);
+    let client_tls = config.tls.as_ref().map(tls_acceptor).transpose()?;
+    let client_tls = client_tls.map(SslAcceptorBuilder::build);
 
     let leader = leader(&config)?;
 
@@ -356,8 +366,8 @@ async fn main() -> Result<()> {
     };
     let access = AccessControl::open(&data_dir, config.admin_token.as_deref())?;
 
-    let metrics = Data::new(RespMetrics::default());
-    let store = RespStore {
+    let metrics = Data::new(ServerMetrics::default());
+    let store = Store {
         engine: engine.clone(),
         access: access.clone(),
         limits: Limits::new(config.max_requests),
@@ -388,28 +398,39 @@ async fn main() -> Result<()> {
     .shutdown_timeout(SHUTDOWN_TIMEOUT.as_secs())
     .disable_signals();
     let (server, scheme) = match tls {
-        Some(builder) => (server.bind_openssl(&config.addr, builder), "https"),
-        None => (server.bind(&config.addr), "http"),
+        Some(builder) => (
+            server.bind_openssl(&config.monitoring_addr, builder),
+            "https",
+        ),
+        None => (server.bind(&config.monitoring_addr), "http"),
     };
-    let server = server.with_context(|| format!("could not listen on {}", config.addr))?;
+    let server =
+        server.with_context(|| format!("could not listen on {}", config.monitoring_addr))?;
     // The server only answers requests once it runs, below.
-    let resp = RespServer::bind(&config.resp_addr, resp_tls, max_connections)
+    let clients = Server::bind(&config.addr, client_tls, max_connections)
         .await
-        .with_context(|| format!("could not listen on {}", config.resp_addr))?;
-    let addrs = [server.addrs(), resp.addrs()?].concat();
+        .with_context(|| format!("could not listen on {}", config.addr))?;
+    let addrs = [server.addrs(), clients.addrs()?].concat();
     check_exposure(&addrs, &config, &access)?;
-    let resp_scheme = if config.tls.is_some() {
-        "rediss"
+    let client_scheme = if config.tls.is_some() {
+        "tortoises"
     } else {
-        "redis"
+        "tortoise"
     };
     let http_addrs = server.addrs().into_iter().map(|addr| (scheme, addr));
-    let resp_addrs = resp.addrs()?.into_iter().map(|addr| (resp_scheme, addr));
-    let listening: Vec<_> = http_addrs.chain(resp_addrs).collect();
+    let client_addrs = clients
+        .addrs()?
+        .into_iter()
+        .map(|addr| (client_scheme, addr));
+    let listening: Vec<_> = http_addrs.chain(client_addrs).collect();
     let server = server.run();
     let (stop, stopped) = watch::channel(false);
-    let resp = tokio::spawn(resp.run(store, stopped.clone(), SHUTDOWN_TIMEOUT));
-    let signals = tokio::spawn(stop_on_signal(server.handle(), resp.abort_handle(), stop)?);
+    let clients = tokio::spawn(clients.run(store, stopped.clone(), SHUTDOWN_TIMEOUT));
+    let signals = tokio::spawn(stop_on_signal(
+        server.handle(),
+        clients.abort_handle(),
+        stop,
+    )?);
     // Whoever reads this may stop the server right away.
     for (scheme, addr) in listening {
         info!("Listening on {}://{}", scheme, addr);
@@ -427,7 +448,7 @@ async fn main() -> Result<()> {
     });
 
     server.await?;
-    match resp.await {
+    match clients.await {
         Err(e) if !e.is_cancelled() => return Err(e.into()),
         _ => {}
     }
@@ -457,8 +478,8 @@ mod tests {
     #[test]
     fn defaults_to_local_http() {
         let expected = Config {
-            addr: "127.0.0.1:8088".to_string(),
-            resp_addr: "127.0.0.1:8089".to_string(),
+            addr: "127.0.0.1:8089".to_string(),
+            monitoring_addr: "127.0.0.1:8088".to_string(),
             data_dir: "data".into(),
             backup_dir: None,
             tls: None,
@@ -481,7 +502,7 @@ mod tests {
     fn reads_every_setting() {
         let config = load(&[
             ("TORTOISE_ADDR", "0.0.0.0:9000"),
-            ("TORTOISE_RESP_ADDR", "0.0.0.0:9001"),
+            ("TORTOISE_MONITORING_ADDR", "0.0.0.0:9001"),
             ("TORTOISE_DATA_DIR", "/var/lib/tortoise"),
             ("TORTOISE_BACKUP_DIR", "/backups"),
             ("TORTOISE_TLS_CERT", "cert.pem"),
@@ -489,7 +510,7 @@ mod tests {
             ("TORTOISE_ADMIN_TOKEN", "secret"),
             ("TORTOISE_ALLOW_NO_AUTH", "1"),
             ("TORTOISE_RECOVER", "1"),
-            ("TORTOISE_FOLLOW", "rediss://first:8089"),
+            ("TORTOISE_FOLLOW", "tortoises://first:8089"),
             ("TORTOISE_FOLLOW_TOKEN", "its-token"),
             ("TORTOISE_FOLLOW_CA", "ca.pem"),
             ("TORTOISE_MAX_REQUESTS", "50"),
@@ -502,7 +523,7 @@ mod tests {
             config,
             Config {
                 addr: "0.0.0.0:9000".to_string(),
-                resp_addr: "0.0.0.0:9001".to_string(),
+                monitoring_addr: "0.0.0.0:9001".to_string(),
                 data_dir: "/var/lib/tortoise".into(),
                 backup_dir: Some("/backups".into()),
                 tls: Some(TlsConfig {
@@ -512,7 +533,7 @@ mod tests {
                 admin_token: Some("secret".to_string()),
                 allow_no_auth: true,
                 recover: true,
-                follow: Some("rediss://first:8089".to_string()),
+                follow: Some("tortoises://first:8089".to_string()),
                 follow_token: Some("its-token".to_string()),
                 follow_ca: Some("ca.pem".into()),
                 max_requests: 50,
@@ -552,5 +573,6 @@ mod tests {
         assert!(load(&[("TORTOISE_TLS_CERT", "cert.pem")]).is_err());
         assert!(load(&[("TORTOISE_TLS_KEY", "key.pem")]).is_err());
         assert!(load(&[("TORTOISE_RECOVER", "yes")]).is_err());
+        assert!(load(&[("TORTOISE_RESP_ADDR", "127.0.0.1:1")]).is_err());
     }
 }

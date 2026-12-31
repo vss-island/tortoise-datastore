@@ -6,7 +6,7 @@
 cargo test
 ```
 
-With a `redis-server` installed, this also compares Tortoise's answers with Redis.
+With a `redis-server` installed, this also compares Tortoise's answers with Redis, and with `python3`, it tests the Python client and the Python code in these pages.
 
 Pull requests must also pass these checks:
 
@@ -44,7 +44,7 @@ The methods come from [how SQLite is tested](https://www.sqlite.org/testing.html
 | Full disk | `survives_a_disk_that_fills_up_anywhere`, and [full_disk.rs](../tests/full_disk.rs) with the real server |
 | Power loss: replay the writes up to some point, and damage what wasn't synced | `survives_a_power_loss_anywhere`, on a [simulated disk](../src/datastore/disk/simulated.rs). It loses, keeps or tears each unsynced sector and each unsynced file name. |
 | Compound failures | A second power loss while the store recovers from the first |
-| Fuzzing, with the interesting inputs kept as tests | Four targets: `requests`, `commands`, `log` and `table`. `cargo test` replays the inputs in [tests/fuzz](../tests/fuzz) and random changes of them. |
+| Fuzzing, with the interesting inputs kept as tests | Five targets: `frames` and `requests` for the two protocols, `commands`, `log` and `table`. `cargo test` replays the inputs in [tests/fuzz](../tests/fuzz) and random changes of them. |
 | Malformed files | The `log` and `table` fuzzers, and the tests in [wal.rs](../src/datastore/wal.rs) and [table.rs](../src/datastore/table.rs) that flip bits |
 | Boundary values | [boundaries.rs](../tests/boundaries.rs), and unit tests around the size of a block |
 | The same queries on other databases | [redis.rs](../tests/redis.rs) sends random commands to Tortoise and to a real Redis, and compares the answers |
@@ -67,7 +67,8 @@ Not covered:
 
 - **Disk operations in the engine** must go through `super::disk`, not `std::fs`. Otherwise the failure tests don't see them. Tests that only look at files can use `std::fs`.
 - **A new kind of change** needs a step in `anomalies.rs` and one in `tests/stress`. The tests of copies in `follow.rs` and `anomalies.rs` run the same steps, so they cover it too.
-- **A new command** needs a line in `tests/redis.rs` if Redis has it too.
+- **A new command** needs a line in `tests/native.rs`, which sends the same commands in both protocols and compares the answers, and in `tests/redis.rs` if Redis has it too.
+- **The protocol** is described in [protocol.md](protocol.md), and has to stay in step with the clients in Rust and Python.
 - **A new shortcut**, which skips work that can't change the answer, needs to be switched off by `takes_shortcuts()`.
 - **A fixed bug** needs a test that fails without the fix. If a fuzzer found it, put the input in `tests/fuzz`.
 

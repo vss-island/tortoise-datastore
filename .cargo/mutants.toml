@@ -1,5 +1,5 @@
 # For `cargo mutants`, see docs/testing.md.
-examine_globs = ["src/datastore/**/*.rs", "src/resp/**/*.rs"]
+examine_globs = ["src/datastore/**/*.rs", "src/commands/**/*.rs", "src/native/**/*.rs", "src/resp/**/*.rs"]
 exclude_globs = [
     # Only used by tests.
     "src/datastore/disk/simulated.rs",

@@ -2,22 +2,15 @@
 
 use bytes::{Buf, Bytes, BytesMut};
 
-use crate::limits::MAX_VALUE_LEN;
+use crate::commands::kept;
+use crate::limits::{MAX_ARGUMENTS, MAX_COMMAND_BYTES};
 
-/// The most that the arguments of one command can take up: the largest value, and some room for
-/// its key and options.
-pub const MAX_COMMAND_BYTES: usize = MAX_VALUE_LEN + 64 * 1024;
-/// Enough for the largest update, in which each of 1,000 conditions and changes has 3 arguments.
-const MAX_ARGUMENTS: usize = 8 * 1024;
 /// Somebody without a token only needs to send that.
 const MAX_BYTES_BEFORE_AUTH: usize = 4 * 1024;
 const MAX_ARGUMENTS_BEFORE_AUTH: usize = 10;
 /// Up to here, a command that is too large is skipped and gets an answer. This is what Redis
 /// accepts at most.
 const MAX_SKIPPED_BYTES: usize = 512 * 1024 * 1024;
-/// Shorter arguments are copied. Each would otherwise keep the whole buffer that it arrived in,
-/// which can be far larger.
-const MIN_SHARED: usize = 16 * 1024;
 /// What an argument takes up on top of its bytes, roughly.
 const ARGUMENT_OVERHEAD: usize = 64;
 /// Longer than the line of any valid length.
@@ -124,10 +117,7 @@ impl Parser {
                         return Ok(None);
                     }
                     let argument = input.split_to(length);
-                    self.arguments.push(match length < MIN_SHARED {
-                        true => Bytes::copy_from_slice(&argument),
-                        false => argument.freeze(),
-                    });
+                    self.arguments.push(kept(argument));
                     self.state = State::LineBreak;
                 }
                 State::LineBreak => {

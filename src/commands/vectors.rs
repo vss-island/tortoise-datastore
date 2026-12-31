@@ -425,17 +425,17 @@ fn shown_hits(
         let mut details = Vec::new();
         let mut bytes = hit.element.len();
         if scores {
-            details.push(Reply::Decimal(hit.score));
+            details.push(("score", Reply::Decimal(hit.score)));
         }
         if attributes {
             bytes += hit.attributes.len();
             let attributes = Some(hit.attributes).filter(|text| !text.is_empty());
-            details.push(attributes.into());
+            details.push(("attributes", attributes.into()));
         }
         view.count_bytes(bytes)?;
         found.push((hit.element, details));
     }
-    Ok(Reply::About(found))
+    Ok(Reply::Found(found))
 }
 
 /// The score that clients see.
@@ -805,7 +805,10 @@ pub fn list(view: &mut View, start: &str, limit: PageLimit) -> Answer {
         }
     }
     let next = page.next.as_deref().map(name);
-    Ok(Reply::List(vec![next.into(), Reply::List(names)]))
+    Ok(Reply::Record(vec![
+        ("next", next.into()),
+        ("names", Reply::List(names)),
+    ]))
 }
 
 fn shape_entries(shape: Shape) -> [(&'static str, Reply); 2] {
@@ -815,13 +818,13 @@ fn shape_entries(shape: Shape) -> [(&'static str, Reply); 2] {
     ]
 }
 
-/// A key as clients know it. For a set or a vector that is a list: the set, and the element.
+/// A key as clients know it. For a set or a vector that has parts: the set, and the element.
 pub fn shown_key(key: String) -> Reply {
     let text = |text: &str| Reply::from(text.to_string());
     match ReservedKey::parse(&key) {
-        Some(ReservedKey::Set(set)) => Reply::List(vec![text(set)]),
+        Some(ReservedKey::Set(set)) => Reply::Record(vec![("set", text(set))]),
         Some(ReservedKey::Vector { set, element, .. }) => {
-            Reply::List(vec![text(set), text(element)])
+            Reply::Record(vec![("set", text(set)), ("element", text(element))])
         }
         None => key.into(),
     }
@@ -840,9 +843,9 @@ fn shown_value(key: &str, value: Option<Value>) -> Reply {
             Err(_) => None,
         },
         Some(ReservedKey::Vector { .. }) => Element::from_value(&value).map(|element| {
-            Reply::List(vec![
-                Reply::Bytes(element.vector.to_bytes()),
-                element.attributes.into_text().into(),
+            Reply::Record(vec![
+                ("vector", Reply::Bytes(element.vector.to_bytes())),
+                ("attributes", element.attributes.into_text().into()),
             ])
         }),
         None => None,
@@ -852,17 +855,22 @@ fn shown_value(key: &str, value: Option<Value>) -> Reply {
 
 pub fn shown_change(change: Change) -> Reply {
     let key = &change.key;
-    let values = [change.before, change.after].map(|value| shown_value(key, value));
+    let before = shown_value(key, change.before);
+    let after = shown_value(key, change.after);
     let key = shown_key(change.key);
-    Reply::List(std::iter::once(key).chain(values).collect())
+    Reply::Record(vec![("key", key), ("before", before), ("after", after)])
 }
 
 pub fn shown_conflict(conflict: Conflict) -> Reply {
     let key = &conflict.key;
-    let values = [conflict.base, conflict.branch, conflict.parent];
-    let values = values.map(|value| shown_value(key, value));
-    let key = shown_key(conflict.key);
-    let version = conflict.version.map(|version| version.to_string());
-    let version = std::iter::once(version.into());
-    Reply::List(std::iter::once(key).chain(values).chain(version).collect())
+    let base = shown_value(key, conflict.base);
+    let branch = shown_value(key, conflict.branch);
+    let parent = shown_value(key, conflict.parent);
+    Reply::Record(vec![
+        ("key", shown_key(conflict.key)),
+        ("before", base),
+        ("branch", branch),
+        ("parent", parent),
+        ("version", conflict.version.into()),
+    ])
 }

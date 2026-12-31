@@ -1,4 +1,4 @@
-//! A server and a client that speak the protocol of Redis over real connections.
+//! A server, and a client that speaks the protocol of Redis over real connections.
 
 // Not every test uses all of it.
 #![allow(dead_code)]
@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tortoise_datastore::{AccessControl, Limits, LsmEngine, RespServer, RespStore};
+use tortoise_datastore::{AccessControl, Limits, LsmEngine, Server as RealServer, Store};
 
 pub const ADMIN: &str = "an-admin-token-for-tests";
 
@@ -33,14 +33,14 @@ impl Server {
     }
 
     pub async fn start_with(engine: LsmEngine, access: AccessControl) -> Server {
-        let store = RespStore {
+        let store = Store {
             engine: engine.clone(),
             access,
             limits: Limits::new(1000),
             metrics: Arc::default(),
             backups: None,
         };
-        let server = RespServer::bind("127.0.0.1:0", None, 1000).await.unwrap();
+        let server = RealServer::bind("127.0.0.1:0", None, 1000).await.unwrap();
         let address = server.addrs().unwrap()[0].to_string();
         let (stop, stopped) = watch::channel(false);
         tokio::spawn(server.run(store, stopped, Duration::from_secs(5)));
@@ -55,6 +55,16 @@ impl Server {
     pub async fn connect(&self) -> Client {
         let stream = TcpStream::connect(&self.address).await.unwrap();
         Client(BufReader::new(stream))
+    }
+
+    /// A client for Tortoise's own protocol.
+    pub async fn native(
+        &self,
+        branch: &str,
+        token: Option<&str>,
+    ) -> Result<tortoise_datastore::Client, tortoise_datastore::ClientError> {
+        let address = format!("tortoise://{}/{branch}", self.address);
+        tortoise_datastore::Client::connect(&address.parse().unwrap(), None, token).await
     }
 
     /// A client that has sent a token, and the name of a branch if there is one.

@@ -1,26 +1,18 @@
 //! Reads the commands of one client, and sends the answers in the same order.
 
 use std::collections::VecDeque;
-use std::future::Future;
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use bytes::{BufMut, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
-use tokio::net::TcpStream;
+use bytes::BytesMut;
 use tokio::sync::{watch, SemaphorePermit};
-use tokio::time::timeout;
-use tokio_openssl::SslStream;
-use tracing::{info, warn};
 
-use super::keys::KeyCommand;
 use super::parser::{Command, Invalid, Parser, Reason};
-use super::reply::{Failure, Reply};
+use super::reply::write;
 use super::session::{Request, Session, Step, Task};
-use super::Shared;
-use crate::auth::TokenFeed;
-use crate::copying;
-use crate::metrics::InProgress;
+use crate::commands::{self, Failure, KeyCommand, Reply, Shared};
+use crate::limits::TOKEN_TIMEOUT;
+use crate::server::{close, read, send_all, until, ClientStream, New};
 
 /// How much is read at once.
 const READ_SIZE: usize = 16 * 1024;
@@ -31,48 +23,11 @@ const READ_SIZE_BEFORE_AUTH: usize = 1024;
 const MAX_UNCOUNTED_BYTES: usize = 16 * 1024;
 /// How much room for input a client keeps between commands.
 const MAX_IDLE_INPUT: usize = 64 * 1024;
-/// How long a client may take to send a token. Those without one take up places that others need.
-const TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Answers are sent when there are this many bytes, even if more commands are waiting.
 const MAX_UNSENT: usize = 64 * 1024;
 /// How many writes that a client has sent one after the other are saved together, and how many
 /// reads are answered together.
 const MAX_TOGETHER: usize = 128;
-/// How long a client gets to read the last answer before the connection is closed.
-const LAST_ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// How often to look whether a client has left while it also has more commands waiting.
-const LEFT_INTERVAL: Duration = Duration::from_millis(100);
-
-pub trait ClientStream: AsyncRead + AsyncWrite + Unpin + Sync {
-    /// Ends once the client won't send any more, without reading what it has sent so far.
-    fn left(&self) -> impl Future<Output = ()> + Send;
-}
-
-#[cfg(any(test, fuzzing))]
-impl ClientStream for tokio::io::DuplexStream {
-    async fn left(&self) {
-        std::future::pending().await
-    }
-}
-
-impl ClientStream for TcpStream {
-    async fn left(&self) {
-        // Commands that are waiting make the stream ready too, so this can't just wait for that.
-        while let Ok(ready) = self.ready(Interest::READABLE).await {
-            if ready.is_read_closed() {
-                return;
-            }
-            tokio::time::sleep(LEFT_INTERVAL).await;
-        }
-    }
-}
-
-impl ClientStream for SslStream<TcpStream> {
-    async fn left(&self) {
-        self.get_ref().left().await;
-    }
-}
 
 pub struct Connection<'a, S> {
     stream: S,
@@ -116,14 +71,16 @@ impl From<io::Error> for End {
 }
 
 impl<'a, S: ClientStream> Connection<'a, S> {
-    pub fn new(stream: S, shared: &'a Shared, id: u64, stop: watch::Receiver<bool>) -> Self {
+    pub fn new(new: New<'a, S>) -> Self {
+        let mut session = Session::new(new.shared, new.id);
+        session.anonymous_since = new.since;
         Connection {
-            stream,
-            shared,
-            session: Session::new(shared, id),
-            stop,
+            stream: new.stream,
+            shared: new.shared,
+            session,
+            stop: new.stop,
             parser: Parser::default(),
-            input: BytesMut::new(),
+            input: new.input,
             output: Vec::new(),
             waiting: None,
             command_since: None,
@@ -149,10 +106,6 @@ impl<'a, S: ClientStream> Connection<'a, S> {
             if let Err(Invalid(reason)) = self.answer(request).await? {
                 break Some(Failure::new(format!("Protocol error: {reason}")));
             }
-            if let Some(tokens) = self.session.copy.take() {
-                self.flush().await?;
-                return self.send_copy(tokens).await;
-            }
             if self.session.quit {
                 break None;
             }
@@ -165,38 +118,11 @@ impl<'a, S: ClientStream> Connection<'a, S> {
         }
         let unread = self.is_inside_command();
         self.flush().await?;
-        self.stream.shutdown().await?;
-        if unread {
-            // Closing a connection with unread data can destroy an answer on its way.
-            let _ = timeout(LAST_ANSWER_TIMEOUT, async {
-                while self.stream.read_buf(&mut self.input).await? > 0 {
-                    self.input.clear();
-                }
-                io::Result::Ok(())
-            })
-            .await;
-        }
-        Ok(())
-    }
-
-    /// From here on, the client is a copy of this server.
-    async fn send_copy(self, tokens: TokenFeed) -> io::Result<()> {
-        let metrics = &self.shared.metrics;
-        let _copying = InProgress::new(&metrics.copies);
-        let progress = metrics.new_copy();
-        info!("Another server is becoming a copy of this one");
-        let is_last = || metrics.connections.get() <= metrics.copies.get();
-        let engine = &self.shared.engine;
-        let ended = copying::send(self.stream, engine, tokens, self.stop, &progress, is_last).await;
-        match &ended {
-            Ok(()) => info!("A copy of this server has everything"),
-            Err(e) => warn!("Lost the connection to a copy of this server: {}", e),
-        }
-        Ok(())
+        close(self.stream, unread).await
     }
 
     fn reply(&mut self, reply: &Reply) {
-        reply.write(self.session.protocol, &mut self.output);
+        write(reply, self.session.protocol, &mut self.output);
     }
 
     /// Answers the command, and with it those right behind it if all are writes or all are reads.
@@ -213,7 +139,9 @@ impl<'a, S: ClientStream> Connection<'a, S> {
             } = request;
             match step {
                 Step::Write(write) if reads.is_empty() => writes.push(write),
-                Step::Other(Task::Read(read)) if writes.is_empty() && !read.is_search() => {
+                Step::Other(Task::Data(commands::Task::Read(read)))
+                    if writes.is_empty() && !read.is_search() =>
+                {
                     reads.push(read);
                 }
                 Step::Other(task) if labels.is_empty() => {
@@ -347,8 +275,6 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                 true => READ_SIZE,
                 false => READ_SIZE_BEFORE_AUTH,
             };
-            self.input.reserve(read_size);
-            let mut input = (&mut self.input).limit(read_size);
             tokio::select! {
                 biased;
                 _ = self.stop.wait_for(|stop| *stop), if !self.stopping => {
@@ -361,7 +287,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                 () = until(deadline) => return Err(End::Invalid(Failure::new(reason))),
                 // Also for clients that say nothing any more.
                 () = tokio::time::sleep(wait), if authenticated => self.session.check_token(),
-                more = self.stream.read_buf(&mut input) => {
+                more = read(&mut self.stream, &mut self.input, read_size) => {
                     if more? == 0 {
                         return Err(End::Closed);
                     }
@@ -403,14 +329,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
     /// Fails if the client doesn't take any of the answers for too long.
     async fn flush(&mut self) -> io::Result<()> {
         let wait = self.shared.limits.command_timeout();
-        let mut unsent = &self.output[..];
-        while !unsent.is_empty() {
-            match timeout(wait, self.stream.write(unsent)).await?? {
-                0 => return Err(io::ErrorKind::WriteZero.into()),
-                sent => unsent = &unsent[sent..],
-            }
-        }
-        timeout(wait, self.stream.flush()).await??;
+        send_all(&mut self.stream, &self.output, wait).await?;
         self.output.clear();
         // One large answer must not take up room for as long as the client is connected.
         self.output.shrink_to(MAX_UNSENT);
@@ -426,20 +345,15 @@ fn closed() -> Reply {
     .into()
 }
 
-async fn until(deadline: Option<Instant>) {
-    match deadline {
-        Some(at) => tokio::time::sleep_until(at.into()).await,
-        None => std::future::pending().await,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{AccessControl, LsmEngine};
     use std::sync::Arc;
-    use tokio::io::DuplexStream;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio::sync::Semaphore;
+    use tokio::time::timeout;
 
     const ADMIN: &str = "an-admin-token-for-tests";
     const GET: &str = "*2\r\n$3\r\nGET\r\n$1\r\na\r\n";
@@ -463,8 +377,8 @@ mod tests {
                 backups: None,
                 transactions: Semaphore::new(1000),
                 arriving: Semaphore::new(100_000),
-                searches: crate::resp::Turns::new(),
-                comparisons: crate::resp::Turns::new(),
+                searches: crate::commands::Turns::new(),
+                comparisons: crate::commands::Turns::new(),
                 longest_wait: LONG,
             });
             Server {
@@ -477,7 +391,7 @@ mod tests {
         fn connect(&self) -> DuplexStream {
             let (client, server) = tokio::io::duplex(1024 * 1024);
             let (shared, stop) = (self.shared.clone(), self.stop.subscribe());
-            tokio::spawn(async move { Connection::new(server, &shared, 1, stop).run().await });
+            tokio::spawn(async move { crate::server::talk(server, &shared, 1, stop).await });
             client
         }
     }
@@ -578,10 +492,14 @@ mod tests {
         let multi = "*1\r\n$5\r\nMULTI\r\n";
         let mut first = server.connect();
         call(&mut first, multi).await;
-        assert_eq!(call(&mut first, &set(800)).await, "+QUEUED\r\n");
+        assert_eq!(call(&mut first, &set(500)).await, "+QUEUED\r\n");
         let mut second = server.connect();
         call(&mut second, multi).await;
+        let left = server.shared.transactions.available_permits();
+        assert_eq!(call(&mut second, &set(100)).await, "+QUEUED\r\n");
         assert!(call(&mut second, &set(800)).await.starts_with("-BUSY"));
+        // It will never run, so it needs no room.
+        assert_eq!(server.shared.transactions.available_permits(), left);
         let exec = "*1\r\n$4\r\nEXEC\r\n";
         assert!(call(&mut second, exec).await.starts_with("-EXECABORT"));
 

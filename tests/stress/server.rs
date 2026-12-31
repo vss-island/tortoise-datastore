@@ -22,9 +22,9 @@ pub struct Server {
 fn command(data: &Path, follow: Option<&str>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
     command
-        .env("TORTOISE_ADDR", "127.0.0.1:0")
+        .env("TORTOISE_MONITORING_ADDR", "127.0.0.1:0")
         .env("TORTOISE_DATA_DIR", data)
-        .env("TORTOISE_RESP_ADDR", "127.0.0.1:0")
+        .env("TORTOISE_ADDR", "127.0.0.1:0")
         .env("NO_COLOR", "1")
         .env_remove("RUST_LOG")
         .env_remove("TORTOISE_ADMIN_TOKEN")
@@ -69,7 +69,7 @@ impl Server {
             })
         };
         let http_address = address_after("http://");
-        let address = http_address.and_then(|http| Some((http, address_after("redis://")?)));
+        let address = http_address.and_then(|http| Some((http, address_after("tortoise://")?)));
         let Some((http_address, address)) = address else {
             let status = process.wait().map_err(|e| e.to_string())?;
             let problems = problems.lock().unwrap().join("\n");

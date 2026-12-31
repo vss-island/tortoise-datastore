@@ -114,6 +114,8 @@ fn every_setting_is_described() {
     let settings: HashSet<&str> = source
         .split('"')
         .filter(|text| text.starts_with("TORTOISE_"))
+        // Only there to say that it has another name now.
+        .filter(|text| *text != "TORTOISE_RESP_ADDR")
         .filter(|text| text.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
         .collect();
     assert!(settings.len() > 10, "only found {settings:?}");

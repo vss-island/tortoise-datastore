@@ -10,10 +10,11 @@ To release a version, go through [the checklist](docs/testing.md#before-a-releas
 
 The first release.
 
-- **Redis protocol:** clients for Redis can read, write, scan and watch keys, and use transactions.
+- **A protocol of its own**, with a command line tool and clients for Python and Rust. Each request names its branch, several commands can take effect together, and errors tell whether anything was changed.
+- **Redis clients** work too, on the same port.
 - **Branches:** thousands of cheap branches, each with its own view of the data. Compare, merge, refresh or drop them, or let them expire. A merge can combine the fields of JSON values, resolve conflicts one by one, show first what it would change, and be refused if the parent has news.
 - **Indexes:** find keys by a field of their JSON values, in every branch, without declaring anything first. Stored indexes make that fast right after a start too.
-- **Vectors:** sets of vectors with the commands of Redis, searched by similarity and by their attributes, also in branches. Compared by cosine, dot product or Euclidean distance. A search can combine vectors with words.
+- **Vectors:** sets of vectors, searched by similarity and by their attributes, also in branches. Compared by cosine, dot product or Euclidean distance. A search can combine vectors with words.
 - **Hear about changes:** a client can wait until keys of its branch change, and go on from where it was if the connection breaks.
 - **Safe updates:** change a key only if it still has the version that you read, or several keys at once.
 - **Durability:** a write is confirmed only once it is on disk. Checksums find damage in the log and in data files.
