@@ -2,6 +2,7 @@
 
 [![Documentation](https://img.shields.io/badge/docs-vsslog.dev-blue)](https://vsslog.dev/tortoise/)
 [![CI status](https://github.com/vss-island/tortoise-datastore/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/vss-island/tortoise-datastore/actions/workflows/rust.yml?query=branch%3Amain)
+[![License](https://img.shields.io/github/license/vss-island/tortoise-datastore)](https://github.com/vss-island/tortoise-datastore/blob/main/LICENSE)
 
 A key-value store and vector database with cheap branches, built on a log-structured merge tree. An AI agent, or anyone else, can try changes in a branch, compare them, and then merge or drop the branch. Each branch has its own view of the vectors too, and can be searched by itself.
 
@@ -75,3 +76,7 @@ For other languages, use [a Redis client](docs/redis.md), or [write a client](do
 | Look up a command | [All commands](docs/commands.md) |
 | Run it for others | [Run a server](docs/operations.md) |
 | Work on Tortoise itself | [Testing](docs/testing.md), [protocol](docs/protocol.md), [storage format](docs/format.md), [changes](CHANGELOG.md) |
+
+## License
+
+[MIT](LICENSE)
