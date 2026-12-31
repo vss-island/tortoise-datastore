@@ -94,16 +94,16 @@ fn links_lead_somewhere() {
 
 #[test]
 fn every_page_is_in_the_menu_of_the_website() {
-    let menu = read("site/.vitepress/config.mjs");
+    let menu = read("docs/SUMMARY.md");
     for page in pages() {
         let name = page.file_stem().unwrap().to_str().unwrap();
         // The home page, and those that are only on GitHub.
-        if ["index", "README", "CHANGELOG"].contains(&name) {
+        if ["index", "README", "CHANGELOG", "SUMMARY"].contains(&name) {
             continue;
         }
         assert!(
-            menu.contains(&format!("link: '/{name}'")),
-            "site/.vitepress/config.mjs doesn't have {name}"
+            menu.contains(&format!("]({name}.md)")),
+            "docs/SUMMARY.md doesn't have {name}"
         );
     }
 }

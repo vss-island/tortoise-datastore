@@ -1,0 +1,15 @@
+# The documentation as a website, made by https://github.com/vss-island/kozuki
+title = "Tortoise"
+repo = "https://github.com/vss-island/tortoise-datastore"
+source = "docs"
+out = "target/site"
+base = "/tortoise-datastore/"
+logo = "images/logo.svg"
+
+[[action]]
+label = "Get started"
+page = "quickstart.md"
+
+[[action]]
+label = "How it works"
+page = "concepts.md"
