@@ -1,0 +1,40 @@
+/* The colors of Tortoise, on top of the default theme. */
+
+:root {
+  --vp-c-brand-1: #0b6b4f;
+  --vp-c-brand-2: #0e7f5e;
+  --vp-c-brand-3: #0b6b4f;
+  --vp-c-brand-soft: rgba(14, 127, 94, 0.12);
+  --vp-home-hero-name-color: var(--vp-c-brand-1);
+}
+
+.dark {
+  --vp-c-brand-1: #6bd3a8;
+  --vp-c-brand-2: #4fbf92;
+  --vp-c-brand-3: #127a59;
+  --vp-c-brand-soft: rgba(79, 191, 146, 0.16);
+}
+
+/* The picture of the home page is wide, and not the small logo that the theme expects. */
+.VPHero.has-image .image { margin: 0 auto; }
+.VPHero .image-container { width: 100%; height: auto; transform: none; }
+.VPHero .image-bg { display: none; }
+.VPHero .image-src { position: static; transform: none; max-width: 100%; max-height: none; border-radius: 12px; }
+@media (max-width: 959px) {
+  .VPHero.has-image .image { order: 2; margin: 32px 0 0; }
+}
+
+/* A term in the first column of a table stays in one piece where there is room for it. */
+.vp-doc td, .vp-doc th { vertical-align: top; }
+@media (min-width: 640px) {
+  .vp-doc td:first-child code { white-space: nowrap; }
+}
+
+/* Says nothing useful. */
+.vp-doc .language-text > .lang { display: none; }
+
+/* On a phone, long names are broken, so that tables fit. */
+@media (max-width: 639px) {
+  .vp-doc td code { overflow-wrap: anywhere; }
+  .vp-doc th, .vp-doc td { padding: 8px 10px; }
+}

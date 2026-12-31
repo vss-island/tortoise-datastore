@@ -17,7 +17,15 @@ cargo deny check advisories sources  # Known vulnerabilities. Needs `cargo insta
 docker build -t tortoise . && scripts/test-container.sh tortoise
 ```
 
-The [website](https://vss-island.github.io/tortoise-datastore/) is made from the README and `docs`, and published when they change on `main`. To see it before that, install [mdBook](https://github.com/rust-lang/mdBook/releases), run `scripts/build-site.sh`, and open `target/site/html/index.html`. A new page needs a line in `site/SUMMARY.md`.
+The [website](https://vss-island.github.io/tortoise-datastore/) is made from `docs` with [VitePress](https://vitepress.dev), and published when it changes on `main`. To see it while you write, with [Node.js](https://nodejs.org) 20 or newer:
+
+```sh
+cd site
+npm ci
+npm run dev
+```
+
+A new page needs a line in the menu, in `site/.vitepress/config.mjs`. The pages also have to read well on GitHub, so use plain Markdown. `cargo test` runs their Python code, and most of the `tortoise` commands, and compares the answers with the comments below them.
 
 `tests/formats` has stores that earlier versions wrote, which every version must be able to read. If you change what is stored, follow [the rules for that](format.md#changing-the-format).
 

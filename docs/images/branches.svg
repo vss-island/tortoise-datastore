@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 360" role="img" aria-label="main goes on while two branches change their own copies. One is merged into main, and the other is dropped." font-family="Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17" fill="#e8f7f0">
+<rect width="900" height="360" rx="14" fill="#0c332b"/>
+<path d="M130 190H840" fill="none" stroke="#d6ffe9" stroke-width="5" stroke-linecap="round" />
+<path d="M220 190C260 190 250 90 300 90H560C610 90 600 190 640 190" fill="none" stroke="#ffc46b" stroke-width="5" stroke-linecap="round" />
+<path d="M340 190C380 190 370 290 420 290H640" fill="none" stroke="#7fd8ff" stroke-width="5" stroke-linecap="round" />
+<path d="M655 275L685 305M685 275L655 305" fill="none" stroke="#ff9d8a" stroke-width="6" stroke-linecap="round" />
+<circle cx="220" cy="190" r="9" fill="#0c332b" stroke="#d6ffe9" stroke-width="5"/>
+<circle cx="340" cy="190" r="9" fill="#0c332b" stroke="#d6ffe9" stroke-width="5"/>
+<circle cx="490" cy="190" r="9" fill="#0c332b" stroke="#d6ffe9" stroke-width="5"/>
+<circle cx="640" cy="190" r="9" fill="#0c332b" stroke="#d6ffe9" stroke-width="5"/>
+<circle cx="770" cy="190" r="9" fill="#0c332b" stroke="#d6ffe9" stroke-width="5"/>
+<circle cx="350" cy="90" r="9" fill="#0c332b" stroke="#ffc46b" stroke-width="5"/>
+<circle cx="440" cy="90" r="9" fill="#0c332b" stroke="#ffc46b" stroke-width="5"/>
+<circle cx="530" cy="90" r="9" fill="#0c332b" stroke="#ffc46b" stroke-width="5"/>
+<circle cx="460" cy="290" r="9" fill="#0c332b" stroke="#7fd8ff" stroke-width="5"/>
+<circle cx="560" cy="290" r="9" fill="#0c332b" stroke="#7fd8ff" stroke-width="5"/>
+<text x="40" y="196" fill="#d6ffe9" text-anchor="start" font-size="17" font-weight="600">main</text>
+<text x="440" y="58" fill="#ffc46b" text-anchor="middle" font-size="17" font-weight="600">try-1</text>
+<text x="510" y="332" fill="#7fd8ff" text-anchor="middle" font-size="17" font-weight="600">try-2</text>
+<text x="655" y="166" fill="#ffc46b" text-anchor="start" font-size="17" font-weight="400">merged</text>
+<text x="705" y="296" fill="#ff9d8a" text-anchor="start" font-size="17" font-weight="400">dropped</text>
+</svg>

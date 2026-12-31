@@ -1,6 +1,6 @@
 # Use a Redis client
 
-Tortoise also understands the protocol of Redis (RESP, versions 2 and 3), on the same port as [its own](protocol.md). So clients for Redis work, in any language. That is useful where there is no client for Tortoise yet, which is anywhere but [the command line](commands.md#from-the-command-line), [Python](commands.md#from-python) and [Rust](../src/client.rs).
+Tortoise also understands the protocol of Redis (RESP, versions 2 and 3), on the same port as [its own](protocol.md). So clients for Redis work, in any language. That is useful where there is no client for Tortoise yet, which is anywhere but [the command line](connect.md#from-the-command-line), [Python](connect.md#from-python) and [Rust](../src/client.rs).
 
 Tortoise is not a replacement for Redis: it has few of its commands, and keeps everything on disk. All of [its commands](commands.md) work with these clients. This page is about what is different.
 
@@ -68,7 +68,7 @@ To add a vector only if nothing similar is there, let everyone who adds one also
 
 ### Errors
 
-These come in addition to [the others](commands.md#errors):
+These come in addition to [the others](errors.md#errors):
 
 | Error | Meaning |
 | --- | --- |

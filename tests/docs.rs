@@ -93,17 +93,17 @@ fn links_lead_somewhere() {
 }
 
 #[test]
-fn every_page_is_on_the_website() {
-    let summary = read("site/SUMMARY.md");
+fn every_page_is_in_the_menu_of_the_website() {
+    let menu = read("site/.vitepress/config.mjs");
     for page in pages() {
-        let name = match page.file_name().unwrap().to_str().unwrap() {
-            "README.md" => "index.md",
-            "CHANGELOG.md" => "changelog.md",
-            name => name,
-        };
+        let name = page.file_stem().unwrap().to_str().unwrap();
+        // The home page, and those that are only on GitHub.
+        if ["index", "README", "CHANGELOG"].contains(&name) {
+            continue;
+        }
         assert!(
-            summary.contains(&format!("]({name})")),
-            "site/SUMMARY.md doesn't have {name}"
+            menu.contains(&format!("link: '/{name}'")),
+            "site/.vitepress/config.mjs doesn't have {name}"
         );
     }
 }
@@ -126,7 +126,7 @@ fn addresses_with_a_branch_have_a_password() {
 #[test]
 fn every_setting_is_described() {
     let source = read("src/bin/server.rs");
-    let described = read("docs/operations.md");
+    let described = read("docs/settings.md");
     let settings: HashSet<&str> = source
         .split('"')
         .filter(|text| text.starts_with("TORTOISE_"))
@@ -138,7 +138,7 @@ fn every_setting_is_described() {
     for setting in settings {
         assert!(
             described.contains(&format!("| `{setting}` |")),
-            "docs/operations.md doesn't have {setting}"
+            "docs/settings.md doesn't have {setting}"
         );
     }
 }

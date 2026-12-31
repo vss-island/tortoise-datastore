@@ -802,12 +802,22 @@ mod tests {
     #[test]
     fn every_command_is_described() {
         let described = concat!(
-            include_str!("../../docs/commands.md"),
-            include_str!("../../docs/vectors.md")
+            include_str!("../../docs/commands-keys.md"),
+            include_str!("../../docs/commands-branches.md"),
+            include_str!("../../docs/commands-vectors.md"),
+            include_str!("../../docs/commands-server.md"),
         );
+        let list = include_str!("../../docs/commands.md");
         for name in COMMANDS {
-            let found = [" ", "`"].map(|end| described.contains(&format!("`{name}{end}")));
-            assert!(found.contains(&true), "the docs don't describe {name}");
+            let heading = format!("# {name}");
+            assert!(
+                described.lines().any(|line| line.ends_with(&heading)),
+                "the docs don't describe {name}"
+            );
+            assert!(
+                list.contains(&format!("[`{name}`](")),
+                "docs/commands.md doesn't list {name}"
+            );
         }
     }
 }
