@@ -1,5 +1,6 @@
 //! Commands that read and write keys, alone or in a transaction.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -40,6 +41,10 @@ const BYTES_AROUND_VALUE: usize = 64;
 /// Reads with more than this always go to another thread.
 const MAX_QUICK_KEYS: usize = 16;
 const MAX_QUICK_BYTES: usize = 16 * 1024;
+/// So many blocks of data files are copied from the memory of the operating system before a read
+/// goes to another thread, which takes about as long. With more keys than this waiting, all that
+/// aren't in Tortoise's own memory go there together.
+const MAX_QUICK_COPIES: usize = 4;
 
 /// The commands that work the same way inside and outside of a transaction.
 #[derive(Debug)]
@@ -187,10 +192,10 @@ impl KeyCommand {
 
     /// The answer and roughly its size, if it can be put together from memory in less time than it
     /// takes to hand the command to another thread. Then it can't hold up other clients.
-    fn answer_quickly(&self, snapshot: &Snapshot) -> Option<(Reply, usize)> {
+    fn answer_quickly(&self, snapshot: &Snapshot, copies: &Cell<usize>) -> Option<(Reply, usize)> {
         let mut bytes_left = MAX_QUICK_BYTES;
         let mut get = |key: &Key| {
-            let record = snapshot.get_quickly(key.as_str(), bytes_left)?;
+            let record = snapshot.get_quickly(key.as_str(), bytes_left, copies)?;
             let value = record.as_ref().and_then(|record| record.value.as_ref());
             bytes_left -= value.map_or(0, |value| value.len());
             Some(record)
@@ -603,9 +608,15 @@ pub async fn read_first(
     branch: &Branch,
 ) -> std::result::Result<Answered, Failure> {
     let snapshot = branch.snapshot()?;
+    let keys: usize = commands.iter().map(KeyCommand::key_count).sum();
+    let copies = Cell::new(if keys <= MAX_QUICK_COPIES {
+        MAX_QUICK_COPIES
+    } else {
+        0
+    });
     let (mut answers, mut bytes) = (Vec::new(), 0);
     while let Some(command) = commands.get(answers.len()).filter(|_| bytes < enough) {
-        let Some((answer, len)) = command.answer_quickly(&snapshot) else {
+        let Some((answer, len)) = command.answer_quickly(&snapshot, &copies) else {
             break;
         };
         bytes += len;

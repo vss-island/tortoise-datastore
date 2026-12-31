@@ -652,6 +652,13 @@ pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()>
     std::os::unix::fs::FileExt::read_exact_at(&file.real, buf, offset)
 }
 
+/// Counts as an operation only if it reads something, because what the system has in memory differs
+/// from run to run.
+pub fn read_if_in_memory(file: &File, buf: &mut [u8], offset: u64) -> bool {
+    super::cached::read_if_in_memory(&file.real, buf, offset)
+        && file.start(Kind::Read, "read").is_ok()
+}
+
 #[derive(Default)]
 pub struct OpenOptions {
     read: bool,

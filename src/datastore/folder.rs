@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use super::blocks::BlockCache;
@@ -29,6 +30,7 @@ impl Folder {
                 parts: PartCache::new(memory.vectors),
                 blocks: BlockCache::new(memory.blocks),
                 indexes: IndexCache::default(),
+                copies: Copies::default(),
             }),
         }
     }
@@ -99,6 +101,33 @@ pub struct OpenFiles {
     pub blocks: BlockCache,
     /// What scans with a condition keep of them.
     pub indexes: IndexCache,
+    pub copies: Copies,
+}
+
+/// After a block that the operating system didn't have in memory, so many are not looked for there.
+const SKIPPED_AFTER_MISS: usize = 16;
+
+/// Whether to look for a block in the memory of the operating system before a read goes to another
+/// thread. If the block isn't there, Linux already starts to read it from disk, which holds up the
+/// thread and the clients on it. So this is only worth it while nearly all blocks are found.
+#[derive(Default)]
+pub struct Copies {
+    to_skip: AtomicUsize,
+}
+
+impl Copies {
+    /// Reads at the same time can count one skip twice or not at all, which doesn't matter.
+    pub fn should_try(&self) -> bool {
+        let left = self.to_skip.load(Relaxed);
+        if left > 0 {
+            self.to_skip.store(left - 1, Relaxed);
+        }
+        left == 0
+    }
+
+    pub fn missed(&self) {
+        self.to_skip.store(SKIPPED_AFTER_MISS, Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -132,7 +161,8 @@ impl OpenFiles {
         Ok(file)
     }
 
-    fn find(&self, id: FileId) -> Option<Arc<File>> {
+    /// The file, if it is open.
+    pub fn find(&self, id: FileId) -> Option<Arc<File>> {
         let mut state = self.state.lock().unwrap();
         state.now += 1;
         let now = state.now;
@@ -182,5 +212,15 @@ mod tests {
         assert!(get(3).is_ok());
         folder.open_files.close(FileId::new(3));
         assert!(get(3).is_err());
+    }
+    #[test]
+    fn looks_for_copies_again_only_a_while_after_a_miss() {
+        let copies = Copies::default();
+        assert!(copies.should_try() && copies.should_try());
+        copies.missed();
+        for _ in 0..SKIPPED_AFTER_MISS {
+            assert!(!copies.should_try());
+        }
+        assert!(copies.should_try());
     }
 }

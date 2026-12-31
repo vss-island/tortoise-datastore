@@ -5,6 +5,7 @@
 
 #[cfg(not(test))]
 mod real {
+    pub use super::cached::read_if_in_memory;
     pub use std::fs::{
         copy, create_dir, create_dir_all, hard_link, metadata, read, read_dir, remove_dir_all,
         remove_file, rename, write, File, OpenOptions,
@@ -31,6 +32,34 @@ mod real {
 
 #[cfg(test)]
 mod simulated;
+
+mod cached {
+    use std::fs::File;
+
+    /// Fills `buf` like `read_exact_at` if the operating system has all of it in memory. Otherwise
+    /// this returns false without waiting for the disk, and also if the system can't tell.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub fn read_if_in_memory(file: &File, buf: &mut [u8], offset: u64) -> bool {
+        use std::os::fd::AsRawFd;
+        let Ok(offset) = libc::off_t::try_from(offset) else {
+            return false;
+        };
+        let part = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        // SAFETY: `part` is the one buffer that the call is told of. It writes at most `iov_len`
+        // bytes to it, and `buf` is borrowed until it returns.
+        let read = unsafe { libc::preadv2(file.as_raw_fd(), &part, 1, offset, libc::RWF_NOWAIT) };
+        // If only the beginning is in memory, that is all it reads.
+        usize::try_from(read).is_ok_and(|read| read == buf.len())
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    pub fn read_if_in_memory(_: &File, _: &mut [u8], _: u64) -> bool {
+        false
+    }
+}
 
 mod space {
     /// How many bytes can still be written to the disk that has this folder. `None` if that isn't
