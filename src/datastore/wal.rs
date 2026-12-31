@@ -200,6 +200,17 @@ pub struct SavedState {
     pub last_flush: Option<FileId>,
 }
 
+/// The entries of which it is faster to write a line without making them first.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BorrowedEntry<'a> {
+    FlushOlder {
+        branch: BranchId,
+        file: FileId,
+        newer: Vec<&'a str>,
+    },
+}
+
 impl Entry {
     /// The data file that this entry is the first to name.
     pub fn new_file(&self) -> Option<FileId> {
@@ -1160,6 +1171,25 @@ mod tests {
     }
 
     /// The types only exist in the code. A change here would make existing stores unreadable.
+    #[test]
+    fn borrowed_entries_have_the_lines_of_the_others() {
+        let (branch, file) = (BranchId::MAIN.next(), FileId::new(5));
+        for newer in [vec![], vec!["a", "\t\"é"]] {
+            let entry = Entry::FlushOlder {
+                branch,
+                file,
+                newer: newer.iter().map(|key| key.to_string()).collect(),
+            };
+            let borrowed = BorrowedEntry::FlushOlder {
+                branch,
+                file,
+                newer,
+            };
+            let line = serde_json::to_string(&borrowed).unwrap();
+            assert_eq!(line, serde_json::to_string(&entry).unwrap());
+        }
+    }
+
     #[test]
     fn numbers_and_names_are_stored_as_plain_values() {
         let state = |last_flush| SavedState {

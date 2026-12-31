@@ -25,6 +25,7 @@ use tracing::{error, warn};
 use super::folder::Folder;
 use super::ids::{BranchId, FileId};
 use super::name::BranchName;
+use super::recent_key::RecentKey;
 use super::scan::merge;
 use super::stored_index::{is_entry, Stage, StoredIndex};
 use super::table::takes_shortcuts;
@@ -42,7 +43,7 @@ const MIN_FLUSHES: usize = 8;
 /// About how much a record takes in the log besides its key and value.
 const RECORD_OVERHEAD: u64 = 60;
 
-pub type Recent = OrdMap<Arc<str>, Arc<InMemory>>;
+pub type Recent = OrdMap<RecentKey, InMemory>;
 
 /// About how much memory a recent record takes up besides its key and value.
 const MEMORY_OVERHEAD: u64 = 250;
@@ -59,44 +60,140 @@ impl Memory {
         self.0.load(Relaxed)
     }
 
-    fn hold(&self, record: Record) -> InMemory {
+    fn hold(&self, record: Record) -> Counted {
         self.0.fetch_add(footprint(&record), Relaxed);
-        InMemory {
+        Counted {
+            key: record.key.as_str().into(),
             record,
             memory: self.clone(),
         }
     }
 }
 
-pub struct InMemory {
+struct Counted {
+    /// That of the record, as branches need it.
+    key: RecentKey,
     record: Record,
     memory: Memory,
 }
 
-impl Drop for InMemory {
+impl Drop for Counted {
     fn drop(&mut self) {
         self.memory.0.fetch_sub(footprint(&self.record), Relaxed);
     }
+}
+
+/// A recent record, which any number of states can have.
+///
+/// Small records that were written together also stay in memory together, until the last of them is
+/// gone. Each write copies parts of the map of recent records, and so notes one more user of
+/// everything in them. This way most of those notes go to the same few places, instead of one for
+/// each record that isn't in the cache of the processor.
+#[derive(Clone)]
+pub struct InMemory {
+    group: Arc<[Counted]>,
+    index: u32,
 }
 
 impl Deref for InMemory {
     type Target = Record;
 
     fn deref(&self) -> &Record {
-        &self.record
+        &self.group[self.index as usize].record
     }
 }
 
 impl PartialEq for InMemory {
     fn eq(&self, other: &InMemory) -> bool {
-        self.record == other.record
+        (self.index == other.index && Arc::ptr_eq(&self.group, &other.group)) || **self == **other
+    }
+}
+
+/// Records that are in no branch yet, next to each other in memory.
+pub struct NewGroup(Arc<[Counted]>);
+
+impl NewGroup {
+    pub fn new(records: impl IntoIterator<Item = Record>, memory: &Memory) -> NewGroup {
+        NewGroup(records.into_iter().map(|r| memory.hold(r)).collect())
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn get(&self, index: usize) -> &Record {
+        &self.0[index].record
+    }
+
+    pub fn set_timestamp(&mut self, index: usize, timestamp: u128) {
+        let records = Arc::get_mut(&mut self.0).expect("are in no branch yet");
+        records[index].record.timestamp = timestamp;
+    }
+
+    /// The record at this place in the group, ready to be added to a branch. After the first one,
+    /// no timestamp can be set any more.
+    pub fn take(&self, index: usize) -> NewRecord {
+        NewRecord(InMemory {
+            group: self.0.clone(),
+            index: index as u32,
+        })
+    }
+}
+
+/// How many records a group has at most.
+const MAX_GROUP: usize = 64;
+/// A single record that is still in use keeps no more than this many bytes of others in memory.
+const MAX_GROUP_BYTES: u64 = 4096;
+/// A branch looks for groups that are mostly out of use once this much more than what is in use was
+/// replaced.
+const MAX_REPLACED: u64 = 8192;
+
+/// Decides where groups end.
+#[derive(Default)]
+pub struct Grouping {
+    count: usize,
+    bytes: u64,
+}
+
+impl Grouping {
+    /// Whether a new group starts with this record.
+    pub fn starts_with(&mut self, record: &Record) -> bool {
+        let size = size(record);
+        let is_full = self.count == MAX_GROUP || self.bytes + size > MAX_GROUP_BYTES;
+        if self.count > 0 && is_full {
+            *self = Grouping::default();
+        }
+        self.count += 1;
+        self.bytes += size;
+        self.count == 1
+    }
+}
+
+/// A record that is not in a branch yet.
+pub struct NewRecord(InMemory);
+
+impl NewRecord {
+    pub fn new(record: Record, memory: &Memory) -> NewRecord {
+        NewGroup(Arc::new([memory.hold(record)])).take(0)
+    }
+}
+
+impl Deref for NewRecord {
+    type Target = Record;
+
+    fn deref(&self) -> &Record {
+        &self.0
     }
 }
 
 /// How many records this one counts as when a branch decides whether to move them to a file. A
 /// search has to look at each vector that is only in memory, which takes far longer than looking at
 /// the codes that it keeps of those in files.
-fn weight(record: &Record) -> usize {
+fn weight(key: &RecentKey, record: &Record) -> usize {
+    // The key next to the others in memory tells the most common case.
+    if !key.as_bytes().starts_with(b"\0") {
+        return 1;
+    }
     match ReservedKey::parse(&record.key) {
         Some(ReservedKey::Vector { .. }) => VECTOR_WEIGHT,
         _ => 1,
@@ -124,6 +221,10 @@ pub struct State {
     /// The file that `recent` was last emptied into. States with the same one have most of their
     /// recent records in common.
     last_flush: Option<FileId>,
+    /// No recent record has a higher timestamp.
+    newest: u128,
+    /// How much memory replaced records may still take up, because others of their groups are in use.
+    replaced: u64,
     /// Always up to date with the records, see `stored_index`.
     indexes: Arc<Vec<StoredIndex>>,
 }
@@ -145,7 +246,9 @@ impl State {
 
     /// The record for `key` if it isn't in a file yet.
     pub fn get_recent(&self, key: &str) -> Option<Record> {
-        self.recent.get(key).map(|found| found.record.clone())
+        self.recent
+            .get(key.as_bytes())
+            .map(|found| Record::clone(found))
     }
 
     /// Whether all records in the files are older than this. Not always, because a record can be
@@ -153,6 +256,11 @@ impl State {
     pub fn files_end_before(&self, timestamp: u128) -> bool {
         takes_shortcuts()
             && (self.files.iter()).all(|file| file.table().max_timestamp() < timestamp)
+    }
+
+    /// Whether all recent records are older than this.
+    pub fn recent_ends_before(&self, timestamp: u128) -> bool {
+        takes_shortcuts() && self.newest < timestamp
     }
 
     /// Like `get`, or `None` if that takes long: if it has to read from disk, or the value has more
@@ -167,7 +275,7 @@ impl State {
             let value = record.value.as_ref();
             value.is_none_or(|value| value.len() <= max_len)
         };
-        let recent = self.recent.get(key).map(|found| &found.record);
+        let recent = self.recent.get(key.as_bytes()).map(|found| &**found);
         if !takes_shortcuts() || !recent.is_none_or(fits) {
             return None;
         }
@@ -204,13 +312,13 @@ impl State {
         end: Bound<String>,
     ) -> impl Iterator<Item = &Record> + '_ {
         self.recent
-            .range::<_, str>((start.as_ref().map(String::as_str), Bound::Unbounded))
+            .range::<_, [u8]>((start.as_ref().map(String::as_bytes), Bound::Unbounded))
             .take_while(move |(key, _)| match &end {
-                Bound::Included(end) => ***key <= **end,
-                Bound::Excluded(end) => ***key < **end,
+                Bound::Included(end) => key.as_bytes() <= end.as_bytes(),
+                Bound::Excluded(end) => key.as_bytes() < end.as_bytes(),
                 Bound::Unbounded => true,
             })
-            .map(|(_, record)| &***record)
+            .map(|(_, record)| &**record)
     }
 
     pub fn files(&self) -> &[Arc<DataFile>] {
@@ -222,9 +330,9 @@ impl State {
     pub fn newest(&self, record: Record, source: usize) -> Result<Record> {
         let (mut best, mut best_source) = (record, source);
         if source < self.files.len() {
-            if let Some(recent) = self.recent.get(best.key.as_str()) {
+            if let Some(recent) = self.recent.get(best.key.as_bytes()) {
                 if recent.timestamp >= best.timestamp {
-                    (best, best_source) = (recent.record.clone(), self.files.len());
+                    (best, best_source) = (Record::clone(recent), self.files.len());
                 }
             }
         }
@@ -278,16 +386,19 @@ impl State {
         }
         for item in base.recent.diff(&self.recent) {
             go_on()?;
-            let (DiffItem::Add(key, _)
-            | DiffItem::Remove(key, _)
-            | DiffItem::Update { new: (key, _), .. }) = item;
+            let (DiffItem::Add(_, record)
+            | DiffItem::Remove(_, record)
+            | DiffItem::Update {
+                new: (_, record), ..
+            }) = item;
+            let key = &record.key;
             let before_start = match &start {
-                Bound::Included(start) => **key < **start,
-                Bound::Excluded(start) => **key <= **start,
+                Bound::Included(start) => key < start,
+                Bound::Excluded(start) => key <= start,
                 Bound::Unbounded => false,
             };
             if !before_start && !is_entry(key) {
-                candidates.insert(key.to_string());
+                candidates.insert(key.clone());
             }
         }
         let change = move |key: String| {
@@ -338,46 +449,90 @@ impl State {
     }
 
     fn add(&mut self, records: Vec<Record>, memory: &Memory) {
+        let records = records.into_iter();
+        self.add_held(records.map(|record| NewRecord::new(record, memory)));
+    }
+
+    fn add_held(&mut self, records: impl IntoIterator<Item = NewRecord>) {
         for record in records {
             let (timestamp, size) = (record.timestamp, size(&record));
-            let replaced = self.replace(Arc::new(memory.hold(record)));
+            let replaced = self.replace(record);
             // Earlier versions could log an older record after a newer one. This is rare, so
             // looking first would be slower.
             match replaced.filter(|current| current.timestamp > timestamp) {
-                Some(newer) => drop(self.replace(newer)),
+                Some(newer) => {
+                    drop(self.replace(NewRecord(newer)));
+                }
                 None => self.written = self.written.saturating_add(size),
+            }
+        }
+        if self.replaced > self.memory + MAX_REPLACED {
+            self.regroup();
+        }
+    }
+
+    /// Puts records whose groups are mostly out of use into new ones, so that the old ones can be
+    /// freed. Before each time, at least as much was replaced as this looks at.
+    fn regroup(&mut self) {
+        self.replaced = 0;
+        let group_of = |record: &InMemory| record.group.as_ptr();
+        let mut in_use: HashMap<_, usize> = HashMap::new();
+        for record in self.recent.values().filter(|r| r.group.len() > 1) {
+            *in_use.entry(group_of(record)).or_default() += 1;
+        }
+        let is_sparse = |record: &&InMemory| {
+            let used = in_use.get(&group_of(record));
+            used.is_some_and(|used| used * 2 < record.group.len())
+        };
+        let sparse: Vec<InMemory> = (self.recent.values().filter(is_sparse).cloned()).collect();
+        let Some(memory) = sparse.first().map(|r| r.group[0].memory.clone()) else {
+            return;
+        };
+        let mut grouping = Grouping::default();
+        let mut groups: Vec<Vec<Record>> = Vec::new();
+        for record in &sparse {
+            if grouping.starts_with(record) {
+                groups.push(Vec::new());
+            }
+            let group = groups.last_mut().expect("the first record starts one");
+            group.push(Record::clone(record));
+        }
+        for group in groups {
+            let group = NewGroup::new(group, &memory);
+            for index in 0..group.len() {
+                let NewRecord(record) = group.take(index);
+                let key = record.group[index].key.clone();
+                self.recent.insert(key, record);
             }
         }
     }
 
     /// Returns the recent record that the key had before.
-    fn replace(&mut self, record: Arc<InMemory>) -> Option<Arc<InMemory>> {
+    fn replace(&mut self, record: NewRecord) -> Option<InMemory> {
         self.memory += footprint(&record);
-        self.count += weight(&record);
-        let replaced = self.recent.insert(record.key.as_str().into(), record);
+        let record = record.0;
+        let key = record.group[record.index as usize].key.clone();
+        self.count += weight(&key, &record);
+        self.newest = self.newest.max(record.timestamp);
+        let replaced = self.recent.insert(key.clone(), record);
         if let Some(replaced) = &replaced {
             self.memory -= footprint(replaced);
-            self.count -= weight(replaced);
+            if replaced.group.len() > 1 {
+                self.replaced += footprint(replaced);
+            }
+            self.count -= weight(&key, replaced);
         }
         replaced
     }
 
     pub fn recent_records(&self) -> Vec<&Record> {
-        self.recent.values().map(|found| &found.record).collect()
+        self.recent.values().map(|found| &**found).collect()
     }
 
-    /// Keys whose recent record is not the one it was in the `earlier` state of this branch.
-    pub fn written_since(&self, earlier: &State) -> Vec<String> {
-        earlier
-            .recent
-            .diff(&self.recent)
-            .filter_map(|item| match item {
-                DiffItem::Add(key, _) | DiffItem::Update { new: (key, _), .. } => {
-                    Some(key.to_string())
-                }
-                DiffItem::Remove(..) => None,
-            })
-            .collect()
+    /// The recent records that were written since the `earlier` state of this branch.
+    pub fn written_since(&self, earlier: &State) -> Recent {
+        let changes = earlier.recent.diff(&self.recent);
+        changes.filter_map(added).collect()
     }
 
     /// Whether to move the recent records to a file. A branch waits until it has as many of
@@ -407,11 +562,11 @@ impl State {
             return None;
         }
         let added = earlier.recent.diff(&self.recent).map(|item| match item {
-            DiffItem::Add(_, record) => Some(&record.record),
+            DiffItem::Add(_, record) => Some(&**record),
             DiffItem::Update {
                 old: (_, old),
                 new: (_, new),
-            } => (new.timestamp >= old.timestamp).then_some(&new.record),
+            } => (new.timestamp >= old.timestamp).then_some(&**new),
             DiffItem::Remove(..) => None,
         });
         added.collect()
@@ -430,16 +585,34 @@ impl State {
     /// The state after its recent records were written to `file`, except these, which are newer.
     fn after_flush(&self, files: FileList, file: FileId, recent: Recent) -> State {
         debug_assert_eq!(files.last().map(|file| file.id), Some(file));
+        let (mut written, mut count) = (0, 0);
+        for (key, record) in &recent {
+            written += size(record);
+            count += weight(key, record);
+        }
         State {
             files,
-            memory: recent.values().map(|record| footprint(record)).sum(),
-            count: recent.values().map(|record| weight(record)).sum(),
-            written: recent.values().map(|record| size(record)).sum(),
+            memory: written + recent.len() as u64 * MEMORY_OVERHEAD,
+            count,
+            written,
             inherited: 0,
             last_flush: Some(file),
+            newest: self.newest,
+            replaced: self.replaced,
             indexes: self.indexes.clone(),
             recent,
         }
+    }
+}
+
+/// The record that the newer of two states has instead of what the other one has.
+fn added(item: DiffItem<RecentKey, InMemory>) -> Option<(RecentKey, InMemory)> {
+    match item {
+        DiffItem::Add(key, record)
+        | DiffItem::Update {
+            new: (key, record), ..
+        } => Some((key.clone(), record.clone())),
+        DiffItem::Remove(..) => None,
     }
 }
 
@@ -555,6 +728,10 @@ impl Branches {
         self.hold(&files);
         self.branch_mut(BranchId::MAIN)?.state.files = files;
         Ok(())
+    }
+
+    pub fn memory(&self) -> &Memory {
+        &self.memory
     }
 
     pub fn find(&self, name: &BranchName) -> Result<&Arc<BranchData>> {
@@ -682,6 +859,12 @@ impl Branches {
         }
     }
 
+    /// Does what `apply` does with an `Entry::Write` of these records.
+    pub fn write(&mut self, branch: BranchId, records: Vec<NewRecord>) -> Result<()> {
+        self.branch_mut(branch)?.state.add_held(records);
+        Ok(())
+    }
+
     /// Makes the change that the entry describes. Repeating the log from its start gives
     /// every branch the same state again.
     pub fn apply(&mut self, entry: Entry) -> Result<()> {
@@ -797,11 +980,21 @@ impl Branches {
         let state = &mut self.branch_mut(branch)?.state;
         let recent: Recent = newer
             .iter()
-            .filter_map(|key| state.recent.get_key_value(key.as_str()))
+            .filter_map(|key| state.recent.get_key_value(key.as_bytes()))
             .map(|(key, record)| (key.clone(), record.clone()))
             .collect();
-        let id = file.id;
-        *state = state.after_flush(with_file(&state.files, file), id, recent);
+        *state = state.after_flush(with_file(&state.files, file.clone()), file.id, recent);
+        Ok(())
+    }
+
+    /// Does what `apply` does with an `Entry::FlushOlder` of the keys of these records, which are
+    /// those that the branch has.
+    pub fn flush_older(&mut self, branch: BranchId, file: FileId, newer: Recent) -> Result<()> {
+        self.branch_mut(branch)?;
+        let file = self.new_file(file)?;
+        self.hold(std::slice::from_ref(&file));
+        let state = &mut self.branch_mut(branch)?.state;
+        *state = state.after_flush(with_file(&state.files, file.clone()), file.id, newer);
         Ok(())
     }
 
@@ -833,14 +1026,7 @@ impl Branches {
         if in_state {
             released.push(state.files.clone());
             let own = base.recent.diff(&state.recent);
-            let own = own.filter_map(|item| match item {
-                DiffItem::Add(key, record)
-                | DiffItem::Update {
-                    new: (key, record), ..
-                } => Some((key.clone(), record.clone())),
-                DiffItem::Remove(..) => None,
-            });
-            *state = state.after_flush(files.clone(), file.id, own.collect());
+            *state = state.after_flush(files.clone(), file.id, own.filter_map(added).collect());
         }
         *base = base.after_flush(files.clone(), file.id, Recent::new());
         for old in released {
@@ -1269,13 +1455,13 @@ impl Loader {
                     None => State::default(),
                 };
                 for key in removed {
-                    if let Some(removed) = state.recent.remove(key.as_str()) {
+                    if let Some(removed) = state.recent.remove(key.as_bytes()) {
                         state.memory -= footprint(&removed);
-                        state.count -= weight(&removed);
+                        state.count -= weight(&key.as_str().into(), &removed);
                     }
                 }
                 for record in records {
-                    state.replace(Arc::new(branches.memory.hold(record)));
+                    state.replace(NewRecord::new(record, &branches.memory));
                 }
                 recents.add(id, state)?;
             }
@@ -1399,7 +1585,7 @@ enum Line {
     Recent {
         id: usize,
         from: Option<usize>,
-        records: Vec<Arc<InMemory>>,
+        records: Vec<InMemory>,
         removed: Vec<String>,
     },
 }
@@ -1417,7 +1603,7 @@ impl Line {
                 records,
                 removed,
             } => {
-                let records = records.iter().map(|found| found.record.clone()).collect();
+                let records = records.iter().map(|found| Record::clone(found)).collect();
                 let entry = Entry::Recent {
                     id,
                     from,
@@ -1521,7 +1707,7 @@ impl Saver {
                         | DiffItem::Update {
                             new: (_, record), ..
                         } => records.push(record.clone()),
-                        DiffItem::Remove(key, _) => removed.push(key.to_string()),
+                        DiffItem::Remove(_, record) => removed.push(record.key.clone()),
                     }
                 }
                 self.add_recent(&state.recent, from, records, removed)
@@ -1538,7 +1724,7 @@ impl Saver {
         &mut self,
         recent: &Recent,
         mut from: Option<usize>,
-        records: Vec<Arc<InMemory>>,
+        records: Vec<InMemory>,
         removed: Vec<String>,
     ) -> usize {
         let removed_len: usize = removed.iter().map(|key| key.len() + 3).sum();
@@ -1575,6 +1761,46 @@ mod tests {
     use super::*;
     use crate::datastore::folder::CacheSizes;
     use crate::datastore::table::TableBuilder;
+
+    #[test]
+    fn replaced_records_do_not_stay_in_memory_for_long() {
+        let memory = Memory::default();
+        let mut state = State::default();
+        let mut expected = BTreeMap::new();
+        let mut earlier = None;
+        for i in 1..=2000 {
+            // One that stays, among many that the next write replaces.
+            let mut keys: Vec<String> = (0..MAX_GROUP - 1).map(|k| format!("hot{k}")).collect();
+            keys.insert(i % MAX_GROUP, format!("stays{i}"));
+            let records: Vec<Record> = (keys.into_iter())
+                .map(|key| Record {
+                    key,
+                    value: Some(Value::from(i.to_string())),
+                    timestamp: i as u128,
+                })
+                .collect();
+            expected.extend(records.iter().map(|r| (r.key.clone(), r.clone())));
+            let group = NewGroup::new(records, &memory);
+            state.add_held((0..group.len()).map(|index| group.take(index)));
+            drop(group);
+            if i == 1000 {
+                earlier = Some((state.clone(), expected.clone()));
+            } else if i < 1000 {
+                let most = 4 * state.memory + 2 * MAX_REPLACED;
+                assert!(memory.used() <= most, "{} > {most}", memory.used());
+            }
+        }
+        assert!(state.recent_records().into_iter().eq(expected.values()));
+        let in_use: u64 = expected.values().map(footprint).sum();
+        assert_eq!(state.memory, in_use);
+        let (earlier, had) = earlier.unwrap();
+        assert!(earlier.recent_records().into_iter().eq(had.values()));
+        // Records that were only moved to another group are not new.
+        let new = state.written_since(&earlier);
+        assert_eq!(new.len(), 1000 + MAX_GROUP - 1);
+        drop((state, earlier, new));
+        assert_eq!(memory.used(), 0);
+    }
 
     #[test]
     fn looks_for_files_to_merge_on_both_sides_of_a_merge() {

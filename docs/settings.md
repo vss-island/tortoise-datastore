@@ -31,7 +31,7 @@ TORTOISE_ADDR=127.0.0.1:9000 TORTOISE_DATA_DIR=/tmp/tortoise \
 | --- | --- | --- |
 | `TORTOISE_MAX_REQUESTS` | `1024` | Commands to work on at once. Any more get `BUSY`. |
 | `TORTOISE_VECTOR_MEMORY_MB` | `1024` | How much memory to use for [vectors](vectors.md#speed-and-memory) that were searched, and for the words in their attributes. |
-| `TORTOISE_BLOCK_MEMORY_MB` | `128` | How much memory to use for blocks of data files that were read for single keys, so that reading them again is faster. `0` turns this off. |
+| `TORTOISE_BLOCK_MEMORY_MB` | `128` | How much memory to use for blocks of data files that were read, so that reading them again is faster. Scans use them too, but never push out what single reads keep. `0` turns this off. |
 | `TORTOISE_RECENT_MEMORY_MB` | `256` | Memory for changes that are not in a data file yet, over all branches together. Above it, Tortoise moves some to data files early, so less memory means more and smaller files. Writes only wait at twice as much. The whole server needs more than this, up to about twice as much when it starts. |
 
 ## Live copy

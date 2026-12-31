@@ -83,10 +83,11 @@ pub enum Changed {
 /// The branch that the entry changes, if it does. To be called before the entry takes effect.
 pub fn changed_by(entry: &Entry, branches: &Branches) -> Option<(BranchId, Changed)> {
     match entry {
-        Entry::Write { branch, records } => Some((*branch, changed_keys(records))),
-        Entry::Merge { branch, records } => {
-            Some((branches.by_id(*branch)?.parent, changed_keys(records)))
-        }
+        Entry::Write { branch, records } => Some((*branch, changed_keys(records.iter()))),
+        Entry::Merge { branch, records } => Some((
+            branches.by_id(*branch)?.parent,
+            changed_keys(records.iter()),
+        )),
         Entry::Create { id: branch, .. }
         | Entry::Refresh { branch, .. }
         | Entry::Drop { branch } => Some((*branch, Changed::Everything)),
@@ -94,10 +95,10 @@ pub fn changed_by(entry: &Entry, branches: &Branches) -> Option<(BranchId, Chang
     }
 }
 
-fn changed_keys(records: &[Record]) -> Changed {
+pub fn changed_keys<'a>(records: impl Iterator<Item = &'a Record>) -> Changed {
     let mut bytes = 0;
     let mut keys = Vec::new();
-    for record in records.iter().filter(|record| !is_entry(&record.key)) {
+    for record in records.filter(|record| !is_entry(&record.key)) {
         bytes += record.key.len() + OVERHEAD;
         if bytes > MAX_ENTRY_BYTES {
             return Changed::Everything;

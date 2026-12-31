@@ -2,8 +2,8 @@
 //! block cache of RocksDB.
 //!
 //! Data files never change and branches share them, so a block serves all branches and never gets
-//! out of date. Scans and merges of files leave the cache alone, or a single one would push out
-//! everything that is read often.
+//! out of date. Merges of files leave the cache alone, and scans only use what is there and add what
+//! has room, or a single one would push out everything that is read often.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -124,6 +124,29 @@ impl BlockCache {
         drop(shard);
         drop(dropped);
         Some(block)
+    }
+
+    /// The same for a scan. It changes nothing about what is dropped next, and isn't counted.
+    pub fn peek(&self, id: BlockId) -> Option<Block> {
+        if self.max_generation == 0 {
+            return None;
+        }
+        let shard = self.shard(id).lock().unwrap();
+        let block = shard.recent.blocks.get(&id);
+        block.or_else(|| shard.old.blocks.get(&id)).cloned()
+    }
+
+    /// For a block that a scan had to read. It is only kept if nothing has to make room for it.
+    pub fn offer_if_room(&self, id: BlockId, block: &Block) {
+        if !self.takes(block.len()) {
+            return;
+        }
+        let mut shard = self.shard(id).lock().unwrap();
+        // With the block, so that the recent ones never become old ones for it.
+        let bytes = shard.recent.bytes + shard.old.bytes + block.len() + OVERHEAD;
+        if bytes <= self.max_generation && !shard.has(&id) {
+            shard.recent.insert(id, block.clone());
+        }
     }
 
     /// Whether a block of this size is kept at all.
@@ -258,6 +281,46 @@ mod tests {
             cache.forget(2, 0..blocks);
             assert_eq!(cache.bytes(), 0);
         }
+    }
+
+    #[test]
+    fn scans_change_nothing_for_other_reads() {
+        let cache = BlockCache::new(10_000);
+        for i in 0..100 {
+            cache.offer_if_room((0, i), &block(400));
+            assert!(cache.bytes() <= 5_500);
+        }
+        let kept: Vec<bool> = (0..100).map(|i| cache.peek((0, i)).is_some()).collect();
+        assert!(kept[..10].iter().all(|kept| *kept) && !kept[11..].contains(&true));
+        assert_eq!(cache.hits_and_misses(), (0, 0));
+
+        // What only scans use makes room like everything else.
+        for i in 0..30 {
+            assert!(cache.peek((0, 0)).is_some() || i > 0);
+            insert(&cache, (1, i), 400);
+        }
+        assert!(cache.peek((0, 0)).is_none());
+        let none = BlockCache::new(0);
+        none.offer_if_room((0, 0), &block(0));
+        assert!(none.peek((0, 0)).is_none());
+    }
+
+    #[test]
+    fn scans_push_nothing_out_after_a_table_was_forgotten() {
+        let cache = BlockCache::new(100_000);
+        insert(&cache, (0, 0), 4_900);
+        for i in 0..9 {
+            insert(&cache, (1, i), 4_900);
+        }
+        insert(&cache, (2, 0), 39_900);
+        cache.forget(1, 0..9);
+        assert_eq!(cache.bytes(), 45_000);
+        cache.offer_if_room((3, 0), &block(14_900));
+        assert!(cache.peek((3, 0)).is_none());
+        assert!(cache.peek((0, 0)).is_some());
+        cache.offer_if_room((3, 1), &block(4_900));
+        assert!(cache.peek((3, 1)).is_some());
+        assert!(cache.peek((0, 0)).is_some());
     }
 
     #[test]
