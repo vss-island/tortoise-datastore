@@ -1,0 +1,7 @@
+/// The theme of Tortoise: the tortoise in a burning evening.
+/// What a theme can do: https://github.com/vss-island/kozuki/blob/main/docs/write/theme.md
+namespace theme
+
+pub fn theme() -> look.Theme {
+    look.ember().showing(look.tortoise())
+}

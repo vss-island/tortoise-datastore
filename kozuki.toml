@@ -4,8 +4,7 @@ repo = "https://github.com/vss-island/tortoise-datastore"
 source = "docs"
 out = "target/site"
 base = "/tortoise-datastore/"
-symbol = "tortoise"
-theme = "ember"
+theme = "docs/theme.blood"
 logo = "images/logo.svg"
 
 [[action]]
