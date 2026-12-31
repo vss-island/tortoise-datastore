@@ -10,6 +10,7 @@
 //! is what the branch changed, and a merge compares the parent with the base to find
 //! conflicts.
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::{Bound, Deref};
@@ -155,8 +156,13 @@ impl State {
     }
 
     /// Like `get`, or `None` if that takes long: if it has to read from disk, or the value has more
-    /// than `max_len` bytes.
-    pub fn get_quickly(&self, key: &str, max_len: usize) -> Option<Option<Record>> {
+    /// than `max_len` bytes. See `Table::get_in_memory` for `copies`.
+    pub fn get_quickly(
+        &self,
+        key: &str,
+        max_len: usize,
+        copies: &Cell<usize>,
+    ) -> Option<Option<Record>> {
         let fits = |record: &Record| {
             let value = record.value.as_ref();
             value.is_none_or(|value| value.len() <= max_len)
@@ -165,7 +171,7 @@ impl State {
         if !takes_shortcuts() || !recent.is_none_or(fits) {
             return None;
         }
-        let record = get_from_memory(&self.files, key, recent.cloned())?;
+        let record = get_from_memory(&self.files, key, recent.cloned(), copies)?;
         record.as_ref().is_none_or(fits).then_some(record)
     }
 

@@ -11,6 +11,7 @@
 //! Merging keeps delete markers, because they also hide records in older files. Only a merge
 //! that includes the oldest file of every branch with these files can drop them.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::io::ErrorKind;
@@ -116,13 +117,17 @@ pub fn get_from(
     newest(files, recent, |table| table.get(key))
 }
 
-/// Like `get_from`, or `None` if that has to read from disk.
+/// Like `get_from`, or `None` if that has to read from disk. See `Table::get_in_memory`.
 pub fn get_from_memory(
     files: &[Arc<DataFile>],
     key: &str,
     recent: Option<Record>,
+    copies: &Cell<usize>,
 ) -> Option<Option<Record>> {
-    newest(files, recent, |table| table.get_in_memory(key).ok_or(())).ok()
+    newest(files, recent, |table| {
+        table.get_in_memory(key, copies).ok_or(())
+    })
+    .ok()
 }
 
 fn newest<E>(

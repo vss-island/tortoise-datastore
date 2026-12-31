@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Bound;
 use std::panic::{self, AssertUnwindSafe};
@@ -166,9 +167,16 @@ impl Snapshot {
     }
 
     /// Like `get`, or `None` if that has to read from disk, or the value has more than `max_len`
-    /// bytes. So this takes hardly any time.
-    pub fn get_quickly(&self, key: &str, max_len: usize) -> Option<Option<Record>> {
-        let record = self.data.state.get_quickly(key, max_len)?;
+    /// bytes. So this takes hardly any time. Blocks of data files that only the operating system has
+    /// in memory take a few microseconds each, so `copies` is how many of them may be used, and is
+    /// counted down.
+    pub fn get_quickly(
+        &self,
+        key: &str,
+        max_len: usize,
+        copies: &Cell<usize>,
+    ) -> Option<Option<Record>> {
+        let record = self.data.state.get_quickly(key, max_len, copies)?;
         Some(record.filter(|record| !record.is_deleted()))
     }
 
@@ -2900,7 +2908,7 @@ pub(super) mod tests {
         let engine = open(dir.path()).unwrap();
         let len = |engine: &LsmEngine, key: &str| {
             let snapshot = engine.main().snapshot().unwrap();
-            let record = snapshot.get_quickly(key, 6)?;
+            let record = snapshot.get_quickly(key, 6, &Cell::new(0))?;
             let value = record.and_then(|record| record.value);
             Some(value.map_or(0, |value| value.len()))
         };
@@ -3433,7 +3441,8 @@ pub(super) mod tests {
             for i in 0..60 {
                 let key = format!("k{:02}", i);
                 let record = branch.get(key.clone()).await.unwrap();
-                if let Some(quickly) = branch.snapshot().unwrap().get_quickly(&key, 1000) {
+                let snapshot = branch.snapshot().unwrap();
+                if let Some(quickly) = snapshot.get_quickly(&key, 1000, &Cell::new(100)) {
                     assert_eq!(quickly, record, "{name} {key}");
                 }
                 let found = record.and_then(|record| record.value);

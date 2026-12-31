@@ -20,6 +20,7 @@
 //! Only `meta` is always held in memory. Records are read from disk on demand, and blocks that were
 //! read for a single key stay in memory for a while, see `blocks`.
 
+use std::cell::Cell;
 use std::io::{BufWriter, Write};
 use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ use std::thread;
 use tracing::warn;
 
 use super::blocks::{Block, BlockCache};
-use super::disk::{self as fs, read_exact_at, File};
+use super::disk::{self as fs, read_exact_at, read_if_in_memory, File};
 use super::folder::{OpenFiles, Temporary};
 use super::ids::FileId;
 use super::index::IndexCache;
@@ -56,6 +57,8 @@ const PART_SIZE: u64 = 256 * 1024;
 /// Files with more records than this are deleted on another thread. For hundreds of millions that
 /// takes seconds, and all writes would wait if the thread that saves them was the last to use one.
 const MAX_QUICK_DROP: u64 = 1_000_000;
+/// Unpacking a larger block takes longer than handing the read to another thread.
+const MAX_QUICK_BLOCK: usize = 32 * 1024;
 const FOOTER_SIZE: usize = 24;
 const CRC_SIZE: usize = 4;
 
@@ -847,6 +850,11 @@ impl Table {
         let mut bytes = vec![0; block.len as usize];
         let file = self.open_files.get(self.id, &self.path)?;
         read_exact_at(&file, &mut bytes, block.offset)?;
+        self.unpack(block, bytes)
+    }
+
+    /// Checks a block that was read from the file, and undoes the compression.
+    fn unpack(&self, block: &BlockHandle, mut bytes: Vec<u8>) -> Result<Vec<u8>> {
         let body = checked(&bytes).ok_or_else(|| corrupt(&self.path, "block checksum mismatch"))?;
         let (len, unpacked_len) = (body.len(), block.unpacked_len as usize);
         if unpacked_len == 0 {
@@ -934,14 +942,43 @@ impl Table {
         Ok(value.map(read))
     }
 
-    /// Like `get`, or `None` if that has to read from disk.
-    pub fn get_in_memory(&self, key: &str) -> Option<Option<Record>> {
-        let Some(block) = self.block_with(key) else {
+    /// Like `get`, or `None` if that has to read from disk. Takes one off `copies` for each block
+    /// that only the operating system has in memory, and leaves such blocks alone at 0.
+    pub fn get_in_memory(&self, key: &str, copies: &Cell<usize>) -> Option<Option<Record>> {
+        let Some(index) = self.block_with(key) else {
             return Some(None);
         };
-        let block = self.block_cache().find((self.in_cache, block))?;
+        let id = (self.in_cache, index);
+        let block = match self.block_cache().find(id) {
+            Some(block) => block,
+            None => {
+                copies.set(copies.get().checked_sub(1)?);
+                let block = Block::from(self.copy_block(index)?);
+                self.block_cache().offer(id, &block);
+                block
+            }
+        };
         // `get` reports the error, if there is one.
         self.find_in(&block, key).ok()
+    }
+
+    /// Like `load_block`, or `None` if that has to wait for the disk or the block is large.
+    fn copy_block(&self, index: usize) -> Option<Vec<u8>> {
+        let block = &self.blocks[index];
+        if block.len.max(block.unpacked_len) as usize > MAX_QUICK_BLOCK {
+            return None;
+        }
+        // Opening the file could wait for the disk too.
+        let file = self.open_files.find(self.id)?;
+        if !self.open_files.copies.should_try() {
+            return None;
+        }
+        let mut bytes = vec![0; block.len as usize];
+        if !read_if_in_memory(&file, &mut bytes, block.offset) {
+            self.open_files.copies.missed();
+            return None;
+        }
+        self.unpack(block, bytes).ok()
     }
 
     /// The only block that can hold `key`, or `None` if the file doesn't have it.
@@ -1417,22 +1454,25 @@ mod tests {
         assert_eq!(table.iter_from(Bound::Unbounded).count(), 1000);
         table.check().unwrap();
         assert_eq!(cache.bytes(), 0, "reading everything keeps nothing");
-        assert!(table.get_in_memory("k00000").is_none());
+        assert!(table.get_in_memory("k00000", &Cell::new(0)).is_none());
 
         let before = disk.operations();
         for record in records.iter().chain(&records) {
             assert_eq!(table.get(&record.key).unwrap().as_ref(), Some(record));
-            let in_memory = table.get_in_memory(&record.key);
+            let in_memory = table.get_in_memory(&record.key, &Cell::new(0));
             assert_eq!(in_memory, Some(Some(record.clone())));
         }
         let reads = disk.operations() - before;
         assert_eq!(reads, table.blocks.len());
         // These are not in the file, whether the filter lets them through or not.
         for i in 0..1000 {
-            assert_eq!(table.get_in_memory(&format!("k{i:05}x")), Some(None));
+            assert_eq!(
+                table.get_in_memory(&format!("k{i:05}x"), &Cell::new(0)),
+                Some(None)
+            );
         }
-        assert_eq!(table.get_in_memory("a"), Some(None));
-        assert_eq!(table.get_in_memory("z"), Some(None));
+        assert_eq!(table.get_in_memory("a", &Cell::new(0)), Some(None));
+        assert_eq!(table.get_in_memory("z", &Cell::new(0)), Some(None));
 
         assert!(cache.bytes() > 0);
         drop(table);
@@ -1452,5 +1492,56 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         assert_eq!(bits, "241009c0300a58804211810621");
+    }
+    /// The files were just written, so the system has them in memory.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn copies_blocks_that_the_system_has_in_memory() {
+        let _in_use = SHORTCUTS_IN_USE.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        // Without memory for blocks, each read needs a copy.
+        let folder = Folder::new(dir.path(), 2, CacheSizes::default());
+        let mut records: Vec<Record> = (0..1000)
+            .map(|i| record(format!("k{i:05}"), Some(vec![b'v'; i % 50])))
+            .collect();
+        records.push(record("large".into(), Some(vec![b'v'; MAX_QUICK_BLOCK])));
+        let table = write_table(&folder, FileId::FIRST, &records).unwrap();
+
+        // Some file systems, such as tmpfs, can't tell what is in memory.
+        let file = std::fs::File::open(table.path()).unwrap();
+        let mut byte = 0u8;
+        let part = libc::iovec {
+            iov_base: (&raw mut byte).cast(),
+            iov_len: 1,
+        };
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        // SAFETY: the call writes at most one byte, to `byte`.
+        let read = unsafe { libc::preadv2(fd, &part, 1, 0, libc::RWF_NOWAIT) };
+        let error = std::io::Error::last_os_error().raw_os_error();
+        if read < 0 && error == Some(libc::EOPNOTSUPP) {
+            return;
+        }
+
+        let copies = Cell::new(2);
+        folder.open_files.close(FileId::FIRST);
+        assert!(table.get_in_memory("k00000", &copies).is_none());
+        table.get("k00000").unwrap();
+        copies.set(2);
+        for i in [1, 900] {
+            let found = table.get_in_memory(&records[i].key, &copies);
+            assert_eq!(found, Some(Some(records[i].clone())));
+        }
+        assert_eq!(copies.get(), 0);
+        assert!(table.get_in_memory("k00001", &copies).is_none());
+        copies.set(1);
+        assert!(table.get_in_memory("large", &copies).is_none());
+
+        // A damaged block is left to `get`, which reports the error.
+        let mut bytes = std::fs::read(table.path()).unwrap();
+        bytes[100] ^= 1;
+        std::fs::write(table.path(), bytes).unwrap();
+        copies.set(1);
+        assert!(table.get_in_memory("k00000", &copies).is_none());
+        assert!(table.get("k00000").is_err());
     }
 }
