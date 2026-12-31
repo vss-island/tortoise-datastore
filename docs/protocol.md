@@ -133,6 +133,7 @@ A client can close the connection at any time. The server then stops reads and s
 | Before a token | 4 KiB | The connection ends |
 | Time for a request to arrive | 30 seconds | The connection ends |
 | Work on requests of one connection at once | 16 pieces. Up to 128 reads or writes that arrive together for the same branch count as one. | The server reads no more until one is done |
+| Answers that a client has asked for but not read | 16 MiB, and for more, 256 MiB for all clients together | `BUSY` for reads |
 | `KV.CHANGES` that wait, per connection | 100 | An error for that request |
 | An answer | 64 MiB | A client can close the connection. Nearly all answers are below 10 MiB. |
 

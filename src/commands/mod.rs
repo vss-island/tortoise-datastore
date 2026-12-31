@@ -98,6 +98,9 @@ pub fn find(name: &[u8], commands: &[&'static str]) -> Option<&'static str> {
 pub const MAX_TRANSACTION_BYTES: usize = 128 * 1024 * 1024;
 /// The same for all large commands that are arriving or being answered.
 pub const MAX_ARRIVING_BYTES: usize = 256 * 1024 * 1024;
+/// The same for answers that wait for clients to read them, besides what each client can have
+/// anyway.
+pub const MAX_UNREAD_BYTES: usize = 256 * 1024 * 1024;
 /// Searches that are running or waiting, and the same for comparing branches.
 const MAX_WAITING_PER_CORE: usize = 64;
 
@@ -111,6 +114,7 @@ pub struct Shared {
     /// One permit for each byte, like `arriving`.
     pub transactions: Semaphore,
     pub arriving: Semaphore,
+    pub unread: Semaphore,
     pub searches: Turns,
     pub comparisons: Turns,
     /// For changes. Clients that ask for longer get an answer earlier.

@@ -104,7 +104,7 @@ Worth an alert:
 
 ## Overload
 
-Above `TORTOISE_MAX_REQUESTS`, a command gets a `BUSY` error right away and has no effect, so it is safe to send again. The same happens if the large commands that are arriving at one moment, or the [transactions](redis.md#transactions) that aren't finished, take up too much memory together. `/health` and `/metrics` are still answered.
+Above `TORTOISE_MAX_REQUESTS`, a command gets a `BUSY` error right away and has no effect, so it is safe to send again. The same happens if the large commands that are arriving at one moment, or the [transactions](redis.md#transactions) that aren't finished, take up too much memory together, or the answers that clients have asked for but don't read. `/health` and `/metrics` are still answered.
 
 A client has 30 seconds to send each command, and 10 seconds to send a token after it connects, or is disconnected. Otherwise a connection can stay open and idle. Up to 10,000 clients can be connected, or fewer if the system allows less than 22,000 open files.
 

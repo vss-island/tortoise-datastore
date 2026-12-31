@@ -42,6 +42,13 @@ const MAX_WORK: usize = 16;
 /// The same for commands that wait for changes. These don't count as work.
 const MAX_WAITING: usize = 100;
 
+/// How large the finished answers can be that a client has not read, before they need room that
+/// all clients share. More than any single answer has, so a client that reads one after the other
+/// never depends on what others do.
+const MAX_UNCOUNTED_ANSWERS: usize = 16 * 1024 * 1024;
+/// Smaller answers never need any.
+const MAX_SMALL_ANSWER: usize = 16 * 1024;
+
 /// Label of the metrics for all commands that don't exist.
 const UNKNOWN: &str = "unknown";
 /// The same for several commands in one request.
@@ -56,6 +63,15 @@ struct Label {
     id: u32,
     name: &'static str,
     started: Instant,
+    /// Whether an error can take the place of the answer, because nothing was changed.
+    only_reads: bool,
+}
+
+/// Answers that have not been sent.
+#[derive(Default)]
+struct Unsent<'a> {
+    bytes: usize,
+    room: Vec<SemaphorePermit<'a>>,
 }
 
 /// Requests that are worked on together.
@@ -109,6 +125,8 @@ pub struct Connection<'a, S> {
     reader: Reader,
     input: BytesMut,
     output: Vec<u8>,
+    /// What is in `output`, and finished answers that aren't in it yet.
+    unsent: Unsent<'a>,
     work: FuturesUnordered<Work<'a>>,
     waiting: usize,
     /// Tells work that only reads that nobody will see its answer.
@@ -132,6 +150,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
             reader: Reader::default(),
             input: new.input,
             output: GREETING.to_vec(),
+            unsent: Unsent::default(),
             work: FuturesUnordered::new(),
             waiting: 0,
             left: watch::Sender::new(false),
@@ -320,6 +339,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                 }
             }
             Todo::Read(branch, read) => {
+                label.only_reads = true;
                 let fits = |pending: &Pending| {
                     matches!(pending.batch, Batch::Reads(_)) && pending.fits(&branch)
                 };
@@ -346,6 +366,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                 }
                 self.waiting += usize::from(waited);
                 let only_reads = commands::only_reads(label.name, &task);
+                label.only_reads = only_reads;
                 let (context, name) = (self.context_for(branch), label.name);
                 let work = async move { context.run(name, task).await };
                 self.start_work(label, room, only_reads, waited, work);
@@ -353,6 +374,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
             Todo::Transaction(branch, transaction) => {
                 let context = self.context_for(branch);
                 let only_reads = !transaction.writes();
+                label.only_reads = only_reads;
                 let work = async move {
                     let Some(_place) = context.shared.limits.try_start() else {
                         return Err(busy());
@@ -448,7 +470,12 @@ impl<'a, S: ClientStream> Connection<'a, S> {
         }
     }
 
-    fn finish(&mut self, done: Done<'a>) {
+    fn finish(&mut self, mut done: Done<'a>) {
+        self.unsent.add(&mut done, self.shared);
+        self.put(done);
+    }
+
+    fn put(&mut self, done: Done<'a>) {
         self.waiting -= usize::from(done.waited);
         for (label, reply) in done.answers {
             self.answer(label, &reply);
@@ -473,7 +500,9 @@ impl<'a, S: ClientStream> Connection<'a, S> {
     }
 
     fn send(&mut self, label: Label, reply: &Reply, unchanged: bool) {
-        let Label { id, name, started } = label;
+        let Label {
+            id, name, started, ..
+        } = label;
         self.shared.metrics.record(name, started, reply);
         encode_answer(&mut self.output, id, reply, unchanged);
     }
@@ -601,6 +630,8 @@ impl<'a, S: ClientStream> Connection<'a, S> {
         let wait = self.shared.limits.command_timeout();
         // No more than the work that was in progress, because nothing new is read or started.
         let mut all_done = Vec::new();
+        let sending = std::mem::take(&mut self.unsent);
+        self.unsent.bytes = sending.bytes;
         let sent = {
             let mut send = pin!(send_all(&mut self.stream, &self.output, wait));
             loop {
@@ -609,6 +640,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                     sent = &mut send => break sent,
                     Some(mut done) = self.work.next() => {
                         done.room.clear();
+                        self.unsent.add(&mut done, self.shared);
                         all_done.push(done);
                     }
                 }
@@ -617,8 +649,10 @@ impl<'a, S: ClientStream> Connection<'a, S> {
         self.output.clear();
         // One large answer must not take up room for as long as the client is connected.
         self.output.shrink_to(MAX_UNSENT);
+        self.unsent.bytes -= sending.bytes;
+        drop(sending);
         for done in all_done {
-            self.finish(done);
+            self.put(done);
         }
         sent
     }
@@ -650,12 +684,36 @@ enum Todo {
     Copy(TokenFeed),
 }
 
+impl<'a> Unsent<'a> {
+    /// Finds room for the answers. A client that asks for much and reads nothing could otherwise
+    /// fill up the memory. If there is none, reads are refused after all.
+    fn add(&mut self, done: &mut Done<'a>, shared: &'a Shared) {
+        for (label, reply) in &mut done.answers {
+            let mut bytes = reply.bytes();
+            if bytes > MAX_SMALL_ANSWER && self.bytes + bytes > MAX_UNCOUNTED_ANSWERS {
+                let needed = u32::try_from(bytes).unwrap_or(u32::MAX);
+                match shared.unread.try_acquire_many(needed) {
+                    Ok(room) => self.room.push(room),
+                    Err(_) if label.only_reads => {
+                        *reply = busy().into();
+                        bytes = reply.bytes();
+                    }
+                    // The client has to know that something was changed.
+                    Err(_) => {}
+                }
+            }
+            self.bytes += bytes;
+        }
+    }
+}
+
 impl Label {
     fn new(id: u32, name: &'static str) -> Label {
         Label {
             id,
             name,
             started: Instant::now(),
+            only_reads: false,
         }
     }
 }
@@ -744,6 +802,7 @@ mod tests {
                 backups: None,
                 transactions: Semaphore::new(1000),
                 arriving: Semaphore::new(100_000),
+                unread: Semaphore::new(20_000_000),
                 searches: Turns::new(),
                 comparisons: Turns::new(),
                 longest_wait: LONG,
@@ -821,6 +880,40 @@ mod tests {
         client.write_all(end).await.unwrap();
         assert_eq!(answer(&mut client).await, (1, "ERR".to_string()));
         assert_eq!(server.shared.arriving.available_permits(), 100_000);
+    }
+
+    #[tokio::test]
+    async fn answers_that_nobody_reads_share_a_limited_room() {
+        let mut server = Server::new(None, LONG);
+        let shared = Arc::get_mut(&mut server.shared).unwrap();
+        shared.limits = Limits::with_timeout(100, LONG);
+        shared.arriving = Semaphore::new(10_000_000);
+        let mut client = server.connect().await;
+        let value = "v".repeat(4_000_000);
+        assert_eq!(call(&mut client, &["SET", "a", &value]).await, "OK");
+        // Not together, or the later reads would wait until the first answer is sent.
+        let mut sent = Vec::new();
+        for id in 1..=16 {
+            let get: [&[&str]; 2] = [&["GET", "a"], &["GET", "a"]];
+            encode_request(&mut sent, id, "", &get);
+        }
+        client.write_all(&sent).await.unwrap();
+        // Two of them need no room, and two more fit into it.
+        while server.shared.unread.available_permits() > 5_000_000 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(SHORT).await;
+        // Others that read their answers aren't affected.
+        let mut other = server.connect().await;
+        assert_eq!(call(&mut other, &["GET", "a"]).await.len(), value.len());
+
+        let mut refused = 0;
+        for _ in 0..16 {
+            refused += usize::from(answer(&mut client).await.1 == "BUSY");
+        }
+        assert!((8..=13).contains(&refused), "{refused} were refused");
+        assert_eq!(call(&mut client, &["PING"]).await, "PONG");
+        assert_eq!(server.shared.unread.available_permits(), 20_000_000);
     }
 
     #[tokio::test]

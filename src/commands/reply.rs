@@ -30,6 +30,27 @@ pub enum Reply {
     Failure(Failure),
 }
 
+impl Reply {
+    /// Roughly what it takes up in memory.
+    pub fn bytes(&self) -> usize {
+        let named = |fields: &[(&'static str, Reply)]| -> usize {
+            fields.iter().map(|(_, field)| field.bytes()).sum()
+        };
+        let content = match self {
+            Reply::Text(text) => text.len(),
+            Reply::Bytes(bytes) => bytes.len(),
+            Reply::List(items) => items.iter().map(Reply::bytes).sum(),
+            Reply::Map(fields) | Reply::Record(fields) => named(fields),
+            Reply::Found(found) => {
+                let bytes = |(name, details): &(String, Vec<_>)| name.len() + named(details);
+                found.iter().map(bytes).sum()
+            }
+            _ => 0,
+        };
+        size_of::<Reply>() + content
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Failure {
     /// The first word of the answer, by which clients tell failures apart.

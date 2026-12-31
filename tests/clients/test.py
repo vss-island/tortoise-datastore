@@ -1,6 +1,7 @@
 # Run by tests/clients.rs, which sets URL and TOKEN.
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import tortoise_client
@@ -81,6 +82,17 @@ kept = tortoise_client.connect(f"tortoise://127.0.0.1:{listener.getsockname()[1]
 kept.close()
 thread.join()
 assert answers == ["closed"]
+
+# Also while another thread waits for an answer.
+store = tortoise_client.connect(URL, TOKEN)
+position = store.call("KV.CHANGES")["position"]
+with ThreadPoolExecutor(1) as threads:
+    waiting = threads.submit(store.call, "KV.CHANGES", "SINCE", position, "WAIT", 60000)
+    time.sleep(0.2)
+    start = time.monotonic()
+    store.close()
+    assert isinstance(waiting.exception(), (OSError, ValueError)), waiting
+    assert time.monotonic() - start < 10
 
 with tortoise_client.connect(URL + "/try", TOKEN, text=True, timeout=0.2) as store:
     assert store.call("GET", "k7") == "7"
