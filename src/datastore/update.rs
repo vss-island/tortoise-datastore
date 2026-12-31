@@ -96,6 +96,14 @@ impl Edit {
         }
     }
 
+    /// Of the key and the value, in bytes.
+    pub(super) fn size(&self) -> usize {
+        match self {
+            Edit::Set(key, value) => key.as_str().len() + value.len(),
+            Edit::Delete(key) => key.len(),
+        }
+    }
+
     /// The key and its new value, or `None` if it is deleted.
     pub(super) fn into_parts(self) -> (String, Option<Value>) {
         match self {

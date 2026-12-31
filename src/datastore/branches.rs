@@ -144,6 +144,9 @@ impl NewGroup {
 const MAX_GROUP: usize = 64;
 /// A single record that is still in use keeps no more than this many bytes of others in memory.
 const MAX_GROUP_BYTES: u64 = 4096;
+/// A branch looks for groups that are mostly out of use once this much more than what is in use was
+/// replaced.
+const MAX_REPLACED: u64 = 8192;
 
 /// Decides where groups end.
 #[derive(Default)]
@@ -220,6 +223,8 @@ pub struct State {
     last_flush: Option<FileId>,
     /// No recent record has a higher timestamp.
     newest: u128,
+    /// How much memory replaced records may still take up, because others of their groups are in use.
+    replaced: u64,
     /// Always up to date with the records, see `stored_index`.
     indexes: Arc<Vec<StoredIndex>>,
 }
@@ -461,6 +466,45 @@ impl State {
                 None => self.written = self.written.saturating_add(size),
             }
         }
+        if self.replaced > self.memory + MAX_REPLACED {
+            self.regroup();
+        }
+    }
+
+    /// Puts records whose groups are mostly out of use into new ones, so that the old ones can be
+    /// freed. Before each time, at least as much was replaced as this looks at.
+    fn regroup(&mut self) {
+        self.replaced = 0;
+        let group_of = |record: &InMemory| record.group.as_ptr();
+        let mut in_use: HashMap<_, usize> = HashMap::new();
+        for record in self.recent.values().filter(|r| r.group.len() > 1) {
+            *in_use.entry(group_of(record)).or_default() += 1;
+        }
+        let is_sparse = |record: &&InMemory| {
+            let used = in_use.get(&group_of(record));
+            used.is_some_and(|used| used * 2 < record.group.len())
+        };
+        let sparse: Vec<InMemory> = (self.recent.values().filter(is_sparse).cloned()).collect();
+        let Some(memory) = sparse.first().map(|r| r.group[0].memory.clone()) else {
+            return;
+        };
+        let mut grouping = Grouping::default();
+        let mut groups: Vec<Vec<Record>> = Vec::new();
+        for record in &sparse {
+            if grouping.starts_with(record) {
+                groups.push(Vec::new());
+            }
+            let group = groups.last_mut().expect("the first record starts one");
+            group.push(Record::clone(record));
+        }
+        for group in groups {
+            let group = NewGroup::new(group, &memory);
+            for index in 0..group.len() {
+                let NewRecord(record) = group.take(index);
+                let key = record.group[index].key.clone();
+                self.recent.insert(key, record);
+            }
+        }
     }
 
     /// Returns the recent record that the key had before.
@@ -473,6 +517,9 @@ impl State {
         let replaced = self.recent.insert(key.clone(), record);
         if let Some(replaced) = &replaced {
             self.memory -= footprint(replaced);
+            if replaced.group.len() > 1 {
+                self.replaced += footprint(replaced);
+            }
             self.count -= weight(&key, replaced);
         }
         replaced
@@ -551,6 +598,7 @@ impl State {
             inherited: 0,
             last_flush: Some(file),
             newest: self.newest,
+            replaced: self.replaced,
             indexes: self.indexes.clone(),
             recent,
         }
@@ -1713,6 +1761,46 @@ mod tests {
     use super::*;
     use crate::datastore::folder::CacheSizes;
     use crate::datastore::table::TableBuilder;
+
+    #[test]
+    fn replaced_records_do_not_stay_in_memory_for_long() {
+        let memory = Memory::default();
+        let mut state = State::default();
+        let mut expected = BTreeMap::new();
+        let mut earlier = None;
+        for i in 1..=2000 {
+            // One that stays, among many that the next write replaces.
+            let mut keys: Vec<String> = (0..MAX_GROUP - 1).map(|k| format!("hot{k}")).collect();
+            keys.insert(i % MAX_GROUP, format!("stays{i}"));
+            let records: Vec<Record> = (keys.into_iter())
+                .map(|key| Record {
+                    key,
+                    value: Some(Value::from(i.to_string())),
+                    timestamp: i as u128,
+                })
+                .collect();
+            expected.extend(records.iter().map(|r| (r.key.clone(), r.clone())));
+            let group = NewGroup::new(records, &memory);
+            state.add_held((0..group.len()).map(|index| group.take(index)));
+            drop(group);
+            if i == 1000 {
+                earlier = Some((state.clone(), expected.clone()));
+            } else if i < 1000 {
+                let most = 4 * state.memory + 2 * MAX_REPLACED;
+                assert!(memory.used() <= most, "{} > {most}", memory.used());
+            }
+        }
+        assert!(state.recent_records().into_iter().eq(expected.values()));
+        let in_use: u64 = expected.values().map(footprint).sum();
+        assert_eq!(state.memory, in_use);
+        let (earlier, had) = earlier.unwrap();
+        assert!(earlier.recent_records().into_iter().eq(had.values()));
+        // Records that were only moved to another group are not new.
+        let new = state.written_since(&earlier);
+        assert_eq!(new.len(), 1000 + MAX_GROUP - 1);
+        drop((state, earlier, new));
+        assert_eq!(memory.used(), 0);
+    }
 
     #[test]
     fn looks_for_files_to_merge_on_both_sides_of_a_merge() {

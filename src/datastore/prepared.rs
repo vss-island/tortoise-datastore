@@ -6,37 +6,67 @@
 
 use std::io::Write;
 
-use super::branches::{Grouping, Memory, NewGroup};
+use super::branches::{size, Grouping, Memory, NewGroup};
 use super::ids::BranchId;
-use super::update::{Expected, KeyVersion, Update};
+use super::update::{Edit, Expected, KeyVersion, Update};
 use super::Record;
 use crate::Result;
 
+/// The most that the keys and values of a small update take up, in bytes.
+/// Less in tests, so that they try both ways.
+const MAX_UNPREPARED: usize = if cfg!(any(test, fuzzing)) {
+    40
+} else {
+    16 * 1024
+};
+
 pub struct Prepared {
     pub conditions: Vec<(String, Expected)>,
-    /// The new records with the timestamp 0, in the order of the changes.
+    pub changes: Changes,
+}
+
+pub enum Changes {
+    /// For a small update, preparing more takes longer than it saves. The thread that makes the
+    /// changes would have to free it, which takes long for memory from another thread. And if a
+    /// client sends many small updates at once, they would arrive one by one, and fewer of them
+    /// would share a sync of the log.
+    Few(Vec<Edit>),
+    Many(NewRecords),
+}
+
+/// In the order of the changes, and with the timestamp 0.
+pub struct NewRecords {
     pub groups: Vec<NewGroup>,
+    pub json: Json,
     /// What each key has once its record is written. Without the right timestamps too.
     pub versions: Vec<KeyVersion>,
-    pub json: Json,
 }
 
 /// All records of an update, one after the other, each up to its timestamp.
 pub struct Json {
     bytes: Vec<u8>,
-    /// Where each ends, except for the last.
+    /// Where each ends.
     ends: Vec<usize>,
 }
 
 impl Prepared {
     pub fn new(update: Update, memory: &Memory) -> Result<Prepared> {
         let (conditions, edits) = update.into_parts();
-        let count = edits.len();
-        let (mut bytes, mut ends) = (Vec::with_capacity(256), Vec::new());
-        let mut versions = Vec::with_capacity(count);
-        let mut groups = Vec::with_capacity(1);
-        let mut records = Vec::new();
-        let mut grouping = Grouping::default();
+        let changes = match edits.iter().map(Edit::size).sum::<usize>() > MAX_UNPREPARED {
+            true => Changes::Many(NewRecords::new(edits, memory)?),
+            false => Changes::Few(edits),
+        };
+        Ok(Prepared {
+            conditions,
+            changes,
+        })
+    }
+}
+
+impl NewRecords {
+    fn new(edits: Vec<Edit>, memory: &Memory) -> Result<NewRecords> {
+        let mut versions = Vec::with_capacity(edits.len());
+        let mut records = Vec::with_capacity(edits.len());
         for edit in edits {
             let (key, value) = edit.into_parts();
             let record = Record {
@@ -44,36 +74,52 @@ impl Prepared {
                 value,
                 timestamp: 0,
             };
+            versions.push(KeyVersion {
+                key: record.key.clone(),
+                version: record.version(),
+            });
+            records.push(record);
+        }
+        Ok(NewRecords {
+            json: Json::new(&records)?,
+            groups: in_groups(records, memory),
+            versions,
+        })
+    }
+}
+
+impl Json {
+    fn new(records: &[Record]) -> Result<Json> {
+        let len: u64 = records.iter().map(|record| size(record) + 40).sum();
+        let mut bytes = Vec::with_capacity(len as usize);
+        let mut ends = Vec::with_capacity(records.len());
+        for record in records {
             bytes.extend_from_slice(b"{\"key\":");
             serde_json::to_writer(&mut bytes, &record.key)?;
             bytes.extend_from_slice(b",\"value\":");
             serde_json::to_writer(&mut bytes, &record.value)?;
             bytes.extend_from_slice(b",\"timestamp\":");
-            versions.push(KeyVersion {
-                key: record.key.clone(),
-                version: record.version(),
-            });
-            if count == 1 {
-                groups.push(NewGroup::new([record], memory));
-                break;
-            }
             ends.push(bytes.len());
-            if grouping.starts_with(&record) && !records.is_empty() {
-                groups.push(NewGroup::new(records.drain(..), memory));
-            }
-            records.push(record);
         }
-        if !records.is_empty() {
-            groups.push(NewGroup::new(records, memory));
-        }
-        ends.pop();
-        Ok(Prepared {
-            conditions,
-            groups,
-            versions,
-            json: Json { bytes, ends },
-        })
+        Ok(Json { bytes, ends })
     }
+}
+
+/// Puts records that are next to each other into the same groups.
+pub fn in_groups(records: Vec<Record>, memory: &Memory) -> Vec<NewGroup> {
+    let mut groups = Vec::new();
+    let mut group = Vec::new();
+    let mut grouping = Grouping::default();
+    for record in records {
+        if grouping.starts_with(&record) && !group.is_empty() {
+            groups.push(NewGroup::new(group.drain(..), memory));
+        }
+        group.push(record);
+    }
+    if !group.is_empty() {
+        groups.push(NewGroup::new(group, memory));
+    }
+    groups
 }
 
 /// Adds the line for a write to a branch to those of a batch. It is the same as that of an
@@ -106,9 +152,9 @@ impl WriteLine<'_> {
     /// Adds the record that has this number in the update.
     pub fn add(&mut self, json: &Json, index: usize, timestamp: u128) -> Result<()> {
         let start = index.checked_sub(1).map_or(0, |before| json.ends[before]);
-        let end = json.ends.get(index).copied().unwrap_or(json.bytes.len());
         self.separate();
-        self.lines.extend_from_slice(&json.bytes[start..end]);
+        self.lines
+            .extend_from_slice(&json.bytes[start..json.ends[index]]);
         write!(self.lines, "{timestamp}}}")?;
         Ok(())
     }
@@ -138,7 +184,7 @@ impl Drop for WriteLine<'_> {
 mod tests {
     use super::*;
     use crate::datastore::wal::{add_line, Entry};
-    use crate::datastore::{Edit, Value};
+    use crate::datastore::Value;
 
     #[test]
     fn the_line_is_that_of_the_entry() {
@@ -154,25 +200,19 @@ mod tests {
             value: values[i].clone(),
             timestamp,
         };
-        let edit = |i: usize| {
-            let Record { key, value, .. } = record(i, 0);
-            match value {
-                Some(value) => Edit::Set(key.try_into().unwrap(), value),
-                None => Edit::Delete(key),
-            }
-        };
         let times = [1, 1_798_000_000_000, 0, u128::MAX, 2];
         for count in [1, values.len()] {
-            let update = Update::new(Vec::new(), (0..count).map(edit).collect()).unwrap();
-            let update = Prepared::new(update, &Memory::default()).unwrap();
-            let grouped = (update.groups.iter()).flat_map(|g| (0..g.len()).map(|i| g.get(i)));
+            let records: Vec<Record> = (0..count).map(|i| record(i, 0)).collect();
+            let json = Json::new(&records).unwrap();
+            let groups = in_groups(records, &Memory::default());
+            let grouped = (groups.iter()).flat_map(|g| (0..g.len()).map(|i| g.get(i)));
             assert!(grouped.cloned().eq((0..count).map(|i| record(i, 0))));
             for skipped in 0..=count {
                 let mut lines = b"before\n".to_vec();
                 let mut line = WriteLine::new(BranchId::MAIN, &mut lines).unwrap();
                 let mut records = Vec::new();
                 for i in (0..count).filter(|i| *i != skipped) {
-                    line.add(&update.json, i, times[i]).unwrap();
+                    line.add(&json, i, times[i]).unwrap();
                     records.push(record(i, times[i]));
                 }
                 records.push(record(0, 7));
@@ -194,10 +234,14 @@ mod tests {
         let mut lines = b"before\n".to_vec();
         WriteLine::new(BranchId::MAIN, &mut lines).unwrap().finish();
         assert_eq!(lines, b"before\n");
-        let update = Update::single(Edit::Delete("k".into()), None);
-        let update = Prepared::new(update, &Memory::default()).unwrap();
+        let record = Record {
+            key: "k".to_string(),
+            value: None,
+            timestamp: 0,
+        };
+        let json = Json::new(&[record]).unwrap();
         let mut line = WriteLine::new(BranchId::MAIN, &mut lines).unwrap();
-        line.add(&update.json, 0, 1).unwrap();
+        line.add(&json, 0, 1).unwrap();
         drop(line);
         assert_eq!(lines, b"before\n");
     }

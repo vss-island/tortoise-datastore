@@ -27,7 +27,7 @@ use super::merge::{preview, MergePlan};
 use super::metrics::EngineMetrics;
 use super::name::BranchName;
 use super::page::{first_page, key_range, Page, PageLimit};
-use super::prepared::{Prepared, WriteLine};
+use super::prepared::{in_groups, Changes, NewRecords, Prepared, WriteLine};
 use super::stored_index::{self, is_entry, Indexed, Stage, StoredIndex, MAX_INDEXES};
 use super::table::Table;
 use super::tables::{
@@ -2458,48 +2458,81 @@ fn apply_update(batch: &mut Batch, branch: &BranchName, mut update: Prepared) ->
         return Ok(Updated::Refused(refused));
     }
 
-    let Prepared {
-        groups,
-        mut versions,
-        json,
-        ..
-    } = update;
-    let mut records = Vec::with_capacity(versions.len());
+    let mut records = Vec::new();
     let mut replaced = Vec::new();
     let mut line = WriteLine::new(branch.id, &mut batch.lines)?;
     let now = now();
     let has_indexes = !branch.state.indexes().is_empty();
     let is_after_files = !has_indexes && branch.state.files_end_before(now);
     let is_after_all = is_after_files && branch.state.recent_ends_before(now);
-    let mut index = 0;
-    for mut group in groups {
-        let first = index;
-        for i in 0..group.len() {
-            // A new value has to be newer than what is there, whatever that is. If all files are
-            // older, there is no need to look for the key in them, which can take long in a large
-            // store. The same goes for the recent records.
-            let record = group.get(i);
-            let deletes = record.is_deleted();
-            let current = match deletes {
-                false if is_after_all => None,
-                false if is_after_files => branch.state.get_recent(&record.key),
-                _ => branch.state.get(&record.key)?,
-            };
-            if let Some(timestamp) = timestamp_after(now, current.as_ref(), deletes) {
-                line.add(&json, index, timestamp)?;
-                group.set_timestamp(i, timestamp);
-                let version = &mut versions[index].version;
-                *version = version.map(|version| version.at(timestamp));
-                if has_indexes {
-                    replaced.push(current);
-                }
-            }
-            index += 1;
+    // When a new record is from, or `None` if it changes nothing.
+    let mut date = |key: &str, deletes: bool| -> Result<Option<u128>> {
+        // A new value has to be newer than what is there, whatever that is. If all files are
+        // older, there is no need to look for the key in them, which can take long in a large
+        // store. The same goes for the recent records.
+        let current = match deletes {
+            false if is_after_all => None,
+            false if is_after_files => branch.state.get_recent(key),
+            _ => branch.state.get(key)?,
+        };
+        let timestamp = timestamp_after(now, current.as_ref(), deletes);
+        if has_indexes && timestamp.is_some() {
+            replaced.push(current);
         }
-        // Each that was written has a timestamp now, and no clock is at 0.
-        let written = (0..index - first).filter(|i| group.get(*i).timestamp > 0);
-        records.extend(written.map(|i| group.take(i)));
-    }
+        Ok(timestamp)
+    };
+    let versions = match update.changes {
+        Changes::Few(edits) => {
+            let mut versions = Vec::with_capacity(edits.len());
+            let mut written = Vec::with_capacity(edits.len());
+            for edit in edits {
+                let (key, value) = edit.into_parts();
+                let Some(timestamp) = date(&key, value.is_none())? else {
+                    versions.push(KeyVersion { key, version: None });
+                    continue;
+                };
+                let record = Record {
+                    key,
+                    value,
+                    timestamp,
+                };
+                versions.push(KeyVersion {
+                    key: record.key.clone(),
+                    version: record.version(),
+                });
+                line.add_record(&record)?;
+                written.push(record);
+            }
+            for group in in_groups(written, batch.branches.memory()) {
+                records.extend((0..group.len()).map(|i| group.take(i)));
+            }
+            versions
+        }
+        Changes::Many(NewRecords {
+            groups,
+            json,
+            mut versions,
+        }) => {
+            records.reserve_exact(versions.len());
+            let mut index = 0;
+            for mut group in groups {
+                for i in 0..group.len() {
+                    let record = group.get(i);
+                    if let Some(timestamp) = date(&record.key, record.is_deleted())? {
+                        line.add(&json, index, timestamp)?;
+                        group.set_timestamp(i, timestamp);
+                        let version = &mut versions[index].version;
+                        *version = version.map(|version| version.at(timestamp));
+                    }
+                    index += 1;
+                }
+                // Each that was written has a timestamp now, and no clock is at 0.
+                let written = (0..group.len()).filter(|i| group.get(*i).timestamp > 0);
+                records.extend(written.map(|i| group.take(i)));
+            }
+            versions
+        }
+    };
     let written = records.len();
     if written == 0 {
         return Ok(Updated::Done { versions, written });
