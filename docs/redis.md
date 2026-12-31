@@ -41,7 +41,7 @@ print(store.execute_command("KV.GET", "user:1"))
 
 - Where that page has named fields, these clients get a list with the values alone, in the same order. So a page of `KV.SCAN` is `[next, [[key, value, version], ...]]`, and a merge is `['MERGED', 2]`.
 - `BACKUP.CREATE`, `TOKEN.CREATE`, `TOKEN.LIST` and `VINFO` do have names, as a map, or in version 2 as a list of names and values in turn.
-- `VSIM` and `VEC.SEARCH` answer as in Redis: a list of the elements. If you asked for scores or attributes, they are behind each element in version 2, and version 3 has a map from each element to them.
+- `VSIM` and `VEC.SEARCH` answer as in Redis: a list of the elements. If you asked for scores or attributes, they are behind each element in version 2, and version 3 has a map from each element to them. If nothing was found, it is always an empty list.
 - True and false are 1 and 0 in version 2, and booleans in version 3.
 
 ## Commands for these clients only
@@ -60,7 +60,7 @@ print(store.execute_command("KV.GET", "user:1"))
 
 ### Transactions
 
-`MULTI` can have the commands for [keys](commands.md#keys) and [vectors](vectors.md). Some that read [only work in one that writes nothing](commands.md#several-commands-together). If any command in a transaction is refused, none of them runs. A watched key that didn't exist, and was made and deleted again, counts as unchanged.
+`MULTI` can have [the same commands](commands.md#several-commands-together) as one request of Tortoise's own protocol, and some of them only if none writes. So `KV.SET`, `KV.DEL` and `KV.UPDATE` are refused. If any command in a transaction is refused, none of them runs. A watched key that didn't exist, and was made and deleted again, counts as unchanged.
 
 `MULTI` and `WATCH` prevent the same problems as [safe updates](safe-updates.md), and many clients have helpers for them. `KV.UPDATE` needs only one step, and doesn't depend on the connection.
 

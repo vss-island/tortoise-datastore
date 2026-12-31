@@ -21,7 +21,9 @@ use tokio::time::{sleep, timeout};
 use tokio_openssl::SslStream;
 use tracing::{debug, error, warn};
 
-use crate::commands::{Shared, Turns, MAX_ARRIVING_BYTES, MAX_TRANSACTION_BYTES, MAX_WAIT};
+use crate::commands::{
+    Shared, Turns, MAX_ARRIVING_BYTES, MAX_TRANSACTION_BYTES, MAX_UNREAD_BYTES, MAX_WAIT,
+};
 use crate::limits::TOKEN_TIMEOUT;
 use crate::metrics::InProgress;
 use crate::{native, resp, AccessControl, BackupFolder, Limits, LsmEngine};
@@ -93,6 +95,7 @@ impl Server {
             backups: store.backups,
             transactions: Semaphore::new(MAX_TRANSACTION_BYTES),
             arriving: Semaphore::new(MAX_ARRIVING_BYTES),
+            unread: Semaphore::new(MAX_UNREAD_BYTES),
             searches: Turns::new(),
             comparisons: Turns::new(),
             longest_wait: MAX_WAIT,
@@ -253,6 +256,7 @@ pub async fn converse(engine: LsmEngine, input: Vec<u8>) -> Vec<u8> {
         backups: None,
         transactions: Semaphore::new(MAX_TRANSACTION_BYTES),
         arriving: Semaphore::new(MAX_ARRIVING_BYTES),
+        unread: Semaphore::new(MAX_UNREAD_BYTES),
         searches: Turns::new(),
         comparisons: Turns::new(),
         // The stream of a fuzzer doesn't tell that the client has left.

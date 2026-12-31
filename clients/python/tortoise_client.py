@@ -224,12 +224,17 @@ class _Connection:
         raise ConnectionError("the server sent something that is not an answer")
 
     def close(self):
-        if self._socket is not None:
-            # The socket stays open as long as the file is.
-            if self._file is not None:
-                self._file.close()
-            self._socket.close()
-            self._socket = None
+        connection, self._socket = self._socket, None
+        if connection is None:
+            return
+        try:
+            # Ends the wait of another thread for an answer. Closing the file would wait for that.
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        if self._file is not None:
+            self._file.close()
+        connection.close()
 
 
 def _bytes(body, at):

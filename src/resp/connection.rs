@@ -377,6 +377,7 @@ mod tests {
                 backups: None,
                 transactions: Semaphore::new(1000),
                 arriving: Semaphore::new(100_000),
+                unread: Semaphore::new(0),
                 searches: crate::commands::Turns::new(),
                 comparisons: crate::commands::Turns::new(),
                 longest_wait: LONG,
