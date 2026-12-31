@@ -142,10 +142,10 @@ impl BlockCache {
             return;
         }
         let mut shard = self.shard(id).lock().unwrap();
-        if shard.has_room(self.max_generation) && !shard.has(&id) {
-            let dropped = shard.insert(id, block.clone(), self.max_generation);
-            drop(shard);
-            drop(dropped);
+        // With the block, so that the recent ones never become old ones for it.
+        let bytes = shard.recent.bytes + shard.old.bytes + block.len() + OVERHEAD;
+        if bytes <= self.max_generation && !shard.has(&id) {
+            shard.recent.insert(id, block.clone());
         }
     }
 
@@ -303,6 +303,24 @@ mod tests {
         let none = BlockCache::new(0);
         none.offer_if_room((0, 0), &block(0));
         assert!(none.peek((0, 0)).is_none());
+    }
+
+    #[test]
+    fn scans_push_nothing_out_after_a_table_was_forgotten() {
+        let cache = BlockCache::new(100_000);
+        insert(&cache, (0, 0), 4_900);
+        for i in 0..9 {
+            insert(&cache, (1, i), 4_900);
+        }
+        insert(&cache, (2, 0), 39_900);
+        cache.forget(1, 0..9);
+        assert_eq!(cache.bytes(), 45_000);
+        cache.offer_if_room((3, 0), &block(14_900));
+        assert!(cache.peek((3, 0)).is_none());
+        assert!(cache.peek((0, 0)).is_some());
+        cache.offer_if_room((3, 1), &block(4_900));
+        assert!(cache.peek((3, 1)).is_some());
+        assert!(cache.peek((0, 0)).is_some());
     }
 
     #[test]
