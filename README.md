@@ -16,7 +16,7 @@ You need [Rust](https://rustup.rs) 1.89 or newer and the OpenSSL development fil
 - Debian or Ubuntu: `sudo apt install build-essential pkg-config libssl-dev`
 - macOS: `brew install openssl@3 pkg-config`
 
-Then, from a clone of this repository:
+Then, from a clone of [the repository](https://github.com/vss-island/tortoise-datastore):
 
 ```sh
 cargo run --release --bin server
@@ -61,6 +61,8 @@ For other languages, use [a Redis client](docs/redis.md), or [write a client](do
 Next, [let two agents work on the same data](docs/walkthrough.md). It shows most of what branches can do.
 
 ## Documentation
+
+These pages are also a [website](https://vss-island.github.io/tortoise-datastore/) with a search.
 
 **Use it**
 

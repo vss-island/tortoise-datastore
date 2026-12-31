@@ -1,0 +1,4 @@
+/* The pages have wide tables, which the default layout cuts off. */
+:root { --content-max-width: 960px; }
+.content table { margin-inline: 0; }
+.content table th, .content table td { padding: 5px 10px; text-align: start; vertical-align: top; }
