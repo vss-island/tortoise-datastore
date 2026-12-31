@@ -258,6 +258,7 @@ impl<'a, S: ClientStream> Connection<'a, S> {
                 Ok(Some(Frame::Request(request))) => request,
                 Ok(Some(Frame::Skipped(id, reason))) => {
                     self.reserved = None;
+                    self.request_since = None;
                     let failure = match reason {
                         Reason::TooLarge => Failure::new(format!(
                             "The request is too large. The most is {MAX_COMMAND_BYTES} bytes"
@@ -820,6 +821,23 @@ mod tests {
         client.write_all(end).await.unwrap();
         assert_eq!(answer(&mut client).await, (1, "ERR".to_string()));
         assert_eq!(server.shared.arriving.available_permits(), 100_000);
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_takes_no_time_from_the_next() {
+        let wait = Duration::from_secs(2);
+        let server = Server::new(None, wait);
+        let mut client = server.connect().await;
+        let mut sent = request(1, &["GET"; 10_000]);
+        let next = sent.len() + 5;
+        sent.extend(request(2, &["PING"]));
+        client.write_all(&sent[..100]).await.unwrap();
+        tokio::time::sleep(wait * 6 / 10).await;
+        client.write_all(&sent[100..next]).await.unwrap();
+        assert_eq!(answer(&mut client).await, (1, "ERR".to_string()));
+        tokio::time::sleep(wait * 6 / 10).await;
+        client.write_all(&sent[next..]).await.unwrap();
+        assert_eq!(answer(&mut client).await, (2, "PONG".to_string()));
     }
 
     /// However many of them there are, they share one place.
