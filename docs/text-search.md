@@ -48,7 +48,9 @@ Filters and branches work as in [vector search](vectors.md). With a filter, only
 | Search | Score |
 | --- | --- |
 | Words alone | [BM25](https://en.wikipedia.org/wiki/Okapi_BM25): rare words count more than frequent ones, and a word counts more in a short text. Above 0, and higher is better. |
-| Both together | Each search ranks the elements by itself, and an element gets 1 / (60 + rank) points from each. So those that both find come first. This is called reciprocal rank fusion. From each search, the best 100 count, or four times `COUNT` if that is more. |
+| Both together | Each search ranks the elements by itself, and an element gets $1 / (60 + \text{rank})$ points from each. So those that both find come first. This is called reciprocal rank fusion. From each search, the best 100 count, or four times `COUNT` if that is more. |
+
+$$\text{RRF}(d) = \sum_{r \in \{\text{vec},\,\text{text}\}} \frac{1}{60 + \text{rank}_r(d)}$$
 
 ## Speed and memory
 

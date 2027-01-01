@@ -50,3 +50,6 @@ The answer to a write comes once the change is on disk. If the server is killed 
 Under the hood, Tortoise is a log-structured merge tree: it first appends changes to a log, then writes them to sorted files, and merges these in the background. [Storage format](format.md) describes the files.
 
 One server does all of this. A second one can [keep a live copy](live-copy.md) that answers reads and takes over if you tell it to. Data isn't spread over several servers.
+
+> [!NOTE]
+> Ready for the internals? Read the [Architecture overview](architecture.md) for system topology, `imbl::OrdMap` branching, WAL/SSTable framing, RaBitQ 4-bit vector search, and protocol multiplexing.

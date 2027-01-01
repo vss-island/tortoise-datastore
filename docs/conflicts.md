@@ -121,3 +121,6 @@ while True:
 A merge only brings over what the branch changed. Suppose that several branches each hold a complete solution to the same problem. If you merge one and then a second one, the second keeps what the first changed in all other keys, even with `ONCONFLICT BRANCH`. The mix of both can be wrong.
 
 So compare the branches, and merge only the best one, with `IFCURRENT`. If another one is in the parent already, refresh your branch, store the whole solution in it again, and then merge with `IFCURRENT`.
+
+> [!NOTE]
+> For the exact 3-way `MergePlan` algorithm, duplicate-key handling, `MAX_DEPTH = 32` JSON recursion, and offloaded large-merge rechecking, see [Architecture: Branching & 3-way merge](architecture-branching.md).

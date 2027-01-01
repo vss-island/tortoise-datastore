@@ -110,3 +110,4 @@ As many of these comparisons run at once as the machine has cores, and others wa
 - [Settle conflicts](conflicts.md)
 - [Commands for branches](commands-branches.md), with all options
 - [When to use a branch, and when not](walkthrough.md#when-to-use-a-branch-and-when-not)
+- [Architecture: Branching & 3-way merge](architecture-branching.md) for persistent `imbl::OrdMap` sharing and diff internals

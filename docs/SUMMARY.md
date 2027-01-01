@@ -40,6 +40,14 @@
 - [Keep a live copy](live-copy.md)
 - [Damaged files and upgrades](recovery.md)
 
+# Architecture
+
+- [Overview](architecture.md)
+- [Branching & 3-way merge](architecture-branching.md)
+- [Storage, WAL & replication](architecture-storage.md)
+- [Vectors, BM25 & field indexes](architecture-indexes.md)
+- [Protocols, auth & change watching](architecture-protocol.md)
+
 # Work on Tortoise
 
 - [Testing](testing.md)

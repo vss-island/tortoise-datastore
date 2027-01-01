@@ -70,3 +70,6 @@ The server keeps the latest changes in memory, up to 16 MB for all branches toge
 - if the branch was made or refreshed since
 
 A command that waits doesn't count towards [the limit for requests](monitoring.md#overload).
+
+> [!NOTE]
+> See [Architecture: Protocols, auth & change watching](architecture-protocol.md#change-watching-srcdatastorechange_logrs) for how prefix-indexed `Waiters` and zero-miss writer ordering work internally.

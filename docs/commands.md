@@ -8,6 +8,8 @@ In the descriptions, `[ ]` marks what you can leave out, `|` separates alternati
 
 ## Keys
 
+<div class="filterable" data-label="Filter key commands">
+
 | Command | What it does |
 | --- | --- |
 | [`GET`](commands-keys.md#get), [`MGET`](commands-keys.md#mget) | Read one value or several |
@@ -21,7 +23,11 @@ In the descriptions, `[ ]` marks what you can leave out, `|` separates alternati
 | [`KV.CHANGES`](commands-keys.md#kvchanges) | Hear which keys changed |
 | [`INDEX.CREATE`](commands-keys.md#indexcreate), [`INDEX.LIST`](commands-keys.md#indexlist), [`INDEX.DROP`](commands-keys.md#indexdrop) | Store an index of a field |
 
+</div>
+
 ## Branches
+
+<div class="filterable" data-label="Filter branch commands">
 
 | Command | What it does |
 | --- | --- |
@@ -33,7 +39,11 @@ In the descriptions, `[ ]` marks what you can leave out, `|` separates alternati
 | [`BRANCH.EXPIRE`](commands-branches.md#branchexpire) | Drop it at a later time |
 | [`BRANCH.DROP`](commands-branches.md#branchdrop) | Delete it now |
 
+</div>
+
 ## Vectors
+
+<div class="filterable" data-label="Filter vector commands">
 
 | Command | What it does |
 | --- | --- |
@@ -45,12 +55,18 @@ In the descriptions, `[ ]` marks what you can leave out, `|` separates alternati
 | [`VCARD`](commands-vectors.md#vcard), [`VDIM`](commands-vectors.md#vdim), [`VINFO`](commands-vectors.md#vinfo) | Ask about the size of a set |
 | [`VEC.CREATE`](commands-vectors.md#veccreate), [`VEC.LIST`](commands-vectors.md#veclist), [`VEC.DROP`](commands-vectors.md#vecdrop) | Make, list or delete whole sets |
 
+</div>
+
 ## Tokens and backups
+
+<div class="filterable" data-label="Filter server commands">
 
 | Command | What it does |
 | --- | --- |
 | [`TOKEN.CREATE`](commands-server.md#tokencreate), [`TOKEN.LIST`](commands-server.md#tokenlist), [`TOKEN.REVOKE`](commands-server.md#tokenrevoke) | Manage access |
 | [`BACKUP.CREATE`](commands-server.md#backupcreate), [`BACKUP.LIST`](commands-server.md#backuplist) | Make and list backups |
+
+</div>
 
 ## Pages
 

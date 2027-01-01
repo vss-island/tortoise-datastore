@@ -40,22 +40,22 @@ tortoise KV.SCAN PREFIX user:
 
 `OK` means that the value is on disk, not just in memory. It is still there after a crash.
 
+> [!TIP]
+> You can also run these commands in a single Python session or from a [Redis client](redis.md) on the same port `8089`.
+
 ## 3. Change it in a branch
 
 A branch is your own view of all the data. Make one, and change the value there. `-b` says which branch a command works on:
 
-```sh
+::: code-group
+
+```sh [CLI]
 tortoise BRANCH.CREATE try-1
 # OK
 tortoise -b try-1 SET user:1 'Ada Lovelace'
 # OK
 tortoise GET user:1
 # Ada
-```
-
-The last command reads `main`, the branch that you always have. It hasn't changed. Look at what the branch did, and merge it:
-
-```sh
 tortoise BRANCH.CHANGES try-1
 # {"next":null,"changes":[{"key":"user:1","before":"Ada","after":"Ada Lovelace"}]}
 tortoise BRANCH.MERGE try-1
@@ -66,7 +66,27 @@ tortoise BRANCH.DROP try-1
 # OK
 ```
 
-If you hadn't liked the change, you could have dropped the branch without merging it.
+```python [Python]
+import tortoise_client
+
+store = tortoise_client.connect("tortoise://127.0.0.1:8089", text=True)
+store.call("BRANCH.CREATE", "try-1")
+agent = store.branch("try-1")
+agent.call("SET", "user:1", "Ada Lovelace")
+
+print(store.call("GET", "user:1"))
+# Ada
+print(store.call("BRANCH.CHANGES", "try-1")["changes"])
+# [{'key': 'user:1', 'before': 'Ada', 'after': 'Ada Lovelace'}]
+if store.call("BRANCH.MERGE", "try-1")["status"] == "MERGED":
+    store.call("BRANCH.DROP", "try-1")
+print(store.call("GET", "user:1"))
+# Ada Lovelace
+```
+
+:::
+
+The `GET` on `main` stays untouched until you merge. If you hadn't liked the change, you could have dropped the branch without merging it.
 
 ## 4. Search by similarity
 
