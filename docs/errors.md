@@ -4,6 +4,8 @@
 
 An error has a code that programs can check, and a text for people, which can change. After an error, the connection still works, unless the table says something else.
 
+<div class="filterable" data-label="Filter errors">
+
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `ERR` | The command can't work as it was sent. | Correct it. |
@@ -20,6 +22,8 @@ An error has a code that programs can check, and a text for people, which can ch
 | `STOPPING` | The server is being stopped, and ends the connection. | Connect again later. What has no answer wasn't done. |
 | `NOPROTO` | The client and the server have versions that don't fit together. The connection ends. | Use the client of the server's version. |
 
+</div>
+
 [Redis clients](redis.md#errors) can get a few more.
 
 ### Is it safe to send again?
@@ -33,6 +37,8 @@ If the connection breaks before you get an answer, the change may have been made
 `CONFLICTS`, `OUTDATED` and `REFUSED` are answers. No client raises an exception for them, so check the `status` of `BRANCH.MERGE`, `BRANCH.REFRESH` and `KV.UPDATE`.
 
 ## Limits
+
+<div class="filterable" data-label="Filter limits">
 
 | What | Limit |
 | --- | --- |
@@ -48,5 +54,7 @@ If the connection breaks before you get an answer, the change may have been made
 | Results of a search | 1,000 |
 | `KV.CHANGES` with `WAIT` | An hour |
 | Connected clients | 10,000 |
+
+</div>
 
 For more changes at once, make them in a branch and merge it, which is also all or nothing.

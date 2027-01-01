@@ -55,3 +55,6 @@ Every write then also saves what it changes in the index. `KV.SCAN` uses it for 
 - **Branches:** an index belongs to one branch, and branches made from it later start with it. Merges keep it up to date, but don't bring over an index that only the other branch has. `BRANCH.REFRESH` gives the branch the indexes of its parent in place of its own. A branch can have 16 indexes.
 - **Many entries:** a single write that would add very many entries makes shorter ones for some keys, which lookups for any text of the field then have to check too.
 - **Interrupted:** if making or dropping an index is interrupted, `INDEX.LIST` shows it as `BUILDING` or `DROPPING`, and the same command finishes it.
+
+> [!TIP]
+> Not sure which to use? Start with lazy scans — they add zero write overhead. Only create a stored index if cold-start scans or the `64 MB` cache limit become a bottleneck. See [Architecture: Vectors, BM25 & field indexes](architecture-indexes.md#json-field-indexes-indexrs--stored_indexrs) for details.

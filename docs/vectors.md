@@ -96,3 +96,4 @@ Every search looks at the whole set, so it takes time in proportion to its size.
 
 - [Search by words](text-search.md), alone or together with vectors
 - [Commands for vectors](commands-vectors.md)
+- [Architecture: Vectors, BM25 & field indexes](architecture-indexes.md) for 4-bit RaBitQ quantization, AVX2 scanning, and `Packed` filters

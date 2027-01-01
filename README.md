@@ -76,6 +76,7 @@ For other languages, use [a Redis client](docs/redis.md), or [write a client](do
 | Let two agents change the same records | [Tutorial](docs/walkthrough.md) |
 | Look up a command | [All commands](docs/commands.md) |
 | Run it for others | [Run a server](docs/operations.md) |
+| Explore the internals | [Architecture](docs/architecture.md) |
 | Work on Tortoise itself | [Testing](docs/testing.md), [protocol](docs/protocol.md), [storage format](docs/format.md), [changes](CHANGELOG.md) |
 
 ## License

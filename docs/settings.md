@@ -9,6 +9,8 @@ TORTOISE_ADDR=127.0.0.1:9000 TORTOISE_DATA_DIR=/tmp/tortoise \
 
 ## Addresses and files
 
+<div class="filterable" data-label="Filter address and file settings">
+
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `TORTOISE_ADDR` | `127.0.0.1:8089` | Address and port for clients. |
@@ -16,7 +18,11 @@ TORTOISE_ADDR=127.0.0.1:9000 TORTOISE_DATA_DIR=/tmp/tortoise \
 | `TORTOISE_DATA_DIR` | `data` | Folder for the data files. Created if it is missing. |
 | `TORTOISE_BACKUP_DIR` | not set | Folder for [backups](backups.md). Created if it is missing. |
 
+</div>
+
 ## Security
+
+<div class="filterable" data-label="Filter security settings">
 
 | Variable | Default | What it does |
 | --- | --- | --- |
@@ -25,7 +31,11 @@ TORTOISE_ADDR=127.0.0.1:9000 TORTOISE_DATA_DIR=/tmp/tortoise \
 | `TORTOISE_ADMIN_TOKEN` | not set | [Requires tokens](access.md), and is the one that allows everything. At least 20 characters. |
 | `TORTOISE_ALLOW_NO_AUTH` | `0` | Set to `1` to let other machines reach a server without an admin token. |
 
+</div>
+
 ## Memory and load
+
+<div class="filterable" data-label="Filter memory and load settings">
 
 | Variable | Default | What it does |
 | --- | --- | --- |
@@ -34,7 +44,11 @@ TORTOISE_ADDR=127.0.0.1:9000 TORTOISE_DATA_DIR=/tmp/tortoise \
 | `TORTOISE_BLOCK_MEMORY_MB` | `128` | How much memory to use for blocks of data files that were read, so that reading them again is faster. Scans use them too, but never push out what single reads keep. `0` turns this off. |
 | `TORTOISE_RECENT_MEMORY_MB` | `256` | Memory for changes that are not in a data file yet, over all branches together. Above it, Tortoise moves some to data files early, so less memory means more and smaller files. Writes only wait at twice as much. The whole server needs more than this, up to about twice as much when it starts. |
 
+</div>
+
 ## Live copy
+
+<div class="filterable" data-label="Filter live-copy settings">
 
 | Variable | Default | What it does |
 | --- | --- | --- |
@@ -42,11 +56,17 @@ TORTOISE_ADDR=127.0.0.1:9000 TORTOISE_DATA_DIR=/tmp/tortoise \
 | `TORTOISE_FOLLOW_TOKEN` | `TORTOISE_ADMIN_TOKEN` | Admin token of that server, if it has another one. |
 | `TORTOISE_FOLLOW_CA` | not set | Certificate authority to trust for that server, in PEM format, besides those of the system. |
 
+</div>
+
 ## Repair and logs
+
+<div class="filterable" data-label="Filter repair and log settings">
 
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `TORTOISE_RECOVER` | `0` | Set to `1` to open a store with a damaged log. See [Damaged files](recovery.md#open-a-store-with-a-damaged-log). |
 | `RUST_LOG` | `warn,server=info,`<br>`tortoise_datastore::copying=info` | Log filter. For example, `info` also logs how data files are merged. |
+
+</div>
 
 Settings of the command line tool are described in [Connect](connect.md#from-the-command-line).
